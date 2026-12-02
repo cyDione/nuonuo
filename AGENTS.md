@@ -41,3 +41,24 @@
 - `pnpm check` — **每次改动完成必跑**：完整运行 11 个工作区 `typecheck` + 全部 Vitest 单元测试（含架构/i18n 护栏与前端纯逻辑测试）+ `web` 与 `daemon` 生产构建。
 - `pnpm eval` — 修改 `prompts.ts`、`voice.ts` 或路由/设置决策规则后必跑（默认零 token 离线回归检查；配置模型 Key 后可用 `NUONUO_EVAL_LIVE=1 pnpm eval` 跑真实模型评测）。
 - `pnpm dev` — 并行启动后端服务与前端 Vite 热更新。
+<!-- TRELLIS:START -->
+# Trellis Instructions
+
+These instructions are for AI assistants working in this project.
+
+This project is managed by Trellis. The working knowledge you need lives under `.trellis/`:
+
+- `.trellis/workflow.md` — development phases, when to create tasks, skill routing
+- `.trellis/spec/` — package- and layer-scoped coding guidelines (read before writing code in a given layer)
+- `.trellis/workspace/` — per-developer journals and session traces
+- `.trellis/tasks/` — active and archived tasks (PRDs, research, jsonl context)
+
+If a Trellis command is available on your platform (e.g. `/trellis:finish-work`, `/trellis:continue`), prefer it over manual steps. Not every platform exposes every command.
+
+If you're using Codex or another agent-capable tool, additional project-scoped helpers may live in:
+- `.agents/skills/` — reusable Trellis skills
+- `.codex/agents/` — optional custom subagents
+
+Managed by Trellis. Edits outside this block are preserved; edits inside may be overwritten by a future `trellis update`.
+
+<!-- TRELLIS:END -->
