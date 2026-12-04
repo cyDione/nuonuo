@@ -38,3 +38,26 @@
 ### Status
 
 [OK] **Completed**
+
+
+## Session 2: Conversation-Scoped Stop Endpoint (chat.stop)
+<!-- trellis-session: v=2 fp=cefbf722658662e8 -->
+
+**Date**: 2026-12-04
+**Task**: Conversation-Scoped Stop Endpoint (chat.stop)
+**Package**: daemon
+**Branch**: `main`
+
+### Summary
+
+Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello, updated @nuonuo/client stopConversation SDK and Protocol 2.0 docs, and added integration tests.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `a5e69de` | feat(daemon,client): add conversation-scoped stop endpoint and chat.stop feature |
+
+### Status
+
+[OK] **Completed**
