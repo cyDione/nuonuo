@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/daemon/backend/http-sse-and-errors.md", "reason": "Daemon HTTP /v1 路由与错误信封规范"}
+{"file": ".trellis/spec/daemon/backend/directory-structure.md", "reason": "Daemon 模块职责与目录边界"}
+{"file": ".trellis/spec/client/sdk/client-guidelines.md", "reason": "SDK Protocol 2.0 类型同步规范"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "Web 前端镜像类型与双语 i18n 守卫"}
+{"file": "docs/11-client-protocol.md", "reason": "Protocol 2.0 公开协议文档"}

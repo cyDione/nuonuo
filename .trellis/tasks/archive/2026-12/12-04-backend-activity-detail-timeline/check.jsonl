@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/daemon/backend/quality-guidelines.md", "reason": "Daemon 测试与 pnpm check 门禁"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "检查前端镜像类型与 i18n.en.ts 同步"}
