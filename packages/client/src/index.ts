@@ -169,6 +169,7 @@ export interface CurrentStep {
   tool: string
   label: string
   status: 'running' | 'done' | 'failed'
+  command?: string
 }
 
 export interface TicketTimelineStep {

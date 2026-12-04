@@ -15,6 +15,7 @@ export interface CurrentStep {
   tool: string
   label: string
   status: 'running' | 'done' | 'failed'
+  command?: string
 }
 
 export interface TicketTimelineStep {
@@ -634,7 +635,8 @@ function extractShellBannerLabels(cmd: string): string[] {
   let match = re.exec(cmd)
   while (match !== null && labels.length < 3) {
     const label = (match[1] ?? '').trim()
-    if (label && !seen.has(label)) {
+    // Ignore bare numbering banners such as `=== 1) ===` so semantic command inference takes over.
+    if (label && /[A-Za-z\u4e00-\u9fff]/.test(label) && !seen.has(label)) {
       seen.add(label)
       labels.push(label)
     }
@@ -665,6 +667,63 @@ function shortHost(rawUrl: string): string {
   return slash > 0 ? stripped.slice(0, slash) : stripped
 }
 
+function isHiddenHousekeepingTool(tool: string): boolean {
+  const t = tool.trim().toLowerCase()
+  return (
+    t === 'job_status' ||
+    t === 'local_job_status' ||
+    t === 'report' ||
+    t === 'handback'
+  )
+}
+
+/**
+ * Classifies a raw shell command into a concise, human-readable Chinese task intent
+ * without leaking raw command flags (`cd /tmp && curl -s -m 15`, `sleep 2 && date`) into L2 step titles.
+ */
+function inferSemanticShellTitle(cmd: string, status: 'running' | 'done' | 'failed'): string {
+  const banners = extractShellBannerLabels(cmd)
+  if (banners.length === 1) {
+    const prefix = status === 'running' ? '正在检查：' : status === 'failed' ? '检查异常：' : '检查：'
+    return `${prefix}${banners[0]}`
+  }
+  if (banners.length >= 2) {
+    const suffix = banners.length > 2 ? '等' : ''
+    const prefix = status === 'running' ? '正在诊断：' : status === 'failed' ? '诊断异常：' : '诊断：'
+    return `${prefix}${banners[0]}、${banners[1]}${suffix}`
+  }
+
+  const lower = cmd.toLowerCase()
+  const wrap = (verbNoun: string): string => {
+    if (status === 'running') return `正在${verbNoun}`
+    if (status === 'failed') return `${verbNoun}失败`
+    return verbNoun
+  }
+
+  if (/\b(?:curl|wget|httpie|xh)\b/.test(lower)) {
+    return wrap('请求外部接口')
+  }
+  if (/\b(?:ping|dig|nslookup|traceroute|ifconfig|netstat|scutil|networksetup|arp)\b|\bip\s+(?:addr|route|link)\b|\blsof\s+-i\b/.test(lower)) {
+    return wrap('检查网络连接')
+  }
+  if (/\b(?:df|du|uptime|uname|date|hostname|top|ps|free|vm_stat|sw_vers|sysctl|whoami|id|env|printenv)\b/.test(lower)) {
+    return wrap('检查系统状态')
+  }
+  if (/\bgit\b/.test(lower)) {
+    return wrap('执行 Git 操作')
+  }
+  if (/\b(?:pnpm|npm|yarn|bun|npx|vitest|jest|pytest|cargo|hvigorw?|tsc|eslint|go\s+test|make)\b/.test(lower)) {
+    return wrap('运行构建与测试')
+  }
+  if (/\b(?:ls|find|rg|grep|egrep|cat|head|tail|sed|awk|wc|stat|tree|fd|du)\b/.test(lower)) {
+    return wrap('检索本地文件')
+  }
+  if (/\b(?:python3?|node|tsx|ts-node|ruby|perl|swift|jq)\b/.test(lower)) {
+    return wrap('运行处理脚本')
+  }
+  return wrap('执行终端命令')
+}
+
 function buildTimelineStepTitle(
   tool: string,
   input: unknown,
@@ -679,7 +738,11 @@ function buildTimelineStepTitle(
   const queryStr = extractInputField(input, 'query')
 
   if (t === 'report' || t === 'finish' || t === 'complete') {
-    return '整理并提交执行总结'
+    const reportStatus = extractInputField(input, 'status').toLowerCase()
+    if (reportStatus === 'progress') {
+      return status === 'running' ? '正在同步进展' : '同步阶段进展'
+    }
+    return status === 'running' ? '正在整理结果' : '整理并汇报结果'
   }
   if (t === 'shell' || t === 'local_shell' || t === 'computer' || t === 'exec' || t === 'bash' || t.startsWith('job_') || t.startsWith('local_job_')) {
     if (t === 'job_status' || t === 'local_job_status') {
@@ -689,21 +752,9 @@ function buildTimelineStepTitle(
       return '终止后台进程'
     }
     if (cmd) {
-      const banners = extractShellBannerLabels(cmd)
-      if (banners.length === 1) {
-        const prefix = status === 'running' ? '正在检查：' : status === 'failed' ? '检查异常：' : '检查：'
-        return `${prefix}${banners[0]}`
-      }
-      if (banners.length >= 2) {
-        const suffix = banners.length > 2 ? '等' : ''
-        const prefix = status === 'running' ? '正在诊断：' : status === 'failed' ? '诊断异常：' : '诊断：'
-        return `${prefix}${banners[0]}、${banners[1]}${suffix}`
-      }
-      const firstLine = pickFirstRealCommandLine(cmd)
-      const prefix = status === 'running' ? '正在执行：' : status === 'failed' ? '执行失败：' : '执行命令：'
-      return `${prefix}${extractCleanSentence(firstLine, 32)}`
+      return inferSemanticShellTitle(cmd, status)
     }
-    return status === 'running' ? '正在执行终端命令' : '执行终端命令'
+    return status === 'running' ? '正在执行终端命令' : status === 'failed' ? '执行终端命令失败' : '执行终端命令'
   }
   if (t === 'read_file' && pathStr) {
     return `读取 ${baseName(relativeDisplayPath(pathStr, workDir) || pathStr)}`
@@ -837,6 +888,10 @@ export function buildTicketTimeline(
       }
 
       const isActionStep = t.kind === 'action' && isRouterActionTool(toolName)
+      // Omit internal worker IPC / background polling (`job_status`, `report`, `handback`) from L2 trace unless failed.
+      if (isHiddenHousekeepingTool(toolName) && status !== 'failed') {
+        continue
+      }
       const title = buildTimelineStepTitle(
         toolName,
         item.input,
@@ -927,7 +982,7 @@ export function summarizeTranscriptSteps(
   currentStep: CurrentStep | null
   iconKind: StepIconKind
 } {
-  const toolCalls = items.filter(i => i.kind === 'tool-call') as {
+  const allToolCalls = items.filter(i => i.kind === 'tool-call') as {
     id: string
     kind: 'tool-call'
     callId: string
@@ -935,6 +990,8 @@ export function summarizeTranscriptSteps(
     input: unknown
     at: number
   }[]
+  const visibleToolCalls = allToolCalls.filter(c => !isHiddenHousekeepingTool(c.tool))
+  const toolCalls = visibleToolCalls.length > 0 ? visibleToolCalls : allToolCalls
   const resultsByCallId = new Map<string, { output: unknown; at: number }>()
   for (const item of items) {
     if (item.kind === 'tool-result' && typeof item.callId === 'string') {
@@ -972,10 +1029,17 @@ export function summarizeTranscriptSteps(
     status = isToolOutputError(targetRes.output) ? 'failed' : 'done'
   }
 
+  const rawCmd = extractInputField(target.input, 'command') || extractInputField(target.input, 'cmd')
+  const rawUrl = extractInputField(target.input, 'url')
+  const liveCommand = rawCmd
+    ? pickFirstRealCommandLine(rawCmd)
+    : rawUrl || undefined
+
   const currentStep: CurrentStep = {
     tool: target.tool,
     label: describeStepLabel(target.tool, target.input, status, opts.workDir),
     status,
+    ...(liveCommand ? { command: liveCommand } : {}),
   }
 
   const isTaskFailed =

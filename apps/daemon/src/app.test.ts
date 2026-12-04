@@ -984,6 +984,18 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
           toolName: 'shell',
           input: { command: 'curl -fsS https://unreachable.local/health' },
         },
+        {
+          type: 'tool-call',
+          toolCallId: 'call_poll_noise',
+          toolName: 'job_status',
+          input: { job: 'job_1' },
+        },
+        {
+          type: 'tool-call',
+          toolCallId: 'call_report_progress',
+          toolName: 'report',
+          input: { status: 'progress', summary: '已完成第 1 步，继续检查外部接口。' },
+        },
       ],
     })
     rt.agents.appendEvent(sessionId, 'message', {
@@ -994,6 +1006,18 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
           toolCallId: 'call_diag_2',
           toolName: 'shell',
           output: { type: 'text', value: '[job_2 退出码 7，用时 0.1s]\ncurl: Failed to connect' },
+        },
+        {
+          type: 'tool-result',
+          toolCallId: 'call_poll_noise',
+          toolName: 'job_status',
+          output: { type: 'text', value: 'running' },
+        },
+        {
+          type: 'tool-result',
+          toolCallId: 'call_report_progress',
+          toolName: 'report',
+          output: { type: 'text', value: '{"ok":true}' },
         },
       ],
     })
@@ -1006,6 +1030,8 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
     const item = listRes.tickets.find((x: any) => x.id === ticket.id)
     expect(item).toBeDefined()
     expect(item.cardSummary).toBe('健康巡检结果')
+    expect(item.stepCount).toBe(2)
+    expect(item.currentStep?.command).toBe('curl -fsS https://unreachable.local/health')
 
     const detail = await (await call(`/v1/tickets/${ticket.id}`)).json() as any
     expect(detail.summaryHeadline).toBe('健康巡检结果')
@@ -1014,6 +1040,7 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
       expect.objectContaining({ kind: 'reasoning', text: '先检查磁盘空间和网关连通性，再整理总结。' }),
       expect.objectContaining({ kind: 'text', text: '磁盘正常，接着尝试探测外部健康接口。' }),
     ])
+    // Pure polling housekeeping (`job_status`) is filtered out of L2 timeline steps
     expect(detail.steps).toHaveLength(2)
     expect(detail.steps[0]).toMatchObject({
       callId: 'call_diag_1',
@@ -1029,8 +1056,9 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
       callId: 'call_diag_2',
       tool: 'shell',
       iconKind: 'error',
+      title: '请求外部接口失败',
       status: 'failed',
     })
-    expect(detail.steps[1].title).toContain('执行失败：')
+    expect(detail.steps[1].commandOrInput).toBe('curl -fsS https://unreachable.local/health')
   })
 })

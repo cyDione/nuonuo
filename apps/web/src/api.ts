@@ -76,7 +76,7 @@ export interface Health { ok: boolean; version: string; protocol?: string; webUi
 
 export type Stage = 'person/approve' | 'person/answer' | 'person/blocked' | 'person/failed' | 'queued' | 'working' | 'idle' | 'ended'
 export type StepIconKind = 'file' | 'terminal' | 'web' | 'settings' | 'memory' | 'error' | 'check'
-export interface CurrentStep { tool: string; label: string; status: 'running' | 'done' | 'failed' }
+export interface CurrentStep { tool: string; label: string; status: 'running' | 'done' | 'failed'; command?: string }
 export interface Report { status: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; summary: string; humanAction?: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface }; at: number }
 export interface Ticket {
   id: string; title: string; name: string; note: string | null; stage: Stage; stageLabel: string; conversationId: string | null; source: string; directory: string

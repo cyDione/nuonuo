@@ -75,8 +75,8 @@
 ### 活动结构化时间线（`tickets.timeline` 能力）
 
 当客户端具备 `tasks:read` 权限时，`GET /v1/hello` 的 `features` 数组会声明 `tickets.timeline`：
-- **`GET /v1/tickets`**：每条活动项（含 Worker 工单 `tkt_*` 与 Router 虚拟动作 `act_*`）在原有 `stepCount` / `currentStep` / `iconKind` / `runningJobs` 之外，额外返回清洗后的单行人类可读摘要 `cardSummary`（自动去除 Markdown/JSON/代码块/命令行噪音）。
+- **`GET /v1/tickets`**：每条活动项（含 Worker 工单 `tkt_*` 与 Router 虚拟动作 `act_*`）在原有 `stepCount` / `currentStep`（含可选 `command` 原始命令串供运行态单行跑马灯展示）/ `iconKind` / `runningJobs` 之外，额外返回清洗后的单行人类可读摘要 `cardSummary`（自动去除 Markdown/JSON/代码块/命令行噪音）。
 - **`GET /v1/tickets/:id`**：完整保留原有 `transcript` 向后兼容，同时返回服务端配对与清洗后的结构化字段：
   - `summaryHeadline` / `fullSummary`：清洗后的结果主摘要句与完整报告正文；
-  - `steps[]`：已按 `callId` 配对的有序步骤时间线（含 `id`、`callId`、`tool`、`iconKind`、`title`、`brief`、`status`、`commandOrInput`、`outputText`、`input?`、`note?`、`durationMs`、`startedAt`、`finishedAt`）；
+  - `steps[]`：已按 `callId` 配对的有序步骤时间线（过滤纯轮询 `job_status` 噪音，`title` 自动做语义化任务归纳，含 `id`、`callId`、`tool`、`iconKind`、`title`、`brief`、`status`、`commandOrInput`、`outputText`、`input?`、`note?`、`durationMs`、`startedAt`、`finishedAt`）；
   - `thoughts[]`：按时间顺序提取的推理思考与正文片段（`id`、`kind: 'reasoning' | 'text'`、`text`、`at`）。
