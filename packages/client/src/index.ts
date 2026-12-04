@@ -87,6 +87,12 @@ export interface Conversation {
   lastMessage?: string | null
 }
 
+export interface StopConversationResult {
+  ok: boolean
+  stoppedTickets: string[]
+  cancelledRouter: boolean
+}
+
 export interface Attachment { id: string; name: string; mime: string; size: number }
 
 export type SurfaceTone = 'default' | 'accent' | 'muted' | 'ok' | 'warn'
@@ -465,6 +471,10 @@ export class NuonuoClient {
       clientId,
       ...(opts.attachments?.length ? { attachments: opts.attachments } : {}),
     })).message
+  }
+
+  stopConversation(conversation = 'main'): Promise<StopConversationResult> {
+    return this.request<StopConversationResult>('POST', `/conversations/${encodeURIComponent(conversation)}/stop`)
   }
 
   async waitForReply(after: Message, opts: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal; onProgress?: (m: Message) => void } = {}): Promise<Message> {

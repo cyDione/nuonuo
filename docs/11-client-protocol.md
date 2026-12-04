@@ -65,6 +65,7 @@
 | `GET /v1/events` | 任意已认证 | 按 Scope 过滤的实时 SSE 事件流（支持 `?conversation=main|<id>`，会话吊销自动断开） |
 | `GET/POST /v1/conversations` | `chat` | 列出或新建对话 |
 | `GET/POST /v1/conversations/:id/messages` | `chat` | `:id` 支持 `main`；支持 `?after=`、`?limit=`、`clientId` 幂等键、`text`/`content` |
+| `POST /v1/conversations/:id/stop` | `chat` | 停止当前对话所有运行中工单并中止 Router 本轮思考/回复（由 `/v1/hello` 的 `chat.stop` 特性声明） |
 | `POST/GET/DELETE /v1/uploads` | `chat` | 上传、下载（支持临时资源票据）、丢弃未发送附件 |
 | `POST /v1/speech` & `/v1/transcribe` | `chat` | TTS 朗读与 STT 听写 |
 | `GET /v1/surfaces/catalog` & `POST /v1/surfaces/:id/action` | `chat` | 查询生成式 UI 目录（A2UI v1.0 JSON 兼容）与一次性提交交互卡片结果 |

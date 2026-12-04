@@ -1061,4 +1061,30 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
     })
     expect(detail.steps[1].commandOrInput).toBe('curl -fsS https://unreachable.local/health')
   })
+
+  it('advertises chat.stop and stops open conversation tickets and pending router turns', async () => {
+    const hello = await (await call('/v1/hello')).json() as any
+    expect(hello.features).toContain('chat.stop')
+
+    expect((await call('/v1/conversations/conv_missing/stop', { method: 'POST' })).status).toBe(404)
+
+    const { conversation } = await (await call('/v1/conversations', { method: 'POST', body: '{}' })).json() as any
+    const trigger = rt.engine.receiveMessage(conversation.id, '帮我跑个长任务')
+    const ticket = rt.engine.startTask({
+      conversationId: conversation.id,
+      triggerIds: [trigger.triggerId],
+      title: '测试长任务',
+    })
+
+    const res = await call(`/v1/conversations/${conversation.id}/stop`, { method: 'POST' })
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    expect(body.ok).toBe(true)
+    expect(body.stoppedTickets).toEqual([ticket.id])
+    expect(typeof body.cancelledRouter).toBe('boolean')
+
+    expect(rt.engine.tickets({ threadId: rt.engine.threadOf(conversation.id), open: true })).toEqual([])
+    expect(rt.engine.ticket(ticket.id).ended).toBeTruthy()
+    expect(rt.agents.pending('router').length).toBe(0)
+  })
 })

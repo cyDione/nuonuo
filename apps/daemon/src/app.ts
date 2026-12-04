@@ -101,7 +101,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
 
   const guard = <T>(fn: () => T): T => { try { return fn() } catch (error) { throw error instanceof HttpError || error instanceof AuthError ? error : new HttpError(400, 'invalid', (error as Error).message) } }
 
-  const V1_FEATURES = ['messages', 'events.sse', 'reply.delta', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
+  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'reply.delta', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
 
   api.get('/hello', c => {
     const p = persona(rt.store)
@@ -115,7 +115,8 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       sessionId: principal.sessionId,
       mainConversationId: rt.engine.mainConversation(),
       features: V1_FEATURES.filter(f =>
-        f === 'notices' ? hasScope(scopes, 'notices')
+        f === 'chat.stop' ? hasScope(scopes, 'chat')
+        : f === 'notices' ? hasScope(scopes, 'notices')
         : f === 'approvals' ? hasScope(scopes, 'approvals')
         : f === 'tasks' || f === 'tickets.timeline' ? hasScope(scopes, 'tasks:read')
         : f === 'settings' ? hasScope(scopes, 'admin')
@@ -344,6 +345,23 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     if (conversations.get(id)) for (const t of rt.engine.tickets({ threadId: rt.engine.threadOf(id), open: true })) rt.engine.stopTask(t.id, 'person', '对话已删除')
     conversations.delete(id)
     return c.body(null, 204)
+  })
+  api.post('/conversations/:id/stop', c => {
+    const id = resolveConversationId(c.req.param('id'))
+    const conv = conversations.get(id)
+    if (!conv) throw new HttpError(404, 'missing', 'no such conversation')
+    const principal = c.get('principal')
+    if (!hasScope(principal.scopes, 'admin') && conv.source === 'watchdog') throw new HttpError(404, 'missing', 'no such conversation')
+    const stoppedTickets: string[] = []
+    for (const t of rt.engine.tickets({ threadId: rt.engine.threadOf(id), open: true })) {
+      rt.engine.stopTask(t.id, 'person', '主人在界面上停止')
+      stoppedTickets.push(t.id)
+    }
+    const routerWasActive = rt.agents.isRunning(ROUTER_SESSION) || rt.agents.pending(ROUTER_SESSION).length > 0
+    const dropped = rt.agents.discardPending(ROUTER_SESSION)
+    if (routerWasActive || dropped > 0) rt.agents.cancel(ROUTER_SESSION)
+    const cancelledRouter = routerWasActive || dropped > 0
+    return c.json({ ok: true, stoppedTickets, cancelledRouter })
   })
   api.get('/conversations/:id/messages', c => {
     const id = resolveConversationId(c.req.param('id'))
