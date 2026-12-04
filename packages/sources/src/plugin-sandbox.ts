@@ -215,7 +215,7 @@ export class PluginSandbox {
       case 'threadClosed': ctx?.engine.threadClosed(msg.threadId, msg.outcome); this.pushEngineView(); return
       case 'facts': ctx?.facts(msg.facts ?? {}); return
       case 'health': ctx?.health(msg.status, msg.detail); return
-      case 'notify': ctx?.notify(String(msg.text), msg.title ? { title: String(msg.title) } : undefined); return
+      case 'notify': ctx?.notify(String(msg.text), (msg.title || msg.surface) ? { ...(msg.title ? { title: String(msg.title) } : {}), ...(msg.surface ? { surface: msg.surface } : {}) } : undefined); return
     }
   }
 

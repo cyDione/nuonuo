@@ -1551,4 +1551,8 @@ export const EN: Record<string, string> = {
   "主导航": "Main navigation",
   "对话列表": "Conversations",
   "收起对话列表": "Hide conversations",
+  "已确认": "Confirmed",
+  "处理中…": "Submitting…",
+  "提交失败：{0}": "Could not submit: {0}",
+  "可多选": "Select multiple",
 }

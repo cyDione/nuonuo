@@ -197,7 +197,8 @@ export function mountAuthRoutes(v1: Hono<AuthEnv>, rt: Runtime, localAdminKey: s
 
   v1.post('/auth/resource-ticket', requireAuth(auth, localAdminKey), async c => {
     const input = await parseJson(c, ResourceTicketSchema)
-    const normalized = input.path.startsWith('/') ? input.path : `/${input.path}`
+    const cleanPath = (input.path.split('?')[0] || '').trim()
+    const normalized = cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`
     const allowedPrefixes = ['/v1/uploads/', '/v1/artifacts/', '/v1/browser/', '/v1/browsers/screenshot', '/v1/computers/']
     if (!allowedPrefixes.some(p => normalized.startsWith(p))) {
       throw new AuthError(400, 'invalid', '该路径不支持临时资源票据')

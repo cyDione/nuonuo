@@ -11,6 +11,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fastPath, proactiveSettings, saveProactiveSettings, type FilterVerdict, type ProactiveMode } from './proactive'
 import { DEFAULT_SANDBOX, type SandboxSettings } from './sandbox'
 import { sourceOfThread, webchatThread, type Attachment, type Attention, type Ended, type HumanAction, type IncomingTrigger, type Mandate, type Report, type ReportStatus, type SourcePort, type Ticket, type TicketStage } from './model'
+import { summarizeSurfaceResolution, SurfaceValidationError, validateSurface, type NuonuoSurface } from './surface'
 
 export const ROUTER_SESSION = 'ses_router'
 
@@ -530,17 +531,146 @@ export class Engine {
     const via = this.replySource(input.replyTo, input.ticketId)
     const threadId = conversation.threadId
     const external = via !== 'webchat' && threadId && sourceOfThread(threadId) === via && this.opts.sources?.hasChannel(via)
+    const extraObj = { ...(input.extra ?? {}) }
+    if (!extraObj.surface && input.ticketId) {
+      try {
+        const pendingSurface = this.ticket(input.ticketId).attention?.surface
+        if (pendingSurface && pendingSurface.status !== 'submitted') {
+          extraObj.surface = pendingSurface
+        }
+      } catch { /* ticket missing */ }
+    }
+    if (extraObj.surface) {
+      extraObj.surface = validateSurface(extraObj.surface)
+    }
+    const surfaceForExternal = extraObj.surface as NuonuoSurface | undefined
+    const rootCard = surfaceForExternal?.components.find(c => c.id === surfaceForExternal.root && c.component === 'Card')
+    const externalText = external && surfaceForExternal?.interactive
+      ? `${bodyText}\n\n（附交互卡片${rootCard && 'title' in rootCard ? `「${rootCard.title}」` : ''}，可在糯糯客户端直接点选，或直接文字回复你的选择。）`
+      : bodyText
     this.store.atomic(() => {
       const delivery = this.takeDelivery(conversation.threadId ?? webchatThread(conversationId), input.ticketId)
       this.store.db.insert(schema.messages).values({ id, conversationId, role: 'assistant', content: bodyText,
         ticketId: input.ticketId ?? delivery?.ticketId ?? null,
-        meta: { ...(input.extra ?? {}), ...(cleanedBubbles && cleanedBubbles.length > 1 ? { bubbles: cleanedBubbles } : {}), ...(input.callId ? { callId: input.callId } : {}), ...(external ? { via, delivery: 'pending' } : {}), ...(delivery ? { result: delivery } : {}) }, createdAt: at }).run()
+        meta: { ...extraObj, ...(cleanedBubbles && cleanedBubbles.length > 1 ? { bubbles: cleanedBubbles } : {}), ...(input.callId ? { callId: input.callId } : {}), ...(external ? { via, delivery: 'pending' } : {}), ...(delivery ? { result: delivery } : {}) }, createdAt: at }).run()
       this.store.db.update(schema.conversations).set({ updatedAt: at }).where(eq(schema.conversations.id, conversationId)).run()
       if (input.replyTo) this.setDisposition(input.replyTo, { answered: id })
-      if (external) this.opts.sources!.send({ messageId: id, source: via, threadId: threadId!, text: bodyText, ...(input.ticketId ? { ticketId: input.ticketId } : {}) })
+      if (external) this.opts.sources!.send({ messageId: id, source: via, threadId: threadId!, text: externalText, ...(input.ticketId ? { ticketId: input.ticketId } : {}) })
     })
     this.bus.emit({ type: 'message.created', conversationId, messageId: id })
     return id
+  }
+
+  /**
+   * Atomically resolves an interactive Surface once (`pending` -> `submitted`), freezes its snapshot across all
+   * clients over SSE, and routes the structured values straight to the waiting Worker (if bound to a ticket) or Router.
+   */
+  submitSurfaceAction(
+    surfaceId: string,
+    input: { actionId: string; values?: Record<string, unknown>; device?: SendingDevice },
+  ): { surface: NuonuoSurface; messageIds: string[]; conversationId?: string; ticketId?: string; deliveredTo: string[] } {
+    const matchingMessages = this.store.db.select().from(schema.messages)
+      .where(sql`json_extract(${schema.messages.meta}, '$.surface.surfaceId') = ${surfaceId}`)
+      .all()
+    const matchingTickets = this.tickets().filter(t => t.attention?.surface?.surfaceId === surfaceId)
+    const baseSurface = (matchingMessages[0]?.meta as { surface?: NuonuoSurface } | undefined)?.surface
+      ?? matchingTickets[0]?.attention?.surface
+    if (!baseSurface) throw new DomainError('missing', `找不到卡片 ${surfaceId}`)
+    if (baseSurface.status === 'submitted') throw new DomainError('conflict', '这张卡片已经提交过了')
+
+    let resolvedInfo: ReturnType<typeof summarizeSurfaceResolution>
+    try {
+      resolvedInfo = summarizeSurfaceResolution(baseSurface, input.actionId, input.values ?? {})
+    } catch (error) {
+      if (error instanceof SurfaceValidationError) throw new DomainError('invalid', error.message)
+      throw error
+    }
+
+    const at = this.now()
+    const resolvedSurface: NuonuoSurface = {
+      ...baseSurface,
+      dataModel: resolvedInfo.mergedDataModel,
+      status: 'submitted',
+      resolution: {
+        actionId: input.actionId,
+        label: resolvedInfo.label,
+        values: resolvedInfo.sanitizedValues,
+        summary: resolvedInfo.summary,
+        at,
+      },
+    }
+
+    return this.store.atomic(() => {
+      for (const m of matchingMessages) {
+        const nextMeta = { ...(m.meta as Record<string, unknown>), surface: resolvedSurface }
+        this.store.db.update(schema.messages).set({ meta: nextMeta }).where(eq(schema.messages.id, m.id)).run()
+        this.store.afterCommit(() => this.bus.emit({ type: 'message.updated', conversationId: m.conversationId, messageId: m.id }))
+      }
+
+      const linkedTicketId = matchingTickets[0]?.id ?? matchingMessages.find(m => m.ticketId)?.ticketId ?? undefined
+      let targetTicket: Ticket | undefined
+      if (linkedTicketId) {
+        try {
+          const t = this.ticket(linkedTicketId)
+          if (t.ended?.by !== 'person') targetTicket = t
+        } catch { /* gone */ }
+      }
+      for (const t of matchingTickets) {
+        this.store.db.update(schema.tickets).set({ attention: null, updatedAt: at }).where(eq(schema.tickets.id, t.id)).run()
+        this.store.afterCommit(() => this.changed(t.id))
+      }
+
+      const conversationId = matchingMessages[0]?.conversationId
+        ?? (targetTicket ? this.conversationOfThread(targetTicket.threadId) : undefined)
+      const threadId = conversationId
+        ? this.ensureThread(conversationId)
+        : (targetTicket?.threadId ?? webchatThread(this.mainConversation()))
+      const triggerId = newId('trg')
+      const triggerText = [
+        resolvedInfo.summary,
+        `<surface_action surface_id="${surfaceId}" action_id="${input.actionId}" label="${resolvedInfo.label.replace(/"/g, "'")}">`,
+        JSON.stringify(resolvedInfo.sanitizedValues),
+        '</surface_action>',
+      ].join('\n')
+
+      this.store.db.insert(schema.triggers).values({
+        id: triggerId,
+        threadId,
+        source: 'webchat',
+        actor: 'owner',
+        human: true,
+        text: triggerText,
+        at,
+        meta: {
+          surfaceId,
+          actionId: input.actionId,
+          values: resolvedInfo.sanitizedValues,
+          ...(input.device ? { device: input.device } : {}),
+        },
+      }).run()
+
+      if (conversationId) {
+        this.store.db.update(schema.conversations).set({ updatedAt: at }).where(eq(schema.conversations.id, conversationId)).run()
+      }
+
+      const deliveredTo: string[] = []
+      if (targetTicket) {
+        this.deliver(targetTicket, triggerId, true)
+        this.setDisposition(triggerId, { deliveredTo: [targetTicket.id] })
+        this.runtime.push(ROUTER_SESSION, { type: 'followup', triggerId, ticketIds: [targetTicket.id] }, { wake: false })
+        deliveredTo.push(targetTicket.id)
+      } else {
+        this.runtime.push(ROUTER_SESSION, { type: 'trigger', triggerId }, { human: true })
+      }
+
+      return {
+        surface: resolvedSurface,
+        messageIds: matchingMessages.map(m => m.id),
+        ...(conversationId ? { conversationId } : {}),
+        ...(targetTicket ? { ticketId: targetTicket.id } : {}),
+        deliveredTo,
+      }
+    })
   }
 
   /** The conversation that shows a task; a silent task's thread gets its mirror conversation when it first has something to say. */

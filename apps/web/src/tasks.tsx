@@ -9,6 +9,7 @@ import { useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { api, type Stage, type Ticket, type TicketDetail, type TranscriptItem } from './api'
+import { SurfaceView } from './surface'
 import { openTask, useLive, useOpenTask } from './live'
 import { go } from './route'
 import { Button, cx } from './ui'
@@ -49,7 +50,7 @@ export function StateIcon({ t, size = 14 }: { t: Ticket; size?: number }) {
  * One thing the owner is asked for, as part of the conversation: plain words first, technical detail folded away.
  * Answers to questions are typed in the composer like any message (they reach the right work automatically).
  */
-export function NeedsYou({ t, onAnswer, onEdit, onLearned }: { t: Ticket; onAnswer(text: string, ticketId: string): void; onEdit?(text: string): void; onLearned?(l: Learned): void }) {
+export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned }: { t: Ticket; hideSurface?: boolean; onAnswer(text: string, ticketId: string): void; onEdit?(text: string): void; onLearned?(l: Learned): void }) {
   const qc = useQueryClient()
   const refresh = () => qc.invalidateQueries({ queryKey: ['tickets'] })
   const decide = useMutation({ mutationFn: (v: { id: string; approve: boolean; note?: string; scope?: Scope }) => api.post<Decided>(`/approvals/${v.id}`, { approve: v.approve, ...(v.note ? { note: v.note } : {}), ...(v.scope ? { scope: v.scope } : {}) }),
@@ -87,6 +88,9 @@ export function NeedsYou({ t, onAnswer, onEdit, onLearned }: { t: Ticket; onAnsw
     <Button size="sm" variant="primary" className="mt-3" onClick={() => setHandoff(t.attention!.question)}>{tx('打开浏览器')}</Button>
     {handoff && <HandoffModal ticketId={t.id} reason={handoff} onClose={() => setHandoff(null)} />}
   </>)
+  if (t.attention?.surface && t.attention.surface.status !== 'submitted') {
+    return hideSurface ? null : <SurfaceView surface={t.attention.surface} />
+  }
   if (t.attention?.options?.length) return shell(<div className="flex flex-wrap items-center gap-1.5">
     <span className="mr-1 flex items-center gap-2 text-sm font-semibold"><Tile><MessageCircleQuestion size={15} /></Tile>{tx('选一个：')}</span>
     {t.attention.options.map(o => <Button key={o} size="sm" onClick={() => onAnswer(o, t.id)}>{o}</Button>)}
@@ -410,53 +414,75 @@ function buildInspectorNodes(d: TicketDetail, isLiveRunning: boolean): Inspector
     },
   ]
 
-  const allToolCalls = transcript.filter(i => i.kind === 'tool-call') as Extract<TranscriptItem, { kind: 'tool-call' }>[]
-  const resultsByCallId = new Map<string, Extract<TranscriptItem, { kind: 'tool-result' }>>()
-  for (const item of transcript) {
-    if (item.kind === 'tool-result') resultsByCallId.set(item.callId, item)
-  }
-
-  const hasNonReportCalls = allToolCalls.some(c => c.tool !== 'report' && c.tool !== 'handback')
-
-  transcript.forEach((item, idx) => {
-    if (item.kind !== 'tool-call') return
-    if (t.stage === 'ended' && hasNonReportCalls && (item.tool === 'report' || item.tool === 'handback')) return
-
-    const res = resultsByCallId.get(item.callId)
-    let status: 'running' | 'done' | 'failed'
-    if (!res) {
-      if (isLiveRunning || t.stage === 'working') status = 'running'
-      else if (t.ended?.outcome === 'completed') status = 'done'
-      else status = 'failed'
-    } else {
-      status = isStepOutputError(res.output) ? 'failed' : 'done'
+  // Prefer server-computed structured timeline (`tickets.timeline`) when available; fall back to raw transcript for older daemons.
+  if (Array.isArray(d.steps) && d.steps.length > 0) {
+    const hasNonReportCalls = d.steps.some(s => s.tool !== 'report' && s.tool !== 'handback')
+    for (const step of d.steps) {
+      if (t.stage === 'ended' && hasNonReportCalls && (step.tool === 'report' || step.tool === 'handback')) continue
+      const { icon, title } = describeInspectorStep(step.tool, step.input ?? {}, step.status, t.directory, t.title, t.kind === 'action')
+      nodes.push({
+        id: step.id,
+        kind: 'step',
+        callId: step.callId,
+        tool: step.tool,
+        input: step.input ?? {},
+        ...(step.outputText ? { output: step.outputText } : {}),
+        status: step.status,
+        icon,
+        title: title || step.title,
+        ...(step.note ? { note: step.note } : {}),
+        at: step.startedAt,
+      })
+    }
+  } else {
+    const allToolCalls = transcript.filter(i => i.kind === 'tool-call') as Extract<TranscriptItem, { kind: 'tool-call' }>[]
+    const resultsByCallId = new Map<string, Extract<TranscriptItem, { kind: 'tool-result' }>>()
+    for (const item of transcript) {
+      if (item.kind === 'tool-result') resultsByCallId.set(item.callId, item)
     }
 
-    // Collect any assistant reasoning or text between this tool-call and the next tool-call
-    const noteParts: string[] = []
-    for (let j = idx + 1; j < transcript.length; j++) {
-      const next = transcript[j]!
-      if (next.kind === 'tool-call') break
-      if ((next.kind === 'text' || next.kind === 'reasoning') && next.text.trim()) {
-        noteParts.push(next.text.trim())
+    const hasNonReportCalls = allToolCalls.some(c => c.tool !== 'report' && c.tool !== 'handback')
+
+    transcript.forEach((item, idx) => {
+      if (item.kind !== 'tool-call') return
+      if (t.stage === 'ended' && hasNonReportCalls && (item.tool === 'report' || item.tool === 'handback')) return
+
+      const res = resultsByCallId.get(item.callId)
+      let status: 'running' | 'done' | 'failed'
+      if (!res) {
+        if (isLiveRunning || t.stage === 'working') status = 'running'
+        else if (t.ended?.outcome === 'completed') status = 'done'
+        else status = 'failed'
+      } else {
+        status = isStepOutputError(res.output) ? 'failed' : 'done'
       }
-    }
 
-    const { icon, title } = describeInspectorStep(item.tool, item.input, status, t.directory, t.title, t.kind === 'action')
-    nodes.push({
-      id: item.id,
-      kind: 'step',
-      callId: item.callId,
-      tool: item.tool,
-      input: item.input,
-      ...(res ? { output: res.output } : {}),
-      status,
-      icon,
-      title,
-      ...(noteParts.length ? { note: noteParts.join('\n\n') } : {}),
-      at: item.at,
+      // Collect any assistant reasoning or text between this tool-call and the next tool-call
+      const noteParts: string[] = []
+      for (let j = idx + 1; j < transcript.length; j++) {
+        const next = transcript[j]!
+        if (next.kind === 'tool-call') break
+        if ((next.kind === 'text' || next.kind === 'reasoning') && next.text.trim()) {
+          noteParts.push(next.text.trim())
+        }
+      }
+
+      const { icon, title } = describeInspectorStep(item.tool, item.input, status, t.directory, t.title, t.kind === 'action')
+      nodes.push({
+        id: item.id,
+        kind: 'step',
+        callId: item.callId,
+        tool: item.tool,
+        input: item.input,
+        ...(res ? { output: res.output } : {}),
+        status,
+        icon,
+        title,
+        ...(noteParts.length ? { note: noteParts.join('\n\n') } : {}),
+        at: item.at,
+      })
     })
-  })
+  }
 
   if (t.stage === 'ended' && !isLiveRunning) {
     const completed = t.ended?.outcome === 'completed'
@@ -1062,6 +1088,11 @@ export function TaskDrawer() {
 
           {/* Right Inspector Detail Column */}
           <div className="min-w-0 flex-1 overflow-y-auto bg-card px-6 py-5 sm:px-7">
+            {t?.attention?.surface && t.attention.surface.status !== 'submitted' && (
+              <div className="mb-5">
+                <SurfaceView surface={t.attention.surface} />
+              </div>
+            )}
             {!d || !activeNode ? (
               <div className="flex h-full items-center justify-center gap-2 text-sm text-faint">
                 <Loader2 size={15} className="animate-spin" />

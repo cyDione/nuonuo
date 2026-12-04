@@ -14,9 +14,9 @@ import { AuthError, hasScope, PROTOCOL_VERSION } from './auth-service'
 import { connectHost, DEFAULT_HOST, DEFAULT_PORT, networkUrls, readSavedConfig, resolveConfig, validHost, VERSION, writeSavedConfig } from './config'
 import { Conversations, type Message } from './conversations'
 import { EventMapper } from './events'
-import { extractRouterActionRuns } from './activity-runs'
+import { buildTicketTimeline, extractRouterActionRuns } from './activity-runs'
 import { dispositionText, reportsOf, ticketView, transcript } from './views'
-import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, type SendingDevice } from '@nuonuo/core'
+import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, type NuonuoSurface, type SendingDevice } from '@nuonuo/core'
 import { kvGet, kvSet, newId, schema } from '@nuonuo/db'
 import { findBrowser } from '@nuonuo/agent-runtime'
 import { BRIDGE_JS, ComputerError, fireRoutine, WINDOW_HEADERS, type BrowserInfo } from '@nuonuo/sources'
@@ -101,7 +101,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
 
   const guard = <T>(fn: () => T): T => { try { return fn() } catch (error) { throw error instanceof HttpError || error instanceof AuthError ? error : new HttpError(400, 'invalid', (error as Error).message) } }
 
-  const V1_FEATURES = ['messages', 'events.sse', 'reply.delta', 'uploads', 'notices', 'approvals', 'tasks', 'settings', 'idempotency', 'speech', 'transcribe'] as const
+  const V1_FEATURES = ['messages', 'events.sse', 'reply.delta', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
 
   api.get('/hello', c => {
     const p = persona(rt.store)
@@ -117,7 +117,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       features: V1_FEATURES.filter(f =>
         f === 'notices' ? hasScope(scopes, 'notices')
         : f === 'approvals' ? hasScope(scopes, 'approvals')
-        : f === 'tasks' ? hasScope(scopes, 'tasks:read')
+        : f === 'tasks' || f === 'tickets.timeline' ? hasScope(scopes, 'tasks:read')
         : f === 'settings' ? hasScope(scopes, 'admin')
         : f === 'speech' || f === 'transcribe' ? Boolean(rt.hub.resolve(f))
         : true),
@@ -256,12 +256,16 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   const resolveConversationId = (raw: string) => raw === 'main' ? rt.engine.mainConversation() : raw
   const taskOf = (id: string) => { try { return rt.engine.ticket(id) } catch { return undefined } }
   const enrichMessage = (m: Message) => {
-    const meta = (m.meta ?? {}) as { attachments?: { id: string; name: string; mime: string; size: number }[]; device?: SendingDevice; recalled?: boolean; result?: unknown }
+    const meta = (m.meta ?? {}) as { attachments?: { id: string; name: string; mime: string; size: number }[]; device?: SendingDevice; recalled?: boolean; result?: unknown; surface?: NuonuoSurface; card?: { type?: string } }
+    const surface: NuonuoSurface | undefined = meta.surface ?? (meta.card && meta.card.type !== 'mac_permission' ? legacyCardToSurface(meta.card, m.id) : undefined)
+    const nextMeta = surface && !meta.surface ? { ...meta, surface, card: undefined } : m.meta
     const t = m.ticketId ? taskOf(m.ticketId) : undefined
     const task = m.ticketId ? { id: m.ticketId, title: t?.title ?? '', state: (!t || t.ended ? 'done' : t.attention ? 'waiting' : 'working') as 'working' | 'waiting' | 'done' } : null
     return {
       ...m,
+      meta: nextMeta,
       text: m.content,
+      surface: surface ?? null,
       attachments: (meta.attachments ?? []).map(({ id, name, mime, size }) => ({ id, name, mime, size })),
       taskId: m.ticketId ?? null,
       task,
@@ -407,6 +411,24 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     const created = conversations.message(result.messageId)!
     return c.json({ message: enrichMessage(created), deliveredTo: result.deliveredTo }, 201)
   })
+  // Generative UI Surfaces (A2UI v1.0 JSON wire-compatible, one-shot action submission)
+  api.get('/surfaces/catalog', c => c.json(describeSurfaceCatalog()))
+  api.post('/surfaces/:id/action', async c => {
+    const principal = c.get('principal')
+    const input = await body(c, z.object({
+      actionId: z.string().trim().min(1).max(48),
+      values: z.record(z.string(), z.unknown()).optional(),
+    }))
+    const sendingDevice: SendingDevice | undefined = !principal.isLocalAdmin
+      ? { id: principal.device.id, name: principal.device.name, kind: principal.device.kind, display: principal.device.display }
+      : undefined
+    const res = rt.engine.submitSurfaceAction(c.req.param('id'), {
+      actionId: input.actionId,
+      ...(input.values ? { values: input.values } : {}),
+      ...(sendingDevice ? { device: sendingDevice } : {}),
+    })
+    return c.json({ surface: res.surface, deliveredTo: res.deliveredTo, messageIds: res.messageIds, ...(res.ticketId ? { ticketId: res.ticketId } : {}) })
+  })
   // Voice (TTS & STT for any client with `chat` scope)
   api.post('/speech', async c => {
     const input = await body(c, z.object({ text: z.string().trim().min(1).max(4000), voice: z.string().max(64).optional(), format: z.enum(['mp3', 'wav', 'opus', 'aac', 'flac']).optional() }))
@@ -511,10 +533,24 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       return c.json(found)
     }
     const ticket = rt.engine.ticket(id)
-    return c.json({ ticket: ticketView(rt.engine, ticket, rt.reviewer.pending(ticket.id), rt.agents), reports: reportsOf(rt.store, ticket.id), transcript: transcript(rt.agents, ticket.sessionId),
-      running: rt.agents.isRunning(ticket.sessionId), jobs: rt.agents.jobs.running(ticket.sessionId), approvals: rt.reviewer.pending(ticket.id),
-      browser: rt.browser.hasPage(ticket.id), project: rt.engine.projectOf(ticket) ?? null, usage: rt.engine.usageOf(ticket.id),
-      files: rt.engine.artifacts({ ticketId: ticket.id }).map(a => ({ id: a.id, name: a.name, size: a.size })) })
+    const view = ticketView(rt.engine, ticket, rt.reviewer.pending(ticket.id), rt.agents)
+    const reports = reportsOf(rt.store, ticket.id)
+    const items = transcript(rt.agents, ticket.sessionId)
+    const running = rt.agents.isRunning(ticket.sessionId)
+    const timeline = buildTicketTimeline(items, { ticket: view, reports, running })
+    return c.json({
+      ticket: view,
+      reports,
+      transcript: items,
+      running,
+      jobs: rt.agents.jobs.running(ticket.sessionId),
+      approvals: rt.reviewer.pending(ticket.id),
+      browser: rt.browser.hasPage(ticket.id),
+      project: rt.engine.projectOf(ticket) ?? null,
+      usage: rt.engine.usageOf(ticket.id),
+      files: rt.engine.artifacts({ ticketId: ticket.id }).map(a => ({ id: a.id, name: a.name, size: a.size })),
+      ...timeline,
+    })
   })
   api.post('/tickets/:id/stop', c => {
     const id = c.req.param('id')
@@ -720,10 +756,16 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     return c.json({ goal: guard(() => rt.goals.update(c.req.param('id'), patch)) })
   })
   api.delete('/goals/:id', c => { rt.goals.remove(c.req.param('id')); return c.body(null, 204) })
-  /** A step the owner adds under a goal (from 拆成几步 or by hand). */
+  /** Creates a top-level goal or a sub-step under `parentId` (from 拆成几步 or mobile/client forms). */
   api.post('/goals', async c => {
-    const input = await body(c, z.object({ title: z.string().trim().min(1).max(40), target: z.number().positive(), unit: z.string().max(8).optional(),
-      style: z.enum(['amount', 'days']).optional(), parentId: z.string() }).strict())
+    const input = await body(c, z.object({
+      title: z.string().trim().min(1).max(40),
+      target: z.number().positive(),
+      unit: z.string().max(8).optional(),
+      style: z.enum(['amount', 'days']).optional(),
+      note: z.string().max(60).optional(),
+      parentId: z.string().min(1).max(40).optional(),
+    }).strict())
     return c.json({ goal: guard(() => rt.goals.create(input)) }, 201)
   })
   api.put('/goals/order', async c => { const { ids } = await body(c, z.object({ ids: z.array(z.string()).max(200) })); return c.json({ goals: guard(() => rt.goals.reorder(ids)) }) })
@@ -1492,5 +1534,26 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   } else if (rt.config.web) {
     app.get('/', c => c.html('<p>Web UI 未构建：运行 <code>pnpm build</code>，或在开发时使用 <code>pnpm dev</code>（http://localhost:5173）。</p>'))
   }
+
+  // Allow clients on HTTP stacks without native PATCH (e.g. HarmonyOS API < 26) to tunnel PATCH over POST + X-HTTP-Method-Override.
+  const baseFetch = app.fetch.bind(app)
+  app.fetch = (req, env, executionCtx) => {
+    if (req.method === 'POST' && req.headers.get('x-http-method-override')?.toUpperCase() === 'PATCH') {
+      const url = new URL(req.url, 'http://localhost')
+      if (url.pathname.startsWith('/v1/')) {
+        const headers = new Headers(req.headers)
+        headers.delete('x-http-method-override')
+        const init: RequestInit & { duplex?: 'half' } = {
+          method: 'PATCH',
+          headers,
+          body: req.body,
+          ...(req.body ? { duplex: 'half' } : {}),
+        }
+        return baseFetch(new Request(req.url, init), env, executionCtx)
+      }
+    }
+    return baseFetch(req, env, executionCtx)
+  }
+
   return app
 }

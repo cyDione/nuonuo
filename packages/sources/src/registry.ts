@@ -2,7 +2,7 @@
  * SourceRegistry: owns the installed source kinds and their saved settings, starts and stops them, and serves the engine
  * (who may ask for work, outgoing messages through the `reply` effect) and the agents (tools, prompt text, environment).
  */
-import type { AgentExtensions, CalendarBackend, Engine, SourcePort, Ticket, ToolPolicy } from '@nuonuo/core'
+import { validateSurface, type AgentExtensions, type CalendarBackend, type Engine, type SourcePort, type Ticket, type ToolPolicy } from '@nuonuo/core'
 import { kvGet, kvSet, schema, type Effects, type Store } from '@nuonuo/db'
 import type { ToolSet } from 'ai'
 import type { Health, OutgoingMessage, SavedFile, SourceContext, SourceKind } from './kind'
@@ -291,7 +291,8 @@ export class SourceRegistry implements SourcePort {
       },
       notify: (text, opts) => {
         const conversationId = registry.engine.mirrorConversation(`${kind.id}:notices`, { title: opts?.title ?? `🔔 ${kind.title}` })
-        registry.engine.reply({ conversationId, text })
+        const surface = opts?.surface ? validateSurface(opts.surface) : undefined
+        registry.engine.reply({ conversationId, text, ...(surface ? { extra: { surface } } : {}) })
       },
     }
     return { kind, ctx, abort }

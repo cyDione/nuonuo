@@ -2,9 +2,11 @@
  * Domain types, adapted for a single owner from dsh-superagent's model (MIT): a Source's events are Triggers on Threads;
  * the router turns them into Tickets (units of authorized work) whose Workers subscribe to the Threads they came from.
  */
+import type { NuonuoSurface } from './surface'
+
 export type ReportStatus = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
 
-export interface HumanAction { question: string; options?: string[]; kind?: 'question' | 'handoff' }
+export interface HumanAction { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface }
 
 export interface Report { status: ReportStatus; summary: string; humanAction?: HumanAction; files?: string[]; at: number }
 

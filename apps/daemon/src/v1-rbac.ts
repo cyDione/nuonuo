@@ -41,6 +41,8 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
     v1SubPath.startsWith('/uploads/') ||
     v1SubPath === '/speech' ||
     v1SubPath === '/transcribe' ||
+    v1SubPath === '/surfaces/catalog' ||
+    v1SubPath.startsWith('/surfaces/') ||
     v1SubPath === '/settings/client-prefs'
   ) {
     return 'chat'

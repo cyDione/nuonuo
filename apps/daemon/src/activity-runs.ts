@@ -17,6 +17,37 @@ export interface CurrentStep {
   status: 'running' | 'done' | 'failed'
 }
 
+export interface TicketTimelineStep {
+  id: string
+  callId: string
+  tool: string
+  iconKind: StepIconKind
+  title: string
+  brief: string
+  status: 'running' | 'done' | 'failed'
+  commandOrInput: string
+  outputText: string
+  input?: unknown
+  note?: string
+  durationMs: number
+  startedAt: number
+  finishedAt: number
+}
+
+export interface TicketTimelineThought {
+  id: string
+  kind: 'reasoning' | 'text'
+  text: string
+  at: number
+}
+
+export interface TicketTimelineData {
+  summaryHeadline: string
+  fullSummary: string
+  steps: TicketTimelineStep[]
+  thoughts: TicketTimelineThought[]
+}
+
 /** Whitelist of substantive Router tools that should appear as activity items in the RightPane Activity tab. */
 export const ROUTER_ACTION_TOOLS = new Set([
   'update_my_settings',
@@ -451,8 +482,434 @@ export function classifyToolIcon(tool: string): StepIconKind {
     case 'forget':
     case 'search_memory':
       return 'memory'
+    case 'report':
+    case 'finish':
+    case 'complete':
+      return 'check'
     default:
       return 'terminal'
+  }
+}
+
+function stripLineNoise(line: string): string {
+  let s = line.trim()
+  if (!s) return ''
+  s = s.replace(/^#{1,6}\s+/, '')
+  s = s.replace(/^[-*•>]\s+/, '')
+  s = s.replace(/\*\*([^*]+)\*\*/g, '$1')
+  s = s.replace(/__([^_]+)__/g, '$1')
+  s = s.replace(/`([^`]+)`/g, '$1')
+  s = s.replace(/(\.{2,}|…+)\s*$/g, '').trim()
+  return s
+}
+
+function looksLikeNoiseLine(line: string): boolean {
+  if (!line) return true
+  if (/^[-=_*|`~.\s…]+$/.test(line)) return true
+  if (/^[}\],;]+$/.test(line)) return true
+  if (/^"[^"]+"\s*:/.test(line)) return true
+  if (/^={2,}\s*.*\s*={2,}$/.test(line) || /^={3,}/.test(line)) return true
+  if (line.startsWith('{') || line.startsWith('[') || line.startsWith('```') || line.startsWith('|')) return true
+  if (
+    line.startsWith('已运行 ') ||
+    line.startsWith('echo ') ||
+    line.startsWith('curl ') ||
+    line.startsWith('$ ') ||
+    line.startsWith('/opt/') ||
+    line.startsWith('/usr/')
+  ) {
+    return true
+  }
+  return false
+}
+
+function extractCleanSentence(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  const delims = ['。', '！', '？', '；', '. ', '! ', '? ']
+  let firstEnd = -1
+  for (const delim of delims) {
+    const idx = clean.indexOf(delim)
+    if (idx > 0 && (firstEnd < 0 || idx < firstEnd)) {
+      firstEnd = idx + (delim.length === 1 ? 1 : 0)
+    }
+  }
+  if (firstEnd > 0 && firstEnd <= maxLen) return clean.slice(0, firstEnd).trim()
+  if (clean.length <= maxLen) return clean
+  const slice = clean.slice(0, maxLen)
+  const breakChars = ['，', '、', ',', ' ']
+  let bestCut = -1
+  for (const ch of breakChars) {
+    const idx = slice.lastIndexOf(ch)
+    if (idx >= 12 && idx > bestCut) bestCut = idx
+  }
+  return (bestCut >= 12 ? slice.slice(0, bestCut) : slice).trim()
+}
+
+/**
+ * Produces a clean, complete single sentence for activity cards and detail headlines.
+ * Strips markdown syntax, shell commands, JSON fragments, and trailing ellipsis.
+ */
+export function cleanActivityCardSummary(raw: string | null | undefined): string {
+  if (!raw || !raw.trim()) return ''
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  let picked = ''
+  let inFence = false
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const candidate = stripLineNoise(line)
+    if (!candidate || looksLikeNoiseLine(candidate)) continue
+    picked = candidate
+    break
+  }
+  if (!picked) return ''
+  return extractCleanSentence(picked, 44)
+}
+
+function cleanStepLabelForCard(raw: string): string {
+  let s = raw.replace(/\s+/g, ' ').trim()
+  s = s.replace(/(\.{2,}|…+)\s*$/g, '').trim()
+  if (s.startsWith('已运行 ') || s.startsWith('正在运行 ')) {
+    const prefix = s.startsWith('正在运行 ') ? '正在' : ''
+    const cmd = s.replace(/^(?:正在|已)运行\s+/, '').trim()
+    if (cmd.includes('curl') || cmd.includes('ping')) return `${prefix}执行网络诊断命令`
+    if (cmd.length > 26) return `${prefix}执行终端命令`
+    return `${prefix ? '正在运行' : '运行'} ${cmd}`
+  }
+  if (s.length > 34) return extractCleanSentence(s, 34)
+  return s
+}
+
+/** Resolves the clean single-line summary shown on L1 activity cards for a TicketView. */
+export function resolveTicketCardSummary(opts: {
+  ended?: { outcome?: string; reason?: string | null } | null
+  latestReport?: { summary?: string | null } | null
+  currentStep?: CurrentStep | null
+}): string {
+  if (opts.ended) {
+    const cleanReport = cleanActivityCardSummary(opts.latestReport?.summary)
+    if (cleanReport) return cleanReport
+    if (opts.ended.reason && opts.ended.reason.trim()) {
+      return cleanActivityCardSummary(opts.ended.reason)
+    }
+    return ''
+  }
+  if (opts.currentStep) {
+    const stepLabel = cleanStepLabelForCard(opts.currentStep.label || opts.currentStep.tool)
+    if (stepLabel) return stepLabel
+  }
+  return cleanActivityCardSummary(opts.latestReport?.summary)
+}
+
+function extractInputField(input: unknown, field: string): string {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return ''
+  const val = (input as Record<string, unknown>)[field]
+  if (typeof val === 'string') return val.trim()
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val)
+  return ''
+}
+
+function formatTimelineInput(input: unknown): string {
+  if (input === undefined || input === null) return ''
+  for (const key of ['command', 'cmd', 'path', 'url', 'query', 'summary']) {
+    const v = extractInputField(input, key)
+    if (v) return v
+  }
+  try {
+    const text = JSON.stringify(input, null, 2)
+    return text === '{}' || text === 'null' ? '' : text
+  } catch {
+    return ''
+  }
+}
+
+function extractShellBannerLabels(cmd: string): string[] {
+  const labels: string[] = []
+  const seen = new Set<string>()
+  const re = /echo\s+["']={2,}\s*([^="'\n]+?)\s*={2,}["']/g
+  let match = re.exec(cmd)
+  while (match !== null && labels.length < 3) {
+    const label = (match[1] ?? '').trim()
+    if (label && !seen.has(label)) {
+      seen.add(label)
+      labels.push(label)
+    }
+    match = re.exec(cmd)
+  }
+  return labels
+}
+
+function pickFirstRealCommandLine(cmd: string): string {
+  const lines = cmd.replace(/\r\n/g, '\n').split('\n')
+  for (const line of lines) {
+    const s = line.trim()
+    if (!s || s.startsWith('#') || s === 'set -e' || s === 'set -euo pipefail') continue
+    return s
+  }
+  return cmd.trim()
+}
+
+function baseName(p: string): string {
+  const clean = p.replace(/\/+$/, '')
+  const idx = clean.lastIndexOf('/')
+  return idx >= 0 && idx < clean.length - 1 ? clean.slice(idx + 1) : clean
+}
+
+function shortHost(rawUrl: string): string {
+  const stripped = rawUrl.replace(/^https?:\/\//i, '')
+  const slash = stripped.indexOf('/')
+  return slash > 0 ? stripped.slice(0, slash) : stripped
+}
+
+function buildTimelineStepTitle(
+  tool: string,
+  input: unknown,
+  status: 'running' | 'done' | 'failed',
+  workDir?: string,
+  actionTitle?: string,
+): string {
+  const t = tool.trim().toLowerCase()
+  const cmd = extractInputField(input, 'command') || extractInputField(input, 'cmd')
+  const pathStr = extractInputField(input, 'path')
+  const urlStr = extractInputField(input, 'url')
+  const queryStr = extractInputField(input, 'query')
+
+  if (t === 'report' || t === 'finish' || t === 'complete') {
+    return '整理并提交执行总结'
+  }
+  if (t === 'shell' || t === 'local_shell' || t === 'computer' || t === 'exec' || t === 'bash' || t.startsWith('job_') || t.startsWith('local_job_')) {
+    if (t === 'job_status' || t === 'local_job_status') {
+      return status === 'running' ? '正在检查后台进程' : status === 'failed' ? '检查后台进程失败' : '检查后台进程'
+    }
+    if (t === 'job_stop' || t === 'local_job_stop') {
+      return '终止后台进程'
+    }
+    if (cmd) {
+      const banners = extractShellBannerLabels(cmd)
+      if (banners.length === 1) {
+        const prefix = status === 'running' ? '正在检查：' : status === 'failed' ? '检查异常：' : '检查：'
+        return `${prefix}${banners[0]}`
+      }
+      if (banners.length >= 2) {
+        const suffix = banners.length > 2 ? '等' : ''
+        const prefix = status === 'running' ? '正在诊断：' : status === 'failed' ? '诊断异常：' : '诊断：'
+        return `${prefix}${banners[0]}、${banners[1]}${suffix}`
+      }
+      const firstLine = pickFirstRealCommandLine(cmd)
+      const prefix = status === 'running' ? '正在执行：' : status === 'failed' ? '执行失败：' : '执行命令：'
+      return `${prefix}${extractCleanSentence(firstLine, 32)}`
+    }
+    return status === 'running' ? '正在执行终端命令' : '执行终端命令'
+  }
+  if (t === 'read_file' && pathStr) {
+    return `读取 ${baseName(relativeDisplayPath(pathStr, workDir) || pathStr)}`
+  }
+  if ((t === 'write_file' || t === 'edit_file') && pathStr) {
+    return `更新 ${baseName(relativeDisplayPath(pathStr, workDir) || pathStr)}`
+  }
+  if ((t === 'list_dir' || t === 'find_files') && pathStr) {
+    return `浏览 ${relativeDisplayPath(pathStr, workDir) || pathStr}`
+  }
+  if (t.includes('search') && queryStr) {
+    return `检索：${extractCleanSentence(queryStr, 28)}`
+  }
+  if ((t === 'web_fetch' || t === 'browser_open') && urlStr) {
+    return `访问 ${shortHost(urlStr)}`
+  }
+  if (t === 'get_my_settings') {
+    return '读取当前助理设置'
+  }
+  if (isRouterActionTool(tool)) {
+    if (actionTitle) return status === 'failed' ? `${actionTitle}失败` : actionTitle
+    const desc = describeRouterAction(tool, input, status === 'failed' ? { ok: false } : undefined)
+    return status === 'failed' ? `${desc.title}失败` : desc.title
+  }
+  return describeStepLabel(tool, input, status, workDir)
+}
+
+function buildTimelineStepBrief(
+  tool: string,
+  input: unknown,
+  rawOutput: string,
+  status: 'running' | 'done' | 'failed',
+  actionSummary?: string,
+): string {
+  if (status === 'running') return '正在等待执行结果'
+  const t = tool.trim().toLowerCase()
+  if (t === 'report' || t === 'finish' || t === 'complete') {
+    const summary = cleanActivityCardSummary(extractInputField(input, 'summary'))
+    return summary || '已完成阶段总结汇报'
+  }
+  if (isRouterActionTool(tool) && actionSummary) {
+    return cleanActivityCardSummary(actionSummary) || actionSummary
+  }
+  const cleanOut = cleanActivityCardSummary(rawOutput)
+  if (cleanOut) return cleanOut
+  if (status === 'failed') return '执行返回异常，点击查看完整输出'
+  const pathStr = extractInputField(input, 'path')
+  if (pathStr) return pathStr
+  const urlStr = extractInputField(input, 'url')
+  if (urlStr) return urlStr
+  if (rawOutput.trim()) return `已完成 ${tool}，点击查看完整返回`
+  return '已完成'
+}
+
+/**
+ * Builds the canonical structured timeline (`summaryHeadline`, `fullSummary`, `steps`, `thoughts`)
+ * for `GET /v1/tickets/:id` (both Worker tickets and virtual `act_*` Router Action runs).
+ */
+export function buildTicketTimeline(
+  items: { id: string; kind: string; [k: string]: unknown }[],
+  opts: {
+    ticket: Pick<TicketView, 'kind' | 'title' | 'directory' | 'stage' | 'ended' | 'latestReport' | 'currentStep' | 'createdAt' | 'updatedAt'>
+    reports?: { summary?: string | null }[]
+    running: boolean
+  },
+): TicketTimelineData {
+  const t = opts.ticket
+  let fullSummary = ''
+  if (t.latestReport?.summary && t.latestReport.summary.trim()) {
+    fullSummary = t.latestReport.summary.trim()
+  } else if (opts.reports && opts.reports.length > 0) {
+    // reportsOf() returns descending by `at`; find the most recent non-empty summary
+    for (const rep of opts.reports) {
+      if (rep.summary && rep.summary.trim()) {
+        fullSummary = rep.summary.trim()
+        break
+      }
+    }
+  }
+
+  const summaryHeadline = cleanActivityCardSummary(fullSummary)
+  const resultsByCallId = new Map<string, { output: unknown; at: number }>()
+  for (const item of items) {
+    if (item.kind === 'tool-result' && typeof item.callId === 'string' && item.callId) {
+      resultsByCallId.set(item.callId, { output: item.output, at: Number(item.at ?? 0) })
+    }
+  }
+
+  const steps: TicketTimelineStep[] = []
+  const thoughts: TicketTimelineThought[] = []
+  let stepSeq = 0
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx]!
+    if (item.kind === 'tool-call') {
+      stepSeq += 1
+      const callId = typeof item.callId === 'string' && item.callId ? item.callId : `step_${stepSeq}`
+      const toolName = typeof item.tool === 'string' && item.tool ? item.tool : 'tool'
+      const matched = resultsByCallId.get(callId)
+      const rawOut =
+        matched && matched.output !== undefined && matched.output !== null
+          ? typeof matched.output === 'string'
+            ? matched.output
+            : JSON.stringify(matched.output, null, 1)
+          : ''
+      const startedAt = Number(item.at ?? 0)
+      const finishedAt = matched ? matched.at : 0
+      const durationMs = finishedAt > 0 && startedAt > 0 ? Math.max(0, finishedAt - startedAt) : 0
+
+      let status: 'running' | 'done' | 'failed'
+      if (!matched) {
+        if (opts.running || (!t.ended && t.stage !== 'ended' && t.stage !== 'person/failed')) {
+          status = 'running'
+        } else if (t.ended?.outcome === 'completed') {
+          status = 'done'
+        } else {
+          status = 'failed'
+        }
+      } else {
+        status = isToolOutputError(matched.output) ? 'failed' : 'done'
+      }
+
+      const noteParts: string[] = []
+      for (let j = idx + 1; j < items.length; j++) {
+        const next = items[j]!
+        if (next.kind === 'tool-call') break
+        if (next.kind === 'text' || next.kind === 'reasoning' || next.kind === 'thinking') {
+          const txt = String(next.text ?? next.message ?? '').trim()
+          if (txt) noteParts.push(txt)
+        }
+      }
+
+      const isActionStep = t.kind === 'action' && isRouterActionTool(toolName)
+      const title = buildTimelineStepTitle(
+        toolName,
+        item.input,
+        status,
+        t.directory || undefined,
+        isActionStep ? t.title : undefined,
+      )
+      const brief = buildTimelineStepBrief(
+        toolName,
+        item.input,
+        rawOut,
+        status,
+        isActionStep ? fullSummary : undefined,
+      )
+      const iconKind: StepIconKind = status === 'failed' ? 'error' : classifyToolIcon(toolName)
+
+      steps.push({
+        id: String(item.id || `tc_${stepSeq}`),
+        callId,
+        tool: toolName,
+        iconKind,
+        title,
+        brief,
+        status,
+        commandOrInput: formatTimelineInput(item.input),
+        outputText: rawOut.trim(),
+        ...(item.input !== undefined ? { input: item.input } : {}),
+        ...(noteParts.length > 0 ? { note: noteParts.join('\n\n') } : {}),
+        durationMs,
+        startedAt,
+        finishedAt,
+      })
+    } else if (item.kind === 'reasoning' || item.kind === 'thinking' || item.kind === 'text') {
+      const body = String(item.text ?? item.message ?? '').trim()
+      if (body) {
+        thoughts.push({
+          id: String(item.id || `th_${thoughts.length + 1}`),
+          kind: item.kind === 'text' ? 'text' : 'reasoning',
+          text: body,
+          at: Number(item.at ?? 0),
+        })
+      }
+    }
+  }
+
+  if (steps.length === 0 && t.currentStep) {
+    const st: 'running' | 'done' | 'failed' =
+      t.currentStep.status === 'failed'
+        ? 'failed'
+        : t.currentStep.status === 'running'
+          ? 'running'
+          : 'done'
+    steps.push({
+      id: 'current_step_fallback',
+      callId: 'current',
+      tool: t.currentStep.tool || 'worker',
+      iconKind: st === 'failed' ? 'error' : classifyToolIcon(t.currentStep.tool || ''),
+      title: cleanStepLabelForCard(t.currentStep.label || t.currentStep.tool || '执行步骤'),
+      brief: summaryHeadline,
+      status: st,
+      commandOrInput: t.currentStep.label || '',
+      outputText: fullSummary,
+      durationMs: Math.max(0, (t.updatedAt ?? 0) - (t.createdAt ?? 0)),
+      startedAt: t.createdAt,
+      finishedAt: t.updatedAt,
+    })
+  }
+
+  return {
+    summaryHeadline,
+    fullSummary,
+    steps,
+    thoughts,
   }
 }
 
@@ -563,6 +1020,10 @@ export interface RouterActionRunDetail {
   project: null
   usage: { tokens: number; costUsd: number }
   files: []
+  summaryHeadline: string
+  fullSummary: string
+  steps: TicketTimelineStep[]
+  thoughts: TicketTimelineThought[]
 }
 
 function cleanRouterInputText(raw: string): string {
@@ -674,6 +1135,22 @@ export function extractRouterActionRuns(
       const stepCalls = inspectCalls.length + 1
       const stepStatus: 'done' | 'failed' = isError ? 'failed' : 'done'
 
+      const currentStep: CurrentStep = {
+        tool: toolName,
+        label: describeStepLabel(toolName, item.input, stepStatus),
+        status: stepStatus,
+      }
+      const latestReport = {
+        status: (isError ? 'failed' : 'ready') as 'ready' | 'failed',
+        summary,
+        at: endedAt,
+      }
+      const ended = {
+        at: endedAt,
+        by: 'router' as const,
+        outcome: (isError ? 'stopped' : 'completed') as 'completed' | 'stopped',
+      }
+
       const ticket: TicketView = {
         approvals: [],
         id: actId,
@@ -686,43 +1163,35 @@ export function extractRouterActionRuns(
         conversationId: turn.conversationId,
         source: 'webchat',
         directory: '',
-        latestReport: {
-          status: isError ? 'failed' : 'ready',
-          summary,
-          at: endedAt,
-        },
+        latestReport,
         attention: null,
-        ended: {
-          at: endedAt,
-          by: 'router',
-          outcome: isError ? 'stopped' : 'completed',
-        },
+        ended,
         createdAt: startedAt,
         updatedAt: endedAt,
         proactive: false,
         why: null,
         stepCount: stepCalls,
-        currentStep: {
-          tool: toolName,
-          label: describeStepLabel(toolName, item.input, stepStatus),
-          status: stepStatus,
-        },
+        currentStep,
         iconKind,
         runningJobs: 0,
+        cardSummary: resolveTicketCardSummary({ ended, latestReport, currentStep }),
       }
+
+      const reports = [
+        {
+          id: 1,
+          ticketId: actId,
+          status: (isError ? 'failed' : 'ready') as 'ready' | 'failed',
+          summary,
+          humanAction: null,
+          at: endedAt,
+        },
+      ]
+      const timeline = buildTicketTimeline(sliceTranscript, { ticket, reports, running: false })
 
       const detail: RouterActionRunDetail = {
         ticket,
-        reports: [
-          {
-            id: 1,
-            ticketId: actId,
-            status: isError ? 'failed' : 'ready',
-            summary,
-            humanAction: null,
-            at: endedAt,
-          },
-        ],
+        reports,
         transcript: sliceTranscript,
         running: false,
         jobs: [],
@@ -731,6 +1200,7 @@ export function extractRouterActionRuns(
         project: null,
         usage: { tokens: 0, costUsd: 0 },
         files: [],
+        ...timeline,
       }
 
       detailsById.set(actId, detail)

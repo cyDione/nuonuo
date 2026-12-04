@@ -13,8 +13,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { getPrefs, usePrefs } from './prefs'
-import { api, ApiError, upload, type Artifact, type Conversation, type Message, type RolesResponse } from './api'
+import { api, ApiError, upload, type Artifact, type Conversation, type Message, type NuonuoSurface, type RolesResponse } from './api'
 import { ChatCard, Compacted, FindBar, OpenChip, PendingFiles, QuoteBar, QuoteInBubble, SentFiles, type Pending } from './chatparts'
+import { SurfaceView } from './surface'
 import { getLiveState, pendingReplyPollInterval, useLive } from './live'
 import { Avatar, usePersona } from './persona'
 import { go } from './route'
@@ -102,6 +103,11 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
   const all = (tickets.data?.tickets ?? []).filter(t => t.conversationId === id)
   const mine = all.filter(t => t.stage !== 'ended')
   const asks = mine.filter(needsOwner)
+  const renderedSurfaceIds = new Set(
+    messages
+      .map(m => (m.surface ?? (m.meta?.surface as NuonuoSurface | undefined))?.surfaceId)
+      .filter((s): s is string => Boolean(s)),
+  )
   const working = mine.filter(t => t.stage === 'working' || t.stage === 'queued')
   const last = said.at(-1)
   const awaitingDelivery = all.some(t => t.ended && Date.now() - t.ended.at < 60_000 && !messages.some(m => (m.ticketId === t.id && m.meta?.result) || m.meta?.result?.ticketId === t.id))
@@ -296,7 +302,10 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
           </div>)}
           {busy && <div className="mt-4"><Bubble fresh><Typing /></Bubble></div>}
           {learned.map(l => <div key={l.id} className="anim-rise mt-2"><LearnedNote l={l} name={persona.name} onUndone={() => setLearned(v => v.filter(x => x.id !== l.id))} /></div>)}
-          {asks.map(t => <div key={t.id} className="anim-rise mt-2 max-w-[440px]"><NeedsYou t={t} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => send(text, ticketId)} onEdit={v => { setText(v); requestAnimationFrame(() => { const el = inputRef.current; if (el) { el.focus(); el.setSelectionRange(v.length, v.length) } }) }} /></div>)}
+          {asks.map(t => {
+            const hideSurface = Boolean(t.attention?.surface && renderedSurfaceIds.has(t.attention.surface.surfaceId))
+            return <div key={t.id} className="anim-rise mt-2 max-w-[460px]"><NeedsYou t={t} hideSurface={hideSurface} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => send(text, ticketId)} onEdit={v => { setText(v); requestAnimationFrame(() => { const el = inputRef.current; if (el) { el.focus(); el.setSelectionRange(v.length, v.length) } }) }} /></div>
+          })}
         </div>}
     </div>
     {behind && <button onClick={() => toBottom(true)} className="anim-pop press absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full bg-ink px-3.5 py-1.5 text-xs font-medium text-ink-fg shadow-lg"><ArrowDown size={13} />{tx('新消息')}</button>}
@@ -439,12 +448,14 @@ function Item({ m, fresh, tapback, name, actions, onBubbleStep }: { m: Message; 
       </div>
     </div>}
   </div>
+  const surface = m.surface ?? (m.meta?.surface as NuonuoSurface | undefined)
   return <div className="msg space-y-1.5">
     {bubbles.length > 1 ? <div className="space-y-1.5">
       {bubbles.slice(0, visibleCount).map((b, idx) => <Bubble key={idx} fresh={fresh} aside={visibleCount >= bubbles.length && idx === bubbles.length - 1 ? <MsgActions m={m} actions={actions} /> : undefined}><div className="prose-chat text-[15px]"><ReactMarkdown remarkPlugins={[remarkGfm]}>{b}</ReactMarkdown></div></Bubble>)}
       {visibleCount < bubbles.length && <div className="mt-1.5"><Bubble><Typing /></Bubble></div>}
     </div> : <Bubble fresh={fresh} aside={<MsgActions m={m} actions={actions} />}><div className="prose-chat text-[15px]"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown></div></Bubble>}
-    {m.meta.card && <div className={cx(fresh && 'anim-rise')}><ChatCard card={m.meta.card} /></div>}
+    {surface && <div className={cx(fresh && 'anim-rise')}><SurfaceView surface={surface} /></div>}
+    {m.meta.card?.type === 'mac_permission' && <div className={cx(fresh && 'anim-rise')}><ChatCard card={m.meta.card} /></div>}
     {m.meta.open && <OpenChip open={m.meta.open} />}
     {m.meta.error && <div className="flex items-center gap-1 text-xs text-danger"><AlertTriangle size={12} />{m.meta.error}</div>}
     {m.meta.via && <div className="flex items-center gap-1 text-[11px] text-faint">

@@ -144,6 +144,34 @@ describe('AuthService security guarantees', () => {
       const { ticket: expiring } = auth.createResourceTicket('/v1/artifacts/art_1', principal, 2)
       now += 31_000
       expect(auth.verifyResourceTicket(expiring, '/v1/artifacts/art_1')).toBeUndefined()
+
+      // Query parameters in ticket request path are stripped so `/v1/browsers/screenshot?key=...` matches `/v1/browsers/screenshot`.
+      const { ticket: shotTicket } = auth.createResourceTicket('/v1/browsers/screenshot?key=local%3A1', principal, 2)
+      expect(auth.verifyResourceTicket(shotTicket, '/v1/browsers/screenshot')?.deviceId).toBe(b.device.id)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('allows idempotent mobile refresh retry within 15s when response was lost, while still revoking real replays', () => {
+    const store = openStore(':memory:')
+    let now = 1_700_000_000_000
+    try {
+      const auth = new AuthService(store, { now: () => now })
+      const b = auth.issueDeviceSession({ name: 'Pura X', kind: 'phone' }, FULL_ADMIN_SCOPES, { ip: '10.0.0.120', userAgent: 'HarmonyOS' }, 'pair_exchanged')
+
+      // Phone sends refresh, server rotates, but phone loses HTTP response before saving or using rotated token.
+      const r1 = auth.refresh(b.refreshToken, { ip: '10.0.0.120', userAgent: 'HarmonyOS' })
+      now += 3_000
+      // Retry within 15s from same IP + UA returns the exact same bundle without revoking family.
+      const r1Retry = auth.refresh(b.refreshToken, { ip: '10.0.0.120', userAgent: 'HarmonyOS' })
+      expect(r1Retry.refreshToken).toBe(r1.refreshToken)
+      expect(r1Retry.accessToken).toBe(r1.accessToken)
+
+      // Once the phone uses the new access token, replaying the old refresh token immediately revokes the family.
+      expect(auth.authenticateAccessToken(r1.accessToken)?.deviceId).toBe(b.device.id)
+      expect(() => auth.refresh(b.refreshToken, { ip: '10.0.0.120', userAgent: 'HarmonyOS' })).toThrow(/重放/)
+      expect(auth.authenticateAccessToken(r1.accessToken)).toBeUndefined()
     } finally {
       store.close()
     }
@@ -184,6 +212,8 @@ describe('v1 default-deny RBAC matrix', () => {
     expect(requiredScopeFor('/events', 'GET')).toBeNull()
     expect(requiredScopeFor('/conversations/main/messages', 'POST')).toBe('chat')
     expect(requiredScopeFor('/uploads/upl_1', 'GET')).toBe('chat')
+    expect(requiredScopeFor('/surfaces/catalog', 'GET')).toBe('chat')
+    expect(requiredScopeFor('/surfaces/srf_1/action', 'POST')).toBe('chat')
     expect(requiredScopeFor('/approvals', 'GET')).toBe('approvals')
     expect(requiredScopeFor('/tickets', 'GET')).toBe('tasks:read')
     expect(requiredScopeFor('/tickets/tkt_1/stop', 'POST')).toBe('tasks:write')

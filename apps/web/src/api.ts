@@ -1,5 +1,8 @@
 /** Typed calls to the unified `/v1/*` API via Bearer Access Token + single-flight refresh. */
 import { authedFetch } from './connection'
+import type { NuonuoSurface } from './surface'
+
+export type { NuonuoSurface, SurfaceComponent, SurfaceResolution, SurfaceTone } from './surface'
 
 export class ApiError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message) }
@@ -54,7 +57,7 @@ export interface Resolved { source: RoleId; model: ModelRef; effectiveReasoning?
 export interface RolesResponse { configs: Partial<Record<RoleId, RoleConfig>>; defaults?: Partial<Record<RoleId, ReasoningLevel>>; resolved: Record<RoleId, Resolved | null> }
 export interface Conversation { id: string; title: string; pinned: boolean; archived: boolean; createdAt: number; updatedAt: number; lastMessage?: string | null
   source: string; origin: 'owner' | 'agent'; threadId: string | null; meta: { url?: string; [k: string]: unknown }; unread?: number; lastReadAt?: number }
-export interface Message { id: string; conversationId: string; role: 'user' | 'assistant' | 'system' | 'event'; content: string; meta: { bubbles?: string[]; [k: string]: any }; ticketId: string | null; triggerId: string | null; createdAt: number }
+export interface Message { id: string; conversationId: string; role: 'user' | 'assistant' | 'system' | 'event'; content: string; meta: { bubbles?: string[]; [k: string]: any }; surface?: NuonuoSurface | null; ticketId: string | null; triggerId: string | null; createdAt: number }
 export interface UsageRow { role: RoleId; providerId: string; model: string; calls: number; failures: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; reasoningTokens: number; costUsd: number | null }
 export interface Check { id: string; label: string; status: 'ok' | 'warn' | 'error'; detail: string; fix?: string }
 export interface Release { tag: string; version: string; url: string; notes: string; publishedAt: string | null; hasPackage: boolean }
@@ -74,10 +77,10 @@ export interface Health { ok: boolean; version: string; protocol?: string; webUi
 export type Stage = 'person/approve' | 'person/answer' | 'person/blocked' | 'person/failed' | 'queued' | 'working' | 'idle' | 'ended'
 export type StepIconKind = 'file' | 'terminal' | 'web' | 'settings' | 'memory' | 'error' | 'check'
 export interface CurrentStep { tool: string; label: string; status: 'running' | 'done' | 'failed' }
-export interface Report { status: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; summary: string; humanAction?: { question: string; options?: string[]; kind?: 'question' | 'handoff' }; at: number }
+export interface Report { status: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; summary: string; humanAction?: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface }; at: number }
 export interface Ticket {
   id: string; title: string; name: string; note: string | null; stage: Stage; stageLabel: string; conversationId: string | null; source: string; directory: string
-  latestReport: Report | null; attention: { question: string; options?: string[]; kind?: 'question' | 'handoff'; at: number } | null
+  latestReport: Report | null; attention: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface; at: number } | null
   approvals: { id: string; command: string; reason: string; risk: string; createdAt: number; card?: ApprovalCard | null; standing?: boolean }[]
   ended: { at: number; by: string; outcome: 'completed' | 'stopped' | 'dropped'; reason?: string } | null; createdAt: number; updatedAt: number
   proactive: boolean; why: string | null
@@ -86,6 +89,7 @@ export interface Ticket {
   currentStep?: CurrentStep | null
   iconKind?: StepIconKind
   runningJobs?: number
+  cardSummary?: string
 }
 export interface Artifact { id: string; ticketId: string; path: string; name: string; size: number; createdAt: number; title: string; conversationId: string | null; text: boolean }
 export interface ActivityEvent { id: string; source: string; actor: string; human: boolean; at: number; text: string; url: string | null; conversationId: string | null; thread: string
@@ -101,7 +105,43 @@ export type TranscriptItem =
   | { id: string; kind: 'tool-result'; callId: string; tool: string; output: string; at: number }
   | { id: string; kind: 'marker'; type: string; message?: string; at: number }
   | { id: string; kind: 'compaction'; summary: string; at: number }
-export interface TicketDetail { ticket: Ticket; reports: (Report & { id: number; humanAction: Report['humanAction'] | null })[]; transcript: TranscriptItem[]; running: boolean; jobs: { jobId: string; command: string; startedAt: number }[]; browser: boolean; project: string | null; usage: { tokens: number; costUsd: number | null }; files?: { id: string; name: string; size: number }[] }
+export interface TicketTimelineStep {
+  id: string
+  callId: string
+  tool: string
+  iconKind: StepIconKind
+  title: string
+  brief: string
+  status: 'running' | 'done' | 'failed'
+  commandOrInput: string
+  outputText: string
+  input?: any
+  note?: string
+  durationMs: number
+  startedAt: number
+  finishedAt: number
+}
+export interface TicketTimelineThought {
+  id: string
+  kind: 'reasoning' | 'text'
+  text: string
+  at: number
+}
+export interface TicketDetail {
+  ticket: Ticket
+  reports: (Report & { id: number; humanAction: Report['humanAction'] | null })[]
+  transcript: TranscriptItem[]
+  running: boolean
+  jobs: { jobId: string; command: string; startedAt: number }[]
+  browser: boolean
+  project: string | null
+  usage: { tokens: number; costUsd: number | null }
+  files?: { id: string; name: string; size: number }[]
+  summaryHeadline?: string
+  fullSummary?: string
+  steps?: TicketTimelineStep[]
+  thoughts?: TicketTimelineThought[]
+}
 export interface SandboxSettings { mode: 'off' | 'external' | 'all'; image: string; network: 'bridge' | 'none' }
 export interface ExecutionSettings { maxWorkers: number; foregroundSeconds: number; timeoutMinutes: number; blockedCommands: string[]; workspaceRoots: string[]; sandbox: SandboxSettings; environment?: 'auto' | 'local' }
 export type ComputerState = 'ready' | 'asleep' | 'waking' | 'off' | 'unconfigured' | 'error'

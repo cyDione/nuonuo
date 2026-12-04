@@ -88,7 +88,7 @@ export function v1Cors(config?: Pick<DaemonConfig, 'devOrigins'>): MiddlewareHan
     const headers: Record<string, string> = {
       'access-control-allow-origin': credentialed && origin ? origin : '*',
       'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-      'access-control-allow-headers': `authorization, content-type, last-event-id, ${LOCAL_ADMIN_HEADER}, x-nuonuo-client`,
+      'access-control-allow-headers': `authorization, content-type, last-event-id, x-http-method-override, ${LOCAL_ADMIN_HEADER}, x-nuonuo-client`,
       'access-control-expose-headers': 'x-nuonuo-protocol',
       'access-control-max-age': '86400',
       ...(credentialed ? { 'access-control-allow-credentials': 'true', vary: 'Origin' } : {}),

@@ -89,6 +89,52 @@ export interface Conversation {
 
 export interface Attachment { id: string; name: string; mime: string; size: number }
 
+export type SurfaceTone = 'default' | 'accent' | 'muted' | 'ok' | 'warn'
+
+export type SurfaceComponent =
+  | { id: string; component: 'Card'; title: string; subtitle?: string; badge?: string; tone?: SurfaceTone; children: string[] }
+  | { id: string; component: 'Column'; gap?: 'sm' | 'md'; children: string[] }
+  | { id: string; component: 'Row'; align?: 'start' | 'center' | 'between'; wrap?: boolean; children: string[] }
+  | { id: string; component: 'Divider' }
+  | { id: string; component: 'Text'; text: string; variant?: 'title' | 'body' | 'caption' | 'mono'; tone?: SurfaceTone }
+  | { id: string; component: 'KeyValue'; label: string; value: string; sublabel?: string; tone?: SurfaceTone; mono?: boolean }
+  | { id: string; component: 'Timeline'; items: { time: string; end?: string; title: string; subtitle?: string; highlight?: boolean }[]; emptyText?: string }
+  | { id: string; component: 'PlaceItem'; name: string; address?: string; note?: string; url?: string }
+  | { id: string; component: 'ChoiceGroup'; bind: string; label?: string; multiple?: boolean; variant?: 'chips' | 'list'; options: { value: string; label: string; description?: string; meta?: string; price?: number }[] }
+  | { id: string; component: 'ToggleRow'; bind: string; label: string; description?: string }
+  | { id: string; component: 'SliderField'; bind: string; label: string; min: number; max: number; step?: number; unit?: string; prefix?: string }
+  | { id: string; component: 'DateTimeField'; bind: string; label: string; mode?: 'date' | 'time' | 'datetime' }
+  | { id: string; component: 'TextField'; bind: string; label?: string; placeholder?: string; multiline?: boolean }
+  | { id: string; component: 'ActionBar'; actions: { id: string; label: string; style?: 'primary' | 'secondary' | 'ghost' }[] }
+
+export interface SurfaceResolution {
+  actionId: string
+  label: string
+  values: Record<string, unknown>
+  summary: string
+  at: number
+}
+
+export interface NuonuoSurface {
+  version: '1.0'
+  surfaceId: string
+  catalogId: string
+  root: string
+  components: SurfaceComponent[]
+  dataModel: Record<string, unknown>
+  interactive: boolean
+  status?: 'pending' | 'submitted'
+  resolution?: SurfaceResolution
+}
+
+export interface SurfaceCatalogInfo {
+  protocolVersion: '1.0'
+  catalogId: string
+  limits: { maxComponents: number; maxDepth: number }
+  components: string[]
+  functions: string[]
+}
+
 export interface Message {
   id: string
   conversationId: string
@@ -96,6 +142,7 @@ export interface Message {
   text: string
   content: string
   createdAt: number
+  surface?: NuonuoSurface | null
   attachments: Attachment[]
   taskId: string | null
   task: { id: string; title: string; state: 'working' | 'waiting' | 'done' } | null
@@ -114,6 +161,80 @@ export interface Approval {
   risk: string
   reason: string
   createdAt: number
+}
+
+export type StepIconKind = 'file' | 'terminal' | 'web' | 'settings' | 'memory' | 'error' | 'check'
+
+export interface CurrentStep {
+  tool: string
+  label: string
+  status: 'running' | 'done' | 'failed'
+}
+
+export interface TicketTimelineStep {
+  id: string
+  callId: string
+  tool: string
+  iconKind: StepIconKind
+  title: string
+  brief: string
+  status: 'running' | 'done' | 'failed'
+  commandOrInput: string
+  outputText: string
+  input?: unknown
+  note?: string
+  durationMs: number
+  startedAt: number
+  finishedAt: number
+}
+
+export interface TicketTimelineThought {
+  id: string
+  kind: 'reasoning' | 'text'
+  text: string
+  at: number
+}
+
+export interface Ticket {
+  id: string
+  kind?: 'ticket' | 'action'
+  title: string
+  name: string
+  note: string | null
+  stage: string
+  stageLabel: string
+  conversationId: string | null
+  source: string
+  directory: string
+  latestReport: { status: string; summary: string; at: number } | null
+  attention: { question: string; options?: string[]; kind?: string; surface?: NuonuoSurface; at: number } | null
+  ended: { at: number; by: string; outcome: string; reason?: string } | null
+  createdAt: number
+  updatedAt: number
+  proactive: boolean
+  why: string | null
+  stepCount?: number
+  currentStep?: CurrentStep | null
+  iconKind?: StepIconKind
+  runningJobs?: number
+  cardSummary?: string
+}
+
+export interface TicketDetail {
+  ticket: Ticket
+  reports: { id: number; status: string; summary: string; at: number }[]
+  transcript: { id: string; kind: string; [k: string]: unknown }[]
+  running: boolean
+  jobs: { jobId: string; command: string; startedAt: number }[]
+  approvals: unknown[]
+  browser: boolean
+  project: string | null
+  usage: { tokens: number; costUsd: number | null }
+  files?: { id: string; name: string; size: number }[]
+  summaryHeadline?: string
+  fullSummary?: string
+  steps?: TicketTimelineStep[]
+  thoughts?: TicketTimelineThought[]
 }
 
 export interface Notice { id: string; kind: string; title: string; body: string; silent: boolean; hash?: string }
@@ -407,8 +528,33 @@ export class NuonuoClient {
     return (await this.request<{ approvals: Approval[] }>('GET', '/approvals')).approvals
   }
 
+  async tickets(opts: { conversation?: string; includeActions?: boolean } = {}): Promise<Ticket[]> {
+    const q = new URLSearchParams()
+    if (opts.conversation) q.set('conversation', opts.conversation)
+    if (opts.includeActions === false) q.set('includeActions', '0')
+    const qs = q.toString()
+    return (await this.request<{ tickets: Ticket[] }>('GET', `/tickets${qs ? `?${qs}` : ''}`)).tickets
+  }
+
+  ticket(id: string): Promise<TicketDetail> {
+    return this.request<TicketDetail>('GET', `/tickets/${encodeURIComponent(id)}`)
+  }
+
   decide(id: string, approve: boolean, opts: { note?: string; scope?: 'once' | 'task' | 'always' } = {}): Promise<{ approval: Approval }> {
     return this.request('POST', `/approvals/${encodeURIComponent(id)}`, { approve, ...opts })
+  }
+
+  /** Fetches the active Nuonuo Surface Catalog metadata (`surfaces.v1`). */
+  surfaceCatalog(): Promise<SurfaceCatalogInfo> {
+    return this.request('GET', '/surfaces/catalog')
+  }
+
+  /** Submits a one-shot interactive Surface action (`pending` -> `submitted` snapshot) and wakes the target Worker/Router. */
+  submitSurfaceAction(surfaceId: string, actionId: string, values?: Record<string, unknown>): Promise<{ surface: NuonuoSurface; deliveredTo: string[]; messageIds: string[]; ticketId?: string }> {
+    return this.request('POST', `/surfaces/${encodeURIComponent(surfaceId)}/action`, {
+      actionId,
+      ...(values ? { values } : {}),
+    })
   }
 
   async devices(): Promise<Device[]> {

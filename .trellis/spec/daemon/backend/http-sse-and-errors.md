@@ -5,6 +5,7 @@
 - 所有业务接口统一挂载在 `/v1` 子应用下，**禁止新增任何 `/api/*` 路由**。
 - **PATCH 兼容降级**：`/v1/*` 中间件拦截 `POST` + `X-HTTP-Method-Override: PATCH` 并重派发为 `PATCH`，兼容不支持原生 `PATCH` 方法的客户端（如鸿蒙 API < 26）。
 - **请求体校验**：统一使用 `body(c, zodSchema)`（`app.ts`）或 `parseJson(c, zodSchema)`（`auth-routes.ts`），基于 `.safeParse()` 校验，失败抛出 `400 code: 'invalid'` 及扁平化 `path: message` 错误说明。
+- **活动时间线协议（`tickets.timeline`）**：当设备具备 `tasks:read` 权限时，`GET /v1/hello` 的 `features` 返回 `'tickets.timeline'`；`GET /v1/tickets` 统一由 `activity-runs.ts` / `views.ts` 返回清洗后的 `cardSummary`；`GET /v1/tickets/:id`（兼容 Worker `tkt_*` 与 Router 虚拟 `act_*`）保留 `transcript` 并返回结构化 `summaryHeadline`、`fullSummary`、`steps[]` 与 `thoughts[]`，禁止由各客户端重复实现步骤配对与日志噪音清洗。
 - **静态资源缓存头**（`--web` 开启时）：`/assets/*` 设置长期 `immutable`，HTML 入口强制 `no-store`，配合前端 `checkFreshUi` 实现平滑热更新。
 
 ## 2. SSE 事件广播（`app.ts` + `events.ts`）

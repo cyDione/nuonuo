@@ -101,8 +101,43 @@ describe('unified /v1 client protocol & @nuonuo/client SDK', () => {
     })
     const hello = await client.hello()
     expect(hello.protocol).toBe('2.0')
+    expect(hello.features).toContain('tickets.timeline')
     expect(updatedRefresh).toMatch(/^nnr_/)
     expect(updatedRefresh).not.toBe(auth.refreshToken)
+
+    // Structured ticket timeline via SDK
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, '读取配置')
+    rt.agents.discardPending('router')
+    rt.agents.cancel('router')
+    const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '读取配置文件' })
+    rt.agents.discardPending(ticket.sessionId)
+    rt.agents.cancel(ticket.sessionId)
+    rt.agents.appendEvent(ticket.sessionId, 'message', {
+      role: 'assistant',
+      content: [{ type: 'tool-call', toolCallId: 'sdk_call_1', toolName: 'read_file', input: { path: `${ticket.directory}/README.md` } }],
+    })
+    rt.agents.appendEvent(ticket.sessionId, 'message', {
+      role: 'tool',
+      content: [{ type: 'tool-result', toolCallId: 'sdk_call_1', toolName: 'read_file', output: { type: 'text', value: '配置读取完成。' } }],
+    })
+    rt.engine.report(ticket.id, { status: 'ready', summary: '已读取项目说明文件。' })
+
+    const tickets = await client.tickets()
+    const listed = tickets.find(t => t.id === ticket.id)
+    expect(listed?.cardSummary).toBe('已读取项目说明文件。')
+
+    const detail = await client.ticket(ticket.id)
+    expect(detail.summaryHeadline).toBe('已读取项目说明文件。')
+    expect(detail.steps).toEqual([
+      expect.objectContaining({
+        callId: 'sdk_call_1',
+        tool: 'read_file',
+        title: '读取 README.md',
+        brief: '配置读取完成。',
+        status: 'done',
+      }),
+    ])
   })
 
   it('supports password login, ask/idempotency, and SSE streaming via @nuonuo/client', async () => {

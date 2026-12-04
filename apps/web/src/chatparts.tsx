@@ -3,7 +3,7 @@
  * the cards under 糯糯's messages (a day's schedule, a reminder, a place, a macOS permission), the 带你去 chip, the
  * 「前面已整理」 divider and find-in-chat (⌘F).
  */
-import { ArrowUpRight, Bell, CalendarDays, ChevronDown, ChevronUp, FileSpreadsheet, FileText, Layers, MapPin, Search, Settings2, Shield, X, File as FileIcon } from 'lucide-react'
+import { ArrowUpRight, CalendarDays, ChevronDown, ChevronUp, FileSpreadsheet, FileText, Layers, Search, Settings2, Shield, X, File as FileIcon } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { LocalApp, Message, Upload } from './api'
 import { AuthedImage, openAuthedLink } from './AuthedMedia'
@@ -11,7 +11,7 @@ import { setPaneTab, type PaneTab } from './RightPane'
 import { go } from './route'
 import { openPane } from './Sidebar'
 import { cx } from './ui'
-import { locale, tx } from './i18n'
+import { tx } from './i18n'
 
 export const fmtSize = (n: number) => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`
 const isImage = (mime: string) => /^image\/(png|jpeg|gif|webp)$/.test(mime)
@@ -92,69 +92,20 @@ export function OpenChip({ open }: { open: { route: string; label: string } }) {
   </button>
 }
 
-type Card =
-  | { type: 'schedule'; date: string; events: { start: string; end?: string; title: string; location?: string }[] }
-  | { type: 'reminder'; title: string; at: string; note?: string }
-  | { type: 'place'; name: string; address?: string; note?: string; url?: string }
-  | { type: 'mac_permission'; app: LocalApp }
-
-const WEEK = [tx('周日'), tx('周一'), tx('周二'), tx('周三'), tx('周四'), tx('周五'), tx('周六')]
-function dayLabel(date: string) {
-  const d = new Date(`${date}T00:00:00`)
-  if (Number.isNaN(d.getTime())) return date
-  const days = Math.round((d.getTime() - new Date(new Date().toDateString()).getTime()) / 86_400_000)
-  const rel = days === 0 ? tx('今天') : days === 1 ? tx('明天') : days === 2 ? tx('后天') : days === -1 ? tx('昨天') : ''
-  return tx('{0}{1} 月 {2} 日 {3}', rel ? `${rel} · ` : '', d.getMonth() + 1, d.getDate(), WEEK[d.getDay()])
-}
-const hm = (iso: string) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(locale, { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' }) }
+type Card = { type: 'mac_permission'; app: LocalApp }
 
 const APP_LABEL: Record<string, string> = { calendar: tx('日历'), reminders: tx('提醒事项'), notes: tx('备忘录'), contacts: tx('通讯录'), photos: tx('照片') }
 const PRIVACY: Record<string, string> = { calendar: 'Privacy_Calendars', reminders: 'Privacy_Reminders', notes: 'Privacy_Automation', contacts: 'Privacy_Contacts', photos: 'Privacy_Photos' }
 
 export function ChatCard({ card }: { card: Card }) {
   const [gone, setGone] = useState(false)
+  if (card.type !== 'mac_permission' || gone) return null
   const shell = 'mt-1.5 w-full max-w-[440px] overflow-hidden rounded-2xl border border-line bg-card'
-  const head = (icon: React.ReactNode, title: React.ReactNode, aside?: React.ReactNode) => <div className="flex items-center gap-2 border-b border-line px-4 py-3 text-[13px] font-semibold">
-    {icon}<span className="min-w-0 flex-1 truncate">{title}</span>{aside && <span className="shrink-0 text-xs font-normal text-faint">{aside}</span>}
-  </div>
-  if (card.type === 'schedule') return <div className={shell}>
-    {head(<CalendarDays size={15} />, dayLabel(card.date), card.events.length ? tx('{0} 件', card.events.length) : undefined)}
-    {card.events.length ? <div className="divide-y divide-line">{card.events.map((e, i) => <div key={i} className="flex gap-3 px-4 py-2.5">
-      <span className={cx('w-0.5 shrink-0 rounded-full', i === 0 ? 'bg-accent' : 'bg-faint/50')} />
-      <span className="w-[86px] shrink-0 pt-px text-xs text-muted tabular-nums">{e.start}{e.end ? ` – ${e.end}` : ''}</span>
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium">{e.title}</span>
-        {e.location && <span className="block truncate text-xs text-faint">{e.location}</span>}
-      </span>
-    </div>)}</div> : <p className="px-4 py-3 text-sm text-faint">{tx('这天没有安排。')}</p>}
-  </div>
-  if (card.type === 'reminder') return <div className={cx(shell, 'flex items-center gap-3 px-4 py-3')}>
-    <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent"><Bell size={16} /></span>
-    <span className="min-w-0 flex-1">
-      <span className="block truncate text-sm font-medium">{card.title}</span>
-      <span className="block truncate text-xs text-muted tabular-nums">{hm(card.at)}{card.note ? ` · ${card.note}` : ''}</span>
-    </span>
-  </div>
-  if (card.type === 'place') {
-    const href = card.url ?? `https://www.openstreetmap.org/search?query=${encodeURIComponent(`${card.name} ${card.address ?? ''}`.trim())}`
-    return <div className={cx(shell, 'max-w-[300px]')}>
-      <div className="relative h-16 bg-sunken" aria-hidden>
-        <span className="absolute inset-x-0 top-6 h-1.5 bg-hero-2" /><span className="absolute inset-y-0 left-[40%] w-1.5 bg-hero-2" /><span className="absolute inset-y-0 left-[70%] w-1.5 bg-hero-2" />
-        <span className="absolute top-3 left-[50%] flex size-7 -translate-x-1/2 items-center justify-center rounded-full bg-accent text-accent-fg shadow"><MapPin size={14} /></span>
-      </div>
-      <div className="flex items-center gap-3 px-4 py-3">
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-semibold">{card.name}</span>
-          {(card.address || card.note) && <span className="block truncate text-xs text-muted">{[card.address, card.note].filter(Boolean).join(' · ')}</span>}
-        </span>
-        <a href={href} target="_blank" rel="noreferrer" aria-label={tx('在地图上打开')} className="press flex size-9 shrink-0 items-center justify-center rounded-full border border-line hover:border-faint"><ArrowUpRight size={15} /></a>
-      </div>
-    </div>
-  }
-  if (gone) return null
   const app = APP_LABEL[card.app] ?? card.app
   return <div className={shell}>
-    {head(<CalendarDays size={15} />, tx('要看你的{0}，macOS 得先同意', app))}
+    <div className="flex items-center gap-2 border-b border-line px-4 py-3 text-[13px] font-semibold">
+      <CalendarDays size={15} /><span className="min-w-0 flex-1 truncate">{tx('要看你的{0}，macOS 得先同意', app)}</span>
+    </div>
     <p className="px-4 pt-3 text-sm leading-6 text-pretty">{tx('点下面的按钮会打开「系统设置 › 隐私与安全性 › {0}」，把 nuonuo 打开就行，回到这里不用重启。', app)}</p>
     <div className="flex flex-wrap items-center gap-2 px-4 pt-3 pb-4">
       <a href={`x-apple.systempreferences:com.apple.preference.security?${PRIVACY[card.app]}`} className="press h-9 rounded-full bg-ink px-4 text-[13px] leading-9 font-medium text-ink-fg">{tx('去系统设置打开')}</a>

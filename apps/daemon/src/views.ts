@@ -3,7 +3,13 @@ import type { AgentRuntime } from '@nuonuo/agent-runtime'
 import { canGrant, cleanSpokenBubbles, sourceOfThread, STAGE_LABEL, type Engine, type Ticket } from '@nuonuo/core'
 import { schema, type Store } from '@nuonuo/db'
 import { desc, eq } from 'drizzle-orm'
-import { parseMarkerInput, summarizeTranscriptSteps, type CurrentStep, type StepIconKind } from './activity-runs'
+import {
+  parseMarkerInput,
+  resolveTicketCardSummary,
+  summarizeTranscriptSteps,
+  type CurrentStep,
+  type StepIconKind,
+} from './activity-runs'
 
 export function ticketView(
   engine: Engine,
@@ -44,6 +50,11 @@ export function ticketView(
     currentStep: currentStep as CurrentStep | null,
     iconKind: iconKind as StepIconKind,
     runningJobs,
+    cardSummary: resolveTicketCardSummary({
+      ended: t.ended,
+      latestReport: t.latestReport,
+      currentStep,
+    }),
   }
 }
 export type TicketView = ReturnType<typeof ticketView>

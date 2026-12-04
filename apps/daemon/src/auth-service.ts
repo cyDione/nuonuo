@@ -29,6 +29,7 @@ export const FULL_ADMIN_SCOPES: Scope[] = ['chat', 'notices', 'approvals', 'task
 
 export const ACCESS_TOKEN_TTL_MS = 15 * 60_000
 export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60_000
+export const REFRESH_GRACE_WINDOW_MS = 15_000
 export const PAIRING_CODE_TTL_MS = 10 * 60_000
 export const RESOURCE_TICKET_TTL_MS = 30_000
 
@@ -179,6 +180,14 @@ export class AuthService {
   private pairFailures: number[] = []
   private passwordFailures = new Map<string, number[]>()
   private resourceTickets = new Map<string, ResourceTicketRecord>()
+  private recentRotations = new Map<string, {
+    sessionId: string
+    nextRefreshHash: string
+    ip: string | null
+    userAgent: string | null
+    bundle: AuthTokenBundle
+    expiresAt: number
+  }>()
 
   constructor(
     readonly store: Store,
@@ -410,6 +419,11 @@ export class AuthService {
     const devRow = this.store.db.select().from(schema.authDevices).where(eq(schema.authDevices.id, sessRow.deviceId)).get()
     if (!devRow || devRow.revokedAt !== null) return undefined
 
+    // Once the client uses the newly issued access token, it definitely received the refresh response.
+    for (const [k, v] of this.recentRotations) {
+      if (v.sessionId === sessRow.id) this.recentRotations.delete(k)
+    }
+
     const t = this.now()
     if (!devRow.lastSeenAt || t - devRow.lastSeenAt > 60_000) {
       this.store.db.update(schema.authDevices).set({ lastSeenAt: t }).where(eq(schema.authDevices.id, devRow.id)).run()
@@ -419,7 +433,8 @@ export class AuthService {
   }
 
   /**
-   * Single-use refresh rotation with full token-family revocation upon replay detection.
+   * Single-use refresh rotation with full token-family revocation upon replay detection,
+   * plus a 15-second idempotent retry window if a mobile client lost the response before using the new token.
    */
   refresh(refreshToken: string, meta: RequestMeta = {}): AuthTokenBundle {
     if (!refreshToken.startsWith('nnr_')) {
@@ -427,6 +442,9 @@ export class AuthService {
     }
     const hash = sha256(refreshToken)
     const t = this.now()
+    for (const [k, v] of this.recentRotations) {
+      if (v.expiresAt <= t) this.recentRotations.delete(k)
+    }
 
     // 1. Check current active hash.
     const active = this.store.db.select().from(schema.authSessions).where(eq(schema.authSessions.refreshHash, hash)).get()
@@ -470,8 +488,42 @@ export class AuthService {
         ver: nextVersion,
       })
       const session = this.getSession(active.id)!
+      const bundle: AuthTokenBundle = { accessToken, expiresIn, expiresAt, refreshToken: nextRefresh, refreshExpiresAt: nextExpiresAt, device, session }
+      this.recentRotations.set(active.refreshHash, {
+        sessionId: active.id,
+        nextRefreshHash,
+        ip: meta.ip ?? null,
+        userAgent: meta.userAgent?.slice(0, 240) ?? null,
+        bundle,
+        expiresAt: t + REFRESH_GRACE_WINDOW_MS,
+      })
       this.audit('token_refreshed', { deviceId: device.id, sessionId: active.id, ip: meta.ip })
-      return { accessToken, expiresIn, expiresAt, refreshToken: nextRefresh, refreshExpiresAt: nextExpiresAt, device, session }
+      return bundle
+    }
+
+    // 1b. Idempotent mobile retry within 15s if the same client lost the HTTP response before using the new token.
+    const grace = this.recentRotations.get(hash)
+    if (grace && grace.expiresAt > t) {
+      const sameClient =
+        grace.ip === (meta.ip ?? null) &&
+        grace.userAgent === (meta.userAgent?.slice(0, 240) ?? null)
+      const sessRow = sameClient
+        ? this.store.db.select().from(schema.authSessions).where(eq(schema.authSessions.id, grace.sessionId)).get()
+        : undefined
+      const devRow = sessRow
+        ? this.store.db.select().from(schema.authDevices).where(eq(schema.authDevices.id, sessRow.deviceId)).get()
+        : undefined
+      if (
+        sessRow &&
+        sessRow.revokedAt === null &&
+        sessRow.expiresAt > t &&
+        safeEqual(sessRow.refreshHash, grace.nextRefreshHash) &&
+        devRow &&
+        devRow.revokedAt === null
+      ) {
+        return grace.bundle
+      }
+      this.recentRotations.delete(hash)
     }
 
     // 2. Replay detection: scan retired hashes across sessions.
@@ -488,6 +540,10 @@ export class AuthService {
   private revokeFamily(familyId: string, reason: string, ip?: string): void {
     const t = this.now()
     const members = this.store.db.select().from(schema.authSessions).where(eq(schema.authSessions.familyId, familyId)).all()
+    const memberIds = new Set(members.map(m => m.id))
+    for (const [k, v] of this.recentRotations) {
+      if (memberIds.has(v.sessionId)) this.recentRotations.delete(k)
+    }
     this.store.db.update(schema.authSessions)
       .set({ revokedAt: t, revokeReason: reason })
       .where(eq(schema.authSessions.familyId, familyId))
@@ -504,7 +560,8 @@ export class AuthService {
 
   createResourceTicket(path: string, principal: AuthPrincipal, maxUses = 4): { ticket: string; expiresAt: number } {
     this.pruneTickets()
-    const normalizedPath = path.startsWith('/') ? path : `/${path}`
+    const cleanPath = (path.split('?')[0] || '/').trim()
+    const normalizedPath = cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`
     const ticket = `nnrt_${randomBytes(24).toString('base64url')}`
     const expiresAt = this.now() + RESOURCE_TICKET_TTL_MS
     this.resourceTickets.set(ticket, {
@@ -525,7 +582,8 @@ export class AuthService {
       this.resourceTickets.delete(ticket)
       return undefined
     }
-    if (rec.path !== requestPath) return undefined
+    const cleanReqPath = (requestPath.split('?')[0] || '/').trim()
+    if (rec.path !== cleanReqPath) return undefined
     rec.usesLeft--
     if (rec.usesLeft <= 0) this.resourceTickets.delete(ticket)
     const sess = this.store.db.select().from(schema.authSessions).where(eq(schema.authSessions.id, rec.sessionId)).get()

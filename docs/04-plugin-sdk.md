@@ -57,7 +57,7 @@
 
 ## 最小插件
 
-入口模块默认导出一个函数。函数参数就是 SDK，包括 `definePlugin`、`tool`、`jsonSchema`、`z`，所以插件本身不需要安装任何依赖：
+入口模块默认导出一个函数。函数参数就是 SDK，包括 `definePlugin`、`createSurface`、`tool`、`jsonSchema`、`z`（也可在 `ctx.notify(text, { title, surface })` 或 `routerTools` 返回值 `{ ok: true, surface }` 中附带经目录校验的声明式交互卡片），所以插件本身不需要安装任何依赖：
 
 ```js
 export default function plugin({ definePlugin, z, tool }) {

@@ -3,6 +3,7 @@
 // addons, and talks to the service only through these messages. Plain JavaScript so it runs without a build step.
 //
 // argv: <zod entry path> <plugin entry path> <plugin id> <plugin dir>
+import { randomBytes } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { appToken, oauth } from './auth.mjs'
 import { ChannelError, fetchFile, makeDefineChannel } from './channel.mjs'
@@ -26,6 +27,15 @@ const sdk = {
   definePlugin: p => p,
   defineChannel: makeDefineChannel(z),
   defineComputer: c => c,
+  createSurface: input => ({
+    version: '1.0',
+    surfaceId: input?.surfaceId ? String(input.surfaceId) : `srf_${randomBytes(6).toString('hex')}`,
+    catalogId: 'https://nuonuo.ai/catalogs/core/v1/catalog.json',
+    root: input?.root ?? 'root',
+    components: Array.isArray(input?.components) ? input.components : [],
+    dataModel: input?.dataModel && typeof input.dataModel === 'object' ? input.dataModel : {},
+    ...(input?.interactive !== undefined ? { interactive: Boolean(input.interactive) } : {}),
+  }),
   ChannelError,
   fetchFile,
   oauth,
@@ -97,7 +107,7 @@ function sourceCtx(kind, config, state, secrets) {
       set: (name, value) => { entry.secrets[name] = String(value); tell('secret', { source: id, name, value: String(value) }) },
       delete: name => { delete entry.secrets[name]; tell('secret', { source: id, name, value: null }) },
     },
-    notify: (text, opts) => tell('notify', { source: id, text: String(text), title: opts?.title }),
+    notify: (text, opts) => tell('notify', { source: id, text: String(text), title: opts?.title, ...(opts?.surface ? { surface: opts.surface } : {}) }),
     saveFile: file => ask('saveFile', { source: id, name: String(file?.name ?? 'file'), mime: file?.mime ? String(file.mime) : undefined, data: Buffer.from(file.bytes).toString('base64') }),
     approvals: { answer: (approvalId, approve, by) => ask('approval', { source: id, approvalId: String(approvalId), approve: Boolean(approve), by: String(by ?? '') }) },
   }

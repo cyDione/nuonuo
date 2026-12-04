@@ -17,6 +17,7 @@ import type { Memory, MemoryTrust } from './memory'
 import { sandboxApplies, sandboxCommand, type SandboxMount } from './sandbox'
 import type { Reviewer } from './review'
 import { shouldBypassVoice, VoiceRenderer } from './voice'
+import { SurfaceBriefSchema, synthesizeSurface, validateSurface, type NuonuoSurface } from './surface'
 
 const CONTEXT_MESSAGES = 10
 /** Retries of a failed router turn, the first after routerRetryMs(), then doubling. */
@@ -44,13 +45,11 @@ export const OpenLink = z.object({
   label: z.string().min(1).max(16).describe('e.g. 打开权限, 去看日程'),
 })
 
-/** Cards under a chat message (Muse's data cards, drawn our way): a day's schedule, a reminder, a place. */
-export const ChatCard = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('schedule'), date: z.string().describe('YYYY-MM-DD'), events: z.array(z.object({ start: z.string().describe('HH:mm'), end: z.string().optional(), title: z.string().max(40), location: z.string().max(40).optional() })).max(8) }),
-  z.object({ type: z.literal('reminder'), title: z.string().max(40), at: z.string().describe('ISO date-time'), note: z.string().max(60).optional() }),
-  z.object({ type: z.literal('place'), name: z.string().max(40), address: z.string().max(80).optional(), note: z.string().max(60).optional(), url: z.string().url().optional() }),
-  z.object({ type: z.literal('mac_permission'), app: z.enum(LOCAL_APPS).describe('When a task hit "macOS 还没允许访问": a card that opens System Settings at that app') }),
-])
+/** Hardcoded OS privacy grant card (safety boundary: never synthesized by a generative surface). */
+export const ChatCard = z.object({
+  type: z.literal('mac_permission'),
+  app: z.enum(LOCAL_APPS).describe('When a task hit "macOS 还没允许访问": a card that opens System Settings at that app'),
+})
 
 /** What source plugins and routines add to the agents. */
 export interface AgentExtensions {
@@ -100,9 +99,11 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       .orderBy(desc(schema.messages.createdAt)).limit(n + 1).all().filter(m => before === undefined || m.createdAt < before).slice(0, n).reverse()
     return rows.map(m => {
       if (m.role === 'event') return ''
-      const actor = (m.meta as { actor?: string; source?: string }).actor
-      const who = m.role === 'user' ? (actor && actor !== 'owner' ? `${actor} (${(m.meta as { source?: string }).source})` : 'owner') : 'agent'
-      return `  ${who}${m.triggerId ? ` (${m.triggerId})` : ''}: ${clip(m.content.replace(/\s+/g, ' '), 300)}`
+      const meta = m.meta as { actor?: string; source?: string; surface?: NuonuoSurface }
+      const actor = meta.actor
+      const who = m.role === 'user' ? (actor && actor !== 'owner' ? `${actor} (${meta.source})` : 'owner') : 'agent'
+      const cardRes = meta.surface?.resolution ? ` [owner submitted card: ${meta.surface.resolution.summary} ${JSON.stringify(meta.surface.resolution.values)}]` : ''
+      return `  ${who}${m.triggerId ? ` (${m.triggerId})` : ''}: ${clip(m.content.replace(/\s+/g, ' '), 300)}${cardRes}`
     }).filter(Boolean).join('\n')
   }
 
@@ -195,6 +196,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
   // after the last attempt the owner is told in each conversation whose message went unanswered — never silence.
   let failures = 0
   let unanswered: string[] = []
+  const turnPluginSurfaces = new Map<string, NuonuoSurface>()
   const TERMINAL_CHAT_TOOLS = new Set(['reply', 'mood_sync', 'react', 'remember', 'update_instructions', 'update_proactive'])
   const router: AgentDefinition = {
     role: 'router',
@@ -212,6 +214,12 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             calls.push({ name: String(p.toolName ?? '') })
           } else if (m.role === 'tool' && p.type === 'tool-result') {
             const val = p.output?.type === 'json' ? p.output.value : undefined
+            if (val && typeof val === 'object' && val.surface) {
+              try {
+                const validated = validateSurface(val.surface)
+                turnPluginSurfaces.set(validated.surfaceId, validated)
+              } catch { /* ignore invalid plugin surface */ }
+            }
             const ok = Boolean(val && typeof val === 'object' && val.ok === true)
             const delivered = typeof val?.delivered === 'string' ? val.delivered.trim() : undefined
             results.push({ name: String(p.toolName ?? ''), ok, ...(delivered ? { delivered } : {}) })
@@ -249,6 +257,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       return `${body}${await recallFor(requests)}`
     },
     onTurnEnd: (_session, info) => {
+      turnPluginSurfaces.clear()
       if (!info.cancelled) { failures = 0; unanswered = [] }
       const remind = answerable && !spoke && !reminded && !info.cancelled && info.lastText.trim().length > 0
       spoke = false
@@ -269,9 +278,11 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           ticket_id: z.string().optional().describe('The work this message is about'),
           detailed: z.boolean().optional().describe('Only when the owner explicitly asked for a long, detailed answer in chat'),
           open: OpenLink.optional().describe('A 带你去 chip under the message that opens a place in the app, when the owner asked where something is or needs to change a setting'),
-          card: ChatCard.optional().describe('A small card under the message for a day\'s schedule, a reminder you set, or a place'),
+          card: ChatCard.optional().describe('ONLY when a task hit "macOS 还没允许访问": a system card that opens macOS Privacy Settings at that app'),
+          surface_brief: SurfaceBriefSchema.optional().describe('Optional generative UI card under the message (for a day\'s schedule, a reminder, a place, a structured comparison, or an interactive choice/form; never for spending or shell approvals)'),
+          surface_id: z.string().optional().describe('Optional surfaceId returned by a plugin tool in this turn'),
         }),
-        execute: async ({ conversation_id, bubbles, text, ticket_id, reply_to, detailed, open, card }, { toolCallId }) => {
+        execute: async ({ conversation_id, bubbles, text, ticket_id, reply_to, detailed, open, card, surface_brief, surface_id }, { toolCallId }) => {
           const cleanedBubbles = bubbles?.length ? cleanSpokenBubbles(bubbles) : undefined
           const bodyText = cleanedBubbles?.length ? cleanedBubbles.join('\n') : (text ?? '').trim()
           if (!bodyText) return { ok: false, error: 'Provide non-empty bubbles or text' }
@@ -313,8 +324,12 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           if (forceSingleBubble) {
             finalBubbles = undefined
           }
+          let surface: NuonuoSurface | undefined = surface_id ? turnPluginSurfaces.get(surface_id) : undefined
+          if (!surface && surface_brief) {
+            surface = await synthesizeSurface((runtime as any).hub, 'router', surface_brief, { ref: conversationId })
+          }
           const messageId = engine.reply({ conversationId, text: finalText, ...(finalBubbles ? { bubbles: finalBubbles } : {}), callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}), ...(reply_to ? { replyTo: reply_to } : {}),
-            ...(open || card ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}) } } : {}) })
+            ...(open || card || surface ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(surface ? { surface } : {}) } } : {}) })
           return {
             ok: true,
             message_id: messageId,
@@ -467,7 +482,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         const proactive = isProactive(t)
         return [`<report ticket_id="${t.id}" title="${t.title}" status="${p.status}" conversation_id="${engine.conversationOfThread(t.threadId) ?? ''}" origin="${sourceOfThread(t.threadId)}"${proactive ? ` proactive="true" why="${String((t.mandate as Mandate).reason ?? '').replace(/"/g, "'")}"` : ''}>`,
           clip(p.summary, 3_000), p.files?.length ? `files (kept in the work\'s details): ${p.files.join(', ')}` : '',
-          p.humanAction ? `human_action: ${JSON.stringify(p.humanAction)}${answered ? ' (already answered by the owner — do not forward it)' : ''}` : '', '</report>'].filter(Boolean).join('\n')
+          p.humanAction ? `human_action: ${JSON.stringify({ question: p.humanAction.question, ...(p.humanAction.options ? { options: p.humanAction.options } : {}) })}${p.humanAction.surface ? ` (interactive card ${p.humanAction.surface.surfaceId} already prepared — pass ticket_id to reply and it attaches automatically)` : ''}${answered ? ' (already answered by the owner — do not forward it)' : ''}` : '', '</report>'].filter(Boolean).join('\n')
       }
       case 'approval': {
         let title = p.ticketId
@@ -526,12 +541,28 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           inputSchema: z.object({
             status: z.enum(['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped']),
             summary: z.string().min(1),
-            human_action: z.object({ question: z.string().min(1), options: z.array(z.string()).max(6).optional() }).optional()
+            human_action: z.object({
+              question: z.string().min(1),
+              options: z.array(z.string()).max(6).optional(),
+              surface_brief: SurfaceBriefSchema.optional()
+                .describe('Optional interactive card (multi-select checklist, slider, date/time picker, or comparison) so the owner can answer with structured controls'),
+            }).optional()
               .describe('One concrete question for the owner, with status waiting'),
             files: z.array(z.string()).max(20).optional().describe('Deliverable files the work produced (paths relative to the working directory), kept in the work\'s details and file library'),
           }),
           execute: async ({ status, summary, human_action, files }) => {
-            const { rejectedFiles } = engine.report(ticket.id, { status, summary, ...(human_action ? { humanAction: human_action } : {}), ...(files?.length ? { files } : {}) })
+            let humanAction: { question: string; options?: string[]; surface?: NuonuoSurface } | undefined
+            if (human_action) {
+              const surface = status === 'waiting' && human_action.surface_brief
+                ? await synthesizeSurface((runtime as any).hub, 'worker', { ...human_action.surface_brief, interactive: true }, { ref: ticket.id })
+                : undefined
+              humanAction = {
+                question: human_action.question,
+                ...(human_action.options ? { options: human_action.options } : {}),
+                ...(surface ? { surface } : {}),
+              }
+            }
+            const { rejectedFiles } = engine.report(ticket.id, { status, summary, ...(humanAction ? { humanAction } : {}), ...(files?.length ? { files } : {}) })
             reportedThisTurn.add(ctx.session.id)
             return { ok: true, note: status === 'ready' || status === 'dropped' ? 'Work ended. Finish your turn now.' : 'Recorded. End your turn unless you have more to do now.',
               ...(rejectedFiles.length ? { not_attached: rejectedFiles, why: 'not a file inside the working directory' } : {}) }

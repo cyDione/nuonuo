@@ -67,6 +67,16 @@
 | `GET/POST /v1/conversations/:id/messages` | `chat` | `:id` 支持 `main`；支持 `?after=`、`?limit=`、`clientId` 幂等键、`text`/`content` |
 | `POST/GET/DELETE /v1/uploads` | `chat` | 上传、下载（支持临时资源票据）、丢弃未发送附件 |
 | `POST /v1/speech` & `/v1/transcribe` | `chat` | TTS 朗读与 STT 听写 |
+| `GET /v1/surfaces/catalog` & `POST /v1/surfaces/:id/action` | `chat` | 查询生成式 UI 目录（A2UI v1.0 JSON 兼容）与一次性提交交互卡片结果 |
 | `GET/POST /v1/approvals` | `approvals` | 查看与审批高危操作 |
-| `GET/POST /v1/tickets/*`, `/v1/artifacts/*`, `/v1/goals/*`, `/v1/feed/*`, `/v1/ideas/*`, `/v1/memories/*` | `tasks:read` / `tasks:write` | 任务步进详情、产物、长期目标、动态、点子与记忆 |
+| `GET/POST /v1/tickets/*`, `/v1/artifacts/*`, `/v1/goals/*`, `/v1/feed/*`, `/v1/ideas/*`, `/v1/memories/*` | `tasks:read` / `tasks:write` | 任务步进详情（支持 `tickets.timeline` 结构化 `cardSummary` / `steps` / `thoughts` / `summaryHeadline`）、产物、长期目标、动态、点子与记忆 |
 | `/v1/providers/*`, `/v1/roles/*`, `/v1/settings/*`, `/v1/plugins/*`, `/v1/sources/*`, `/v1/system/*` | `admin` | 系统、模型、安全权限与插件管理 |
+
+### 活动结构化时间线（`tickets.timeline` 能力）
+
+当客户端具备 `tasks:read` 权限时，`GET /v1/hello` 的 `features` 数组会声明 `tickets.timeline`：
+- **`GET /v1/tickets`**：每条活动项（含 Worker 工单 `tkt_*` 与 Router 虚拟动作 `act_*`）在原有 `stepCount` / `currentStep` / `iconKind` / `runningJobs` 之外，额外返回清洗后的单行人类可读摘要 `cardSummary`（自动去除 Markdown/JSON/代码块/命令行噪音）。
+- **`GET /v1/tickets/:id`**：完整保留原有 `transcript` 向后兼容，同时返回服务端配对与清洗后的结构化字段：
+  - `summaryHeadline` / `fullSummary`：清洗后的结果主摘要句与完整报告正文；
+  - `steps[]`：已按 `callId` 配对的有序步骤时间线（含 `id`、`callId`、`tool`、`iconKind`、`title`、`brief`、`status`、`commandOrInput`、`outputText`、`input?`、`note?`、`durationMs`、`startedAt`、`finishedAt`）；
+  - `thoughts[]`：按时间顺序提取的推理思考与正文片段（`id`、`kind: 'reasoning' | 'text'`、`text`、`at`）。

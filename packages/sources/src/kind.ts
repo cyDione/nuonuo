@@ -4,7 +4,7 @@
  * Its settings form is generated from `fields`, so a new source needs no UI code.
  */
 import type { TurnContext } from '@nuonuo/agent-runtime'
-import type { CalendarBackend, Engine, LocalApp, Ticket } from '@nuonuo/core'
+import type { CalendarBackend, Engine, LocalApp, NuonuoSurface, Ticket } from '@nuonuo/core'
 import type { Store } from '@nuonuo/db'
 import type { ToolSet } from 'ai'
 import type { z } from 'zod'
@@ -42,8 +42,8 @@ export interface SourceContext<C> {
    * `attachments` so the agent can open it. Absent when the service has no attachments folder (tests).
    */
   saveFile?(file: { name: string; mime?: string; bytes: Uint8Array }): Promise<SavedFile>
-  /** Posts a notice to the owner in this source's own conversation (no model involved). */
-  notify(text: string, opts?: { title?: string }): void
+  /** Posts a notice to the owner in this source's own conversation (no model involved), optionally carrying a validated Surface card. */
+  notify(text: string, opts?: { title?: string; surface?: NuonuoSurface }): void
   /**
    * Answers an approval (「要不要做」) on the owner's behalf, for a chat channel whose owner turned on 允许在这里回答.
    * Accepted only for a task that came from this source's own threads. `by` says who answered (shown in the audit).

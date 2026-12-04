@@ -864,6 +864,7 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
         },
         iconKind: 'check',
         runningJobs: 0,
+        cardSummary: '已将名字改为「千绪」，语调切换至温和',
       })
 
       // Also exposed in `actions` array
@@ -908,6 +909,15 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
       })
       expect(toolResult).toBeDefined()
       expect(toolResult.output).toContain('"ok": true')
+      expect(detail.summaryHeadline).toBe('已将名字改为「千绪」，语调切换至温和')
+      expect(detail.steps).toEqual([
+        expect.objectContaining({
+          tool: 'update_my_settings',
+          title: '修改助理名字与语调',
+          brief: '已将名字改为「千绪」，语调切换至温和',
+          status: 'done',
+        }),
+      ])
 
       // Check SSE events notified the frontend about the router action
       expect(sseEvents).toEqual(
@@ -922,5 +932,105 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
     } finally {
       off()
     }
+  })
+
+  it('3) advertises tickets.timeline in GET /v1/hello and returns structured steps, thoughts, summaryHeadline, and cardSummary on /v1/tickets*', async () => {
+    const hello = await (await call('/v1/hello')).json() as any
+    expect(hello.features).toContain('tickets.timeline')
+
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, '检查磁盘与网络健康状态')
+    rt.agents.discardPending('router')
+    rt.agents.cancel('router')
+    const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '检查服务器健康状态' })
+    const sessionId = ticket.sessionId
+    rt.agents.discardPending(sessionId)
+    rt.agents.cancel(sessionId)
+
+    // Reasoning + banner shell diagnostic (succeeds)
+    rt.agents.appendEvent(sessionId, 'message', {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: '先检查磁盘空间和网关连通性，再整理总结。' },
+        {
+          type: 'tool-call',
+          toolCallId: 'call_diag_1',
+          toolName: 'shell',
+          input: {
+            command: 'echo "=== 磁盘空间 ==="\ndf -h\necho "=== 网关连通 ==="\nping -c 1 127.0.0.1',
+          },
+        },
+      ],
+    })
+    rt.agents.appendEvent(sessionId, 'message', {
+      role: 'tool',
+      content: [
+        {
+          type: 'tool-result',
+          toolCallId: 'call_diag_1',
+          toolName: 'shell',
+          output: { type: 'text', value: '=== 磁盘空间 ===\n磁盘可用空间充足，当前使用率 42%。' },
+        },
+      ],
+    })
+    // Follow-up text note + failing shell command
+    rt.agents.appendEvent(sessionId, 'message', {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: '磁盘正常，接着尝试探测外部健康接口。' },
+        {
+          type: 'tool-call',
+          toolCallId: 'call_diag_2',
+          toolName: 'shell',
+          input: { command: 'curl -fsS https://unreachable.local/health' },
+        },
+      ],
+    })
+    rt.agents.appendEvent(sessionId, 'message', {
+      role: 'tool',
+      content: [
+        {
+          type: 'tool-result',
+          toolCallId: 'call_diag_2',
+          toolName: 'shell',
+          output: { type: 'text', value: '[job_2 退出码 7，用时 0.1s]\ncurl: Failed to connect' },
+        },
+      ],
+    })
+    rt.engine.report(ticket.id, {
+      status: 'ready',
+      summary: '```json\n{"noise": true}\n```\n### 健康巡检结果\n磁盘与本地网关均正常，仅外部健康接口连接失败。\n更多细节见日志。',
+    })
+
+    const listRes = await (await call('/v1/tickets')).json() as any
+    const item = listRes.tickets.find((x: any) => x.id === ticket.id)
+    expect(item).toBeDefined()
+    expect(item.cardSummary).toBe('健康巡检结果')
+
+    const detail = await (await call(`/v1/tickets/${ticket.id}`)).json() as any
+    expect(detail.summaryHeadline).toBe('健康巡检结果')
+    expect(detail.fullSummary).toContain('磁盘与本地网关均正常')
+    expect(detail.thoughts).toEqual([
+      expect.objectContaining({ kind: 'reasoning', text: '先检查磁盘空间和网关连通性，再整理总结。' }),
+      expect.objectContaining({ kind: 'text', text: '磁盘正常，接着尝试探测外部健康接口。' }),
+    ])
+    expect(detail.steps).toHaveLength(2)
+    expect(detail.steps[0]).toMatchObject({
+      callId: 'call_diag_1',
+      tool: 'shell',
+      iconKind: 'terminal',
+      title: '诊断：磁盘空间、网关连通',
+      brief: '磁盘可用空间充足，当前使用率 42%。',
+      status: 'done',
+      note: '磁盘正常，接着尝试探测外部健康接口。',
+    })
+    expect(detail.steps[0].commandOrInput).toContain('df -h')
+    expect(detail.steps[1]).toMatchObject({
+      callId: 'call_diag_2',
+      tool: 'shell',
+      iconKind: 'error',
+      status: 'failed',
+    })
+    expect(detail.steps[1].title).toContain('执行失败：')
   })
 })
