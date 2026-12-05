@@ -7,7 +7,7 @@ import type { AgentRuntime, Bus } from '@nuonuo/agent-runtime'
 import { kvGet, kvSet, newId, schema, type Store } from '@nuonuo/db'
 import { and, asc, desc, eq, gt, inArray, isNull, sql } from 'drizzle-orm'
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fastPath, proactiveSettings, saveProactiveSettings, type FilterVerdict, type ProactiveMode } from './proactive'
 import { DEFAULT_SANDBOX, type SandboxSettings } from './sandbox'
 import { sourceOfThread, webchatThread, type Attachment, type Attention, type Ended, type HumanAction, type IncomingTrigger, type Mandate, type Report, type ReportStatus, type SourcePort, type Ticket, type TicketStage } from './model'
@@ -57,6 +57,45 @@ export function cleanSpokenBubbles(bubbles: string[]): string[] {
     if (s) out.push(s)
   }
   return out
+}
+
+const FILE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.txt': 'text/plain',
+  '.log': 'text/plain',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.json': 'application/json',
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.zip': 'application/zip',
+  '.tar': 'application/x-tar',
+  '.gz': 'application/gzip',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xls': 'application/vnd.ms-excel',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+}
+
+export function mimeOfFileName(name: string, explicitMime?: string): string {
+  if (explicitMime && explicitMime !== 'application/octet-stream') return explicitMime
+  const ext = extname(name).toLowerCase()
+  return FILE_MIME_BY_EXT[ext] ?? 'application/octet-stream'
 }
 
 /** A paired client device (client protocol) the owner wrote from: a phone, a watch, a speaker, a car… */
@@ -499,14 +538,15 @@ export class Engine {
    * Posts the agent's message in a conversation. It also goes out through the source's channel (a GitHub comment) when it
    * answers a message from that source (`replyTo`) or reports on a task that came from it (`ticketId`); otherwise it stays in the web.
    */
-  reply(input: { conversationId?: string; text?: string; bubbles?: string[]; ticketId?: string; replyTo?: string; callId?: string; extra?: Record<string, unknown> }): string {
+  reply(input: { conversationId?: string; text?: string; bubbles?: string[]; ticketId?: string; replyTo?: string; callId?: string; files?: string[]; extra?: Record<string, unknown> }): string {
     const conversationId = input.conversationId ?? (input.ticketId ? this.conversationOfTicket(input.ticketId) : undefined)
     if (!conversationId) throw new DomainError('invalid', 'reply 需要 conversation_id 或 ticket_id')
     const conversation = this.store.db.select().from(schema.conversations).where(eq(schema.conversations.id, conversationId)).get()
     if (!conversation) throw new DomainError('missing', `没有对话 ${conversationId}`)
     const cleanedBubbles = input.bubbles?.length ? cleanSpokenBubbles(input.bubbles) : undefined
     const bodyText = cleanedBubbles?.length ? cleanedBubbles.join('\n') : String(input.text ?? '')
-    if (!bodyText.trim()) throw new DomainError('invalid', 'reply 需要非空的 text 或 bubbles')
+    const explicitFiles = input.files?.length ? this.resolveReplyArtifacts(conversationId, input.ticketId, input.files) : []
+    if (!bodyText.trim() && !explicitFiles.length) throw new DomainError('invalid', 'reply 需要非空的 text、bubbles 或 files')
     const recent = this.store.db.select().from(schema.messages)
       .where(eq(schema.messages.conversationId, conversationId))
       .orderBy(desc(schema.messages.createdAt), desc(schema.messages.id))
@@ -518,6 +558,7 @@ export class Engine {
     }
     const last = recent[0]
     if (
+      !explicitFiles.length &&
       last &&
       last.role === 'assistant' &&
       last.content.trim() === bodyText.trim() &&
@@ -550,9 +591,24 @@ export class Engine {
       : bodyText
     this.store.atomic(() => {
       const delivery = this.takeDelivery(conversation.threadId ?? webchatThread(conversationId), input.ticketId)
+      const seenFileIds = new Set<string>()
+      const attachedFiles: { id: string; name: string; mime: string; size: number }[] = []
+      for (const f of [...(delivery?.files ?? []), ...explicitFiles]) {
+        if (!seenFileIds.has(f.id)) {
+          seenFileIds.add(f.id)
+          attachedFiles.push({ id: f.id, name: f.name, mime: mimeOfFileName(f.name), size: f.size })
+        }
+      }
       this.store.db.insert(schema.messages).values({ id, conversationId, role: 'assistant', content: bodyText,
         ticketId: input.ticketId ?? delivery?.ticketId ?? null,
-        meta: { ...extraObj, ...(cleanedBubbles && cleanedBubbles.length > 1 ? { bubbles: cleanedBubbles } : {}), ...(input.callId ? { callId: input.callId } : {}), ...(external ? { via, delivery: 'pending' } : {}), ...(delivery ? { result: delivery } : {}) }, createdAt: at }).run()
+        meta: {
+          ...extraObj,
+          ...(attachedFiles.length ? { attachments: attachedFiles } : {}),
+          ...(cleanedBubbles && cleanedBubbles.length > 1 ? { bubbles: cleanedBubbles } : {}),
+          ...(input.callId ? { callId: input.callId } : {}),
+          ...(external ? { via, delivery: 'pending' } : {}),
+          ...(delivery ? { result: delivery } : {}),
+        }, createdAt: at }).run()
       this.store.db.update(schema.conversations).set({ updatedAt: at }).where(eq(schema.conversations.id, conversationId)).run()
       if (input.replyTo) this.setDisposition(input.replyTo, { answered: id })
       if (external) this.opts.sources!.send({ messageId: id, source: via, threadId: threadId!, text: externalText, ...(input.ticketId ? { ticketId: input.ticketId } : {}) })
@@ -715,6 +771,40 @@ export class Engine {
     if (!row) throw new DomainError('missing', `没有文件 ${id}`)
     const ticket = this.ticket(row.ticketId)
     return { ...row, absolute: join(ticket.directory, row.path) }
+  }
+
+  /** Resolves explicit artifact IDs (`art_…`) or deliverable file paths/names from the task or conversation's recent tasks. */
+  private resolveReplyArtifacts(conversationId: string, ticketId: string | undefined, refs: string[]): { id: string; name: string; size: number }[] {
+    const out: { id: string; name: string; size: number }[] = []
+    const seen = new Set<string>()
+    const candidateTickets: string[] = []
+    if (ticketId) candidateTickets.push(ticketId)
+    const threadId = this.threadOf(conversationId)
+    for (const t of [...this.tickets({ threadId }), ...this.subscribers(threadId)]) {
+      if (!candidateTickets.includes(t.id)) candidateTickets.push(t.id)
+    }
+    const scopedArtifacts = candidateTickets.flatMap(tid => this.artifacts({ ticketId: tid }))
+
+    for (const raw of refs) {
+      const ref = raw.trim()
+      if (!ref) continue
+      let row = ref.startsWith('art_')
+        ? this.store.db.select().from(schema.artifacts).where(eq(schema.artifacts.id, ref)).get()
+        : undefined
+      if (!row) {
+        row = scopedArtifacts.find(a => a.path === ref || a.name === ref)
+      }
+      if (!row || seen.has(row.id)) continue
+      try {
+        const full = this.artifact(row.id)
+        if (!existsSync(full.absolute) || !statSync(full.absolute).isFile()) continue
+        seen.add(row.id)
+        out.push({ id: row.id, name: row.name, size: row.size })
+      } catch {
+        /* ignore missing ticket or file */
+      }
+    }
+    return out
   }
 
   /** Registers files a worker delivers; paths must be files inside its working directory. Returns the accepted relative paths. */

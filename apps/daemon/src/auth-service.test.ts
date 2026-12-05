@@ -212,6 +212,8 @@ describe('v1 default-deny RBAC matrix', () => {
     expect(requiredScopeFor('/events', 'GET')).toBeNull()
     expect(requiredScopeFor('/conversations/main/messages', 'POST')).toBe('chat')
     expect(requiredScopeFor('/uploads/upl_1', 'GET')).toBe('chat')
+    expect(requiredScopeFor('/artifacts/art_1', 'GET')).toBe('chat')
+    expect(requiredScopeFor('/artifacts', 'GET')).toBe('tasks:read')
     expect(requiredScopeFor('/surfaces/catalog', 'GET')).toBe('chat')
     expect(requiredScopeFor('/surfaces/srf_1/action', 'POST')).toBe('chat')
     expect(requiredScopeFor('/approvals', 'GET')).toBe('approvals')

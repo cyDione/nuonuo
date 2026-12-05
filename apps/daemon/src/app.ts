@@ -16,7 +16,7 @@ import { Conversations, type Message } from './conversations'
 import { EventMapper } from './events'
 import { buildTicketTimeline, extractRouterActionRuns } from './activity-runs'
 import { dispositionText, reportsOf, ticketView, transcript } from './views'
-import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, type NuonuoSurface, type SendingDevice } from '@nuonuo/core'
+import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice } from '@nuonuo/core'
 import { kvGet, kvSet, newId, schema } from '@nuonuo/db'
 import { findBrowser } from '@nuonuo/agent-runtime'
 import { BRIDGE_JS, ComputerError, fireRoutine, WINDOW_HEADERS, type BrowserInfo } from '@nuonuo/sources'
@@ -257,17 +257,36 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   const resolveConversationId = (raw: string) => raw === 'main' ? rt.engine.mainConversation() : raw
   const taskOf = (id: string) => { try { return rt.engine.ticket(id) } catch { return undefined } }
   const enrichMessage = (m: Message) => {
-    const meta = (m.meta ?? {}) as { attachments?: { id: string; name: string; mime: string; size: number }[]; device?: SendingDevice; recalled?: boolean; result?: unknown; surface?: NuonuoSurface; card?: { type?: string } }
+    const meta = (m.meta ?? {}) as {
+      attachments?: { id: string; name: string; mime?: string; size: number }[]
+      device?: SendingDevice
+      recalled?: boolean
+      result?: { files?: { id: string; name: string; mime?: string; size: number }[] }
+      surface?: NuonuoSurface
+      card?: { type?: string }
+    }
     const surface: NuonuoSurface | undefined = meta.surface ?? (meta.card && meta.card.type !== 'mac_permission' ? legacyCardToSurface(meta.card, m.id) : undefined)
     const nextMeta = surface && !meta.surface ? { ...meta, surface, card: undefined } : m.meta
     const t = m.ticketId ? taskOf(m.ticketId) : undefined
     const task = m.ticketId ? { id: m.ticketId, title: t?.title ?? '', state: (!t || t.ended ? 'done' : t.attention ? 'waiting' : 'working') as 'working' | 'waiting' | 'done' } : null
+    const seenAttachIds = new Set<string>()
+    const mergedAttachments: { id: string; name: string; mime: string; size: number }[] = []
+    for (const f of [...(meta.attachments ?? []), ...(meta.result?.files ?? [])]) {
+      if (!f?.id || seenAttachIds.has(f.id)) continue
+      seenAttachIds.add(f.id)
+      mergedAttachments.push({
+        id: f.id,
+        name: f.name,
+        mime: mimeOfFileName(f.name, f.mime),
+        size: f.size,
+      })
+    }
     return {
       ...m,
       meta: nextMeta,
       text: m.content,
       surface: surface ?? null,
-      attachments: (meta.attachments ?? []).map(({ id, name, mime, size }) => ({ id, name, mime, size })),
+      attachments: mergedAttachments,
       taskId: m.ticketId ?? null,
       task,
       final: m.role === 'assistant' && (!task || task.state !== 'working' || meta.result !== undefined),
@@ -519,7 +538,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.get('/messages/:id', c => {
     const message = conversations.message(c.req.param('id'))
     if (!message) throw new HttpError(404, 'missing', 'no such message')
-    return c.json({ message })
+    return c.json({ message: enrichMessage(message) })
   })
 
   // Tasks
@@ -589,7 +608,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   // Deliverables: files tasks produced, shown in the task details and in the library.
   const MIME: Record<string, string> = { '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8',
     '.csv': 'text/csv; charset=utf-8', '.html': 'text/plain; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
-    '.webp': 'image/webp', '.svg': 'text/plain; charset=utf-8', '.pdf': 'application/pdf' }
+    '.webp': 'image/webp', '.svg': 'image/svg+xml; charset=utf-8', '.pdf': 'application/pdf' }
   const textual = (ext: string) => /^\.(md|txt|json|csv|log|ya?ml|toml|ini|py|js|ts|tsx|jsx|sh|go|rs|java|c|cpp|h|rb|php|sql|html|css|xml|svg)$/.test(ext)
   // ⌘K: conversations, what was made and what it remembers.
   api.get('/search', c => c.json(search(rt.store, c.req.query('q') ?? '')))

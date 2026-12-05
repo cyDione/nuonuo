@@ -257,10 +257,17 @@ describe('conversation voice', () => {
     await settle()
     const [ticket] = engine.tickets()
     expect(engine.artifacts({ ticketId: ticket!.id }).map(a => a.path)).toEqual(['report.md'])
-    const msgs = store.db.select().from(schema.messages).all().filter(m => m.role === 'assistant').map(m => ({ text: m.content, result: (m.meta as any).result }))
+    const msgs = store.db.select().from(schema.messages).all().filter(m => m.role === 'assistant').map(m => ({ text: m.content, result: (m.meta as any).result, attachments: (m.meta as any).attachments }))
     expect(msgs.map(m => m.text)).toEqual(['好，我来写。', '写好了，见附件。'])
     expect(msgs[1]!.result.files.map((f: any) => f.name)).toEqual(['report.md'])
+    expect(msgs[1]!.attachments.map((f: any) => ({ name: f.name, mime: f.mime }))).toEqual([{ name: 'report.md', mime: 'text/markdown' }])
     expect(store.db.select().from(schema.messages).all().some(m => m.role === 'event')).toBe(false)
+
+    // Router can also explicitly re-send an earlier task's artifact directly into chat by art_* id or file name.
+    const artId = engine.artifacts({ ticketId: ticket!.id })[0]!.id
+    const resentId = engine.reply({ conversationId: cnv, text: '直接发在对话里给你', files: [artId] })
+    const resent = store.db.select().from(schema.messages).all().find(m => m.id === resentId)!
+    expect((resent.meta as any).attachments).toMatchObject([{ id: artId, name: 'report.md', mime: 'text/markdown' }])
   })
 })
 

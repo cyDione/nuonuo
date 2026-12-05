@@ -47,7 +47,7 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
   ) {
     return 'chat'
   }
-  if (isRead && (v1SubPath === '/persona' || v1SubPath === '/mood')) return 'chat'
+  if (isRead && (v1SubPath === '/persona' || v1SubPath === '/mood' || /^\/artifacts\/[^/]+$/.test(v1SubPath))) return 'chat'
 
   // Approvals surface
   if (v1SubPath === '/approvals' || v1SubPath.startsWith('/approvals/')) return 'approvals'

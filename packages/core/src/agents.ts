@@ -99,19 +99,25 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       .orderBy(desc(schema.messages.createdAt)).limit(n + 1).all().filter(m => before === undefined || m.createdAt < before).slice(0, n).reverse()
     return rows.map(m => {
       if (m.role === 'event') return ''
-      const meta = m.meta as { actor?: string; source?: string; surface?: NuonuoSurface }
+      const meta = m.meta as { actor?: string; source?: string; surface?: NuonuoSurface; attachments?: { id: string; name: string }[]; result?: { files?: { id: string; name: string }[] } }
       const actor = meta.actor
       const who = m.role === 'user' ? (actor && actor !== 'owner' ? `${actor} (${meta.source})` : 'owner') : 'agent'
       const cardRes = meta.surface?.resolution ? ` [owner submitted card: ${meta.surface.resolution.summary} ${JSON.stringify(meta.surface.resolution.values)}]` : ''
-      return `  ${who}${m.triggerId ? ` (${m.triggerId})` : ''}: ${clip(m.content.replace(/\s+/g, ' '), 300)}${cardRes}`
+      const msgFiles = meta.attachments?.length ? meta.attachments : meta.result?.files
+      const fileTag = msgFiles?.length ? ` [files: ${msgFiles.map(f => `${f.name} (${f.id})`).join(', ')}]` : ''
+      return `  ${who}${m.triggerId ? ` (${m.triggerId})` : ''}: ${clip(m.content.replace(/\s+/g, ' '), 300)}${fileTag}${cardRes}`
     }).filter(Boolean).join('\n')
   }
 
-  const tasksIn = (conversationId: string) => {
+    const tasksIn = (conversationId: string) => {
     const threadId = engine.threadOf(conversationId)
     const own = engine.tickets({ threadId })
     const subscribed = engine.subscribers(threadId).filter(t => !own.some(o => o.id === t.id))
-    return [...own, ...subscribed].slice(0, 8).map(t => `  - ${t.id} "${t.title}" ${t.ended ? `ended:${t.ended.outcome}` : engine.stage(t)}`).join('\n')
+    return [...own, ...subscribed].slice(0, 8).map(t => {
+      const arts = engine.artifacts({ ticketId: t.id, limit: 8 })
+      const filesSuffix = arts.length ? ` files=[${arts.map(a => `${a.name}:${a.id}`).join(', ')}]` : ''
+      return `  - ${t.id} "${t.title}" ${t.ended ? `ended:${t.ended.outcome}` : engine.stage(t)}${filesSuffix}`
+    }).join('\n')
   }
 
   const triggerCard = (triggerId: string, tag = 'message', extra = '') => {
@@ -269,23 +275,24 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     tools: () => wrapSpeaking({
       ...(ext.routerTools?.() ?? {}),
       reply: tool({
-        description: 'Post a message to the owner — the only way to speak. For casual daily chat/venting, prefer `bubbles` (1–3 short spoken bubbles, or 1 bubble for a closing ack); when reporting on a task (`ticket_id` is set) or sending any structured result (lists, code blocks, tables, headings, or detailed explanations), ALWAYS use `text` to send 1 complete, single bubble (never split into `bubbles`). It also goes out to the source (e.g. a GitHub comment) when reply_to is a message from that source, or ticket_id is work that came from it; otherwise it stays in the web. The owner sees only your text: the full result and files stay in the work\'s details.',
+        description: 'Post a message to the owner — the only way to speak. For casual daily chat/venting, prefer `bubbles` (1–3 short spoken bubbles, or 1 bubble for a closing ack); when reporting on a task (`ticket_id` is set), attaching `files`, or sending any structured result (lists, code blocks, tables, headings, or detailed explanations), ALWAYS use `text` to send 1 complete, single bubble (never split into `bubbles`). Deliverable files from the task (when `ticket_id` is set) or explicit `files` (`art_…` IDs or file names) are attached directly onto your message in chat (images render inline, other files render as downloadable cards). It also goes out to the source (e.g. a GitHub comment) when reply_to is a message from that source, or ticket_id is work that came from it; otherwise it stays in the chat.',
         inputSchema: z.object({
           conversation_id: z.string().optional().describe('Required unless ticket_id is given'),
-          bubbles: z.array(z.string().trim().min(1)).min(1).max(4).optional().describe('1–3 short spoken chat bubbles (4–18 chars each, no trailing period) ONLY for casual daily chat; do NOT use for task reports (`ticket_id`) or structured content (lists/code/tables/headings)'),
-          text: z.string().optional().describe('Single-bubble complete reply text (ALWAYS use this when `ticket_id` is set or when sending lists, code blocks, tables, headings, or detailed results)'),
+          bubbles: z.array(z.string().trim().min(1)).min(1).max(4).optional().describe('1–3 short spoken chat bubbles (4–18 chars each, no trailing period) ONLY for casual daily chat; do NOT use for task reports (`ticket_id`), file attachments (`files`), or structured content (lists/code/tables/headings)'),
+          text: z.string().optional().describe('Single-bubble complete reply text (ALWAYS use this when `ticket_id` or `files` is set, or when sending lists, code blocks, tables, headings, or detailed results)'),
           reply_to: z.string().optional().describe('trigger_id of the message you answer'),
-          ticket_id: z.string().optional().describe('The work this message is about'),
+          ticket_id: z.string().optional().describe('The work this message is about (automatically attaches any fresh report.files onto this message)'),
+          files: z.array(z.string().trim().min(1)).max(20).optional().describe('Optional deliverable artifact IDs (`art_…`) or file names from a task in this conversation to send/re-send directly as inline images or downloadable file cards on this message'),
           detailed: z.boolean().optional().describe('Only when the owner explicitly asked for a long, detailed answer in chat'),
           open: OpenLink.optional().describe('A 带你去 chip under the message that opens a place in the app, when the owner asked where something is or needs to change a setting'),
           card: ChatCard.optional().describe('ONLY when a task hit "macOS 还没允许访问": a system card that opens macOS Privacy Settings at that app'),
           surface_brief: SurfaceBriefSchema.optional().describe('Optional generative UI card under the message (for a day\'s schedule, a reminder, a place, a structured comparison, or an interactive choice/form; never for spending or shell approvals)'),
           surface_id: z.string().optional().describe('Optional surfaceId returned by a plugin tool in this turn'),
         }),
-        execute: async ({ conversation_id, bubbles, text, ticket_id, reply_to, detailed, open, card, surface_brief, surface_id }, { toolCallId }) => {
+        execute: async ({ conversation_id, bubbles, text, ticket_id, files, reply_to, detailed, open, card, surface_brief, surface_id }, { toolCallId }) => {
           const cleanedBubbles = bubbles?.length ? cleanSpokenBubbles(bubbles) : undefined
           const bodyText = cleanedBubbles?.length ? cleanedBubbles.join('\n') : (text ?? '').trim()
-          if (!bodyText) return { ok: false, error: 'Provide non-empty bubbles or text' }
+          if (!bodyText && !files?.length) return { ok: false, error: 'Provide non-empty bubbles, text, or files' }
           const conversationId = conversation_id ?? (ticket_id ? engine.conversationOfTicket(ticket_id) : undefined)
           if (!conversationId) return { ok: false, error: 'conversation_id is required without ticket_id' }
           const source = reply_to || ticket_id ? engine.replySource(reply_to, ticket_id) : conversationSource(conversationId)
@@ -297,6 +304,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           }
           const forceSingleBubble =
             Boolean(ticket_id) ||
+            Boolean(files?.length) ||
             Boolean(detailed) ||
             shouldBypassVoice({
               draftText: bodyText,
@@ -306,7 +314,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             })
           let finalText = bodyText
           let finalBubbles = forceSingleBubble ? undefined : cleanedBubbles
-          if (isChat && !detailed) {
+          if (isChat && !detailed && bodyText) {
             const rendered = await voiceRenderer.render({
               conversationId,
               draftBubbles: forceSingleBubble ? undefined : cleanedBubbles,
@@ -328,13 +336,16 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           if (!surface && surface_brief) {
             surface = await synthesizeSurface((runtime as any).hub, 'router', surface_brief, { ref: conversationId })
           }
-          const messageId = engine.reply({ conversationId, text: finalText, ...(finalBubbles ? { bubbles: finalBubbles } : {}), callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}), ...(reply_to ? { replyTo: reply_to } : {}),
+          const messageId = engine.reply({ conversationId, text: finalText, ...(finalBubbles ? { bubbles: finalBubbles } : {}), ...(files?.length ? { files } : {}), callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}), ...(reply_to ? { replyTo: reply_to } : {}),
             ...(open || card || surface ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(surface ? { surface } : {}) } } : {}) })
+          const savedRow = store.db.select().from(schema.messages).where(eq(schema.messages.id, messageId)).get()
+          const sentAttachments = ((savedRow?.meta as { attachments?: { id: string; name: string }[] } | undefined)?.attachments ?? []).map(a => ({ id: a.id, name: a.name }))
           return {
             ok: true,
             message_id: messageId,
             delivered: finalText,
             ...(finalBubbles ? { delivered_bubbles: finalBubbles } : {}),
+            ...(sentAttachments.length ? { attached_files: sentAttachments } : {}),
           }
         },
       }),
@@ -480,8 +491,10 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         // A question the owner already answered (from the task card) must not be forwarded again.
         const answered = p.humanAction && !t.attention
         const proactive = isProactive(t)
+        const artMap = new Map(engine.artifacts({ ticketId: t.id }).map(a => [a.path, a.id]))
+        const fileList = p.files?.map((fp: string) => { const aid = artMap.get(fp); return aid ? `${fp} (${aid})` : fp })
         return [`<report ticket_id="${t.id}" title="${t.title}" status="${p.status}" conversation_id="${engine.conversationOfThread(t.threadId) ?? ''}" origin="${sourceOfThread(t.threadId)}"${proactive ? ` proactive="true" why="${String((t.mandate as Mandate).reason ?? '').replace(/"/g, "'")}"` : ''}>`,
-          clip(p.summary, 3_000), p.files?.length ? `files (kept in the work\'s details): ${p.files.join(', ')}` : '',
+          clip(p.summary, 3_000), fileList?.length ? `files (auto-attached directly to your reply in chat when ticket_id is passed): ${fileList.join(', ')}` : '',
           p.humanAction ? `human_action: ${JSON.stringify({ question: p.humanAction.question, ...(p.humanAction.options ? { options: p.humanAction.options } : {}) })}${p.humanAction.surface ? ` (interactive card ${p.humanAction.surface.surfaceId} already prepared — pass ticket_id to reply and it attaches automatically)` : ''}${answered ? ' (already answered by the owner — do not forward it)' : ''}` : '', '</report>'].filter(Boolean).join('\n')
       }
       case 'approval': {
@@ -548,7 +561,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
                 .describe('Optional interactive card (multi-select checklist, slider, date/time picker, or comparison) so the owner can answer with structured controls'),
             }).optional()
               .describe('One concrete question for the owner, with status waiting'),
-            files: z.array(z.string()).max(20).optional().describe('Deliverable files the work produced (paths relative to the working directory), kept in the work\'s details and file library'),
+            files: z.array(z.string()).max(20).optional().describe('Deliverable files the work produced (paths relative to the working directory); automatically attached to the assistant\'s chat reply and saved in the file library'),
           }),
           execute: async ({ status, summary, human_action, files }) => {
             let humanAction: { question: string; options?: string[]; surface?: NuonuoSurface } | undefined

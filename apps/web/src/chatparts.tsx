@@ -14,7 +14,8 @@ import { cx } from './ui'
 import { tx } from './i18n'
 
 export const fmtSize = (n: number) => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`
-const isImage = (mime: string) => /^image\/(png|jpeg|gif|webp)$/.test(mime)
+const isImage = (mime: string, name = '') => /^image\/(png|jpeg|gif|webp|svg\+xml)$/i.test(mime) || /\.(png|jpe?g|gif|webp|svg)$/i.test(name)
+const fileResourcePath = (id: string) => id.startsWith('art_') ? `/artifacts/${id}` : `/uploads/${id}`
 const KIND: [RegExp, string][] = [[/pdf/, 'PDF'], [/sheet|excel|csv/, tx('表格')], [/word|document/, tx('文档')], [/presentation|powerpoint/, tx('幻灯片')], [/^text\//, tx('文本')], [/zip|compressed/, tx('压缩包')], [/^audio\//, tx('音频')], [/^video\//, tx('视频')]]
 const kindOf = (mime: string, name: string) => KIND.find(([re]) => re.test(mime) || re.test(name.toLowerCase()))?.[1] ?? (name.split('.').pop()?.toUpperCase() ?? tx('文件'))
 const iconOf = (mime: string, name: string) => /sheet|excel|csv/.test(mime) || /\.(xlsx?|csv)$/i.test(name) ? FileSpreadsheet : /pdf|text|word|document/.test(mime) ? FileText : FileIcon
@@ -47,12 +48,15 @@ function FileChip({ name, mime, size, dim, href }: { name: string; mime: string;
   return href ? <button type="button" onClick={() => void openAuthedLink(href)} className={cx(cls, 'press hover:border-faint')}>{body}</button> : <div className={cls}>{body}</div>
 }
 
-/** Files on a sent message, above its bubble: pictures as thumbnails, other files as cards that open or download. */
-export function SentFiles({ files }: { files: Upload[] }) {
-  return <div className="mb-1.5 flex flex-col items-end gap-1.5">
-    {files.map(f => isImage(f.mime)
-      ? <button type="button" key={f.id} onClick={() => void openAuthedLink(`/uploads/${f.id}`)} className="press block overflow-hidden rounded-2xl"><AuthedImage src={`/uploads/${f.id}`} alt={f.name} loading="lazy" className="max-h-56 max-w-[260px] object-cover" /></button>
-      : <FileChip key={f.id} name={f.name} mime={f.mime} size={f.size} href={`/uploads/${f.id}`} />)}
+/** Files on a message: pictures as thumbnails, other files as cards that open or download (`/uploads/*` or `/artifacts/*`). */
+export function SentFiles({ files, align = 'end' }: { files: Upload[]; align?: 'start' | 'end' }) {
+  return <div className={cx(align === 'end' ? 'mb-1.5 flex flex-col items-end gap-1.5' : 'mt-1.5 flex flex-wrap items-start gap-2')}>
+    {files.map(f => {
+      const href = fileResourcePath(f.id)
+      return isImage(f.mime, f.name)
+        ? <button type="button" key={f.id} onClick={() => void openAuthedLink(href)} className="press block overflow-hidden rounded-2xl border border-line bg-card"><AuthedImage src={href} alt={f.name} loading="lazy" className="max-h-56 max-w-[260px] object-contain" /></button>
+        : <FileChip key={f.id} name={f.name} mime={f.mime} size={f.size} href={href} />
+    })}
   </div>
 }
 

@@ -205,6 +205,22 @@ describe('attachments and folder access', () => {
     // Sent once: a second send and deleting it are refused.
     expect((await call(`/v1/conversations/${conversation.id}/messages`, { method: 'POST', body: JSON.stringify({ content: 'again', attachments: [upload.id] }) })).status).toBe(400)
     expect((await call(`/v1/uploads/${upload.id}`, { method: 'DELETE' })).status).toBe(409)
+
+    // Historical or delivered assistant messages with meta.result.files also expose enriched attachments[] with inferred MIME.
+    rt.store.db.insert(schema.messages).values({
+      id: 'msg_art_delivery',
+      conversationId: conversation.id,
+      role: 'assistant',
+      content: '图标做好了',
+      meta: { result: { ticketId: 'tkt_demo', title: '图标', summary: 'ok', files: [{ id: 'art_svg1', name: 'nuonuo-icon.svg', size: 128 }, { id: 'art_png1', name: 'nuonuo-icon-256.png', size: 1024 }] } },
+      createdAt: Date.now() + 10,
+    }).run()
+    const listed = await (await call(`/v1/conversations/${conversation.id}/messages`)).json() as any
+    const deliveredMsg = listed.messages.find((m: any) => m.id === 'msg_art_delivery')
+    expect(deliveredMsg.attachments).toEqual([
+      { id: 'art_svg1', name: 'nuonuo-icon.svg', mime: 'image/svg+xml', size: 128 },
+      { id: 'art_png1', name: 'nuonuo-icon-256.png', mime: 'image/png', size: 1024 },
+    ])
     await rt.agents.idle()
   })
 

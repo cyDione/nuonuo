@@ -87,11 +87,15 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
       seenCallIds.add(m.meta.callId)
     }
     const prev = idx > 0 ? rawMessages[idx - 1] : undefined
+    const prevFiles = prev?.attachments?.length ?? prev?.meta?.attachments?.length ?? 0
+    const curFiles = m.attachments?.length ?? m.meta?.attachments?.length ?? 0
     if (
       prev &&
       prev.role === 'assistant' &&
       m.role === 'assistant' &&
       prev.content.trim() === m.content.trim() &&
+      curFiles === 0 &&
+      prevFiles === 0 &&
       (!m.ticketId || !prev.ticketId || prev.ticketId === m.ticketId) &&
       Math.abs(m.createdAt - prev.createdAt) < 60_000
     ) {
@@ -437,8 +441,9 @@ function Item({ m, fresh, tapback, name, actions, onBubbleStep }: { m: Message; 
   </div>
   if (m.role === 'user' && m.meta.recalled) return <div className="anim-fade py-1 text-center text-xs text-faint"> {tx('你撤回了一条消息')}{actions.canReedit && <> · <button onClick={actions.reedit} className="text-muted hover:text-fg">{tx('重新编辑')}</button></>}
   </div>
+  const msgFiles = m.attachments?.length ? m.attachments : (m.meta.attachments ?? [])
   if (m.role === 'user') return <div className={cx('msg flex flex-col items-end', fresh && 'anim-send')}>
-    {m.meta.attachments?.length > 0 && <SentFiles files={m.meta.attachments} />}
+    {msgFiles.length > 0 && <SentFiles files={msgFiles} align="end" />}
     {(m.content || m.meta.quote) && <div className="flex items-center justify-end gap-2 self-stretch">
       <MsgActions m={m} actions={actions} />
       <div className="relative max-w-[85%]">
@@ -450,10 +455,11 @@ function Item({ m, fresh, tapback, name, actions, onBubbleStep }: { m: Message; 
   </div>
   const surface = m.surface ?? (m.meta?.surface as NuonuoSurface | undefined)
   return <div className="msg space-y-1.5">
-    {bubbles.length > 1 ? <div className="space-y-1.5">
+    {m.content.trim().length > 0 && (bubbles.length > 1 ? <div className="space-y-1.5">
       {bubbles.slice(0, visibleCount).map((b, idx) => <Bubble key={idx} fresh={fresh} aside={visibleCount >= bubbles.length && idx === bubbles.length - 1 ? <MsgActions m={m} actions={actions} /> : undefined}><div className="prose-chat text-[15px]"><ReactMarkdown remarkPlugins={[remarkGfm]}>{b}</ReactMarkdown></div></Bubble>)}
       {visibleCount < bubbles.length && <div className="mt-1.5"><Bubble><Typing /></Bubble></div>}
-    </div> : <Bubble fresh={fresh} aside={<MsgActions m={m} actions={actions} />}><div className="prose-chat text-[15px]"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown></div></Bubble>}
+    </div> : <Bubble fresh={fresh} aside={<MsgActions m={m} actions={actions} />}><div className="prose-chat text-[15px]"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown></div></Bubble>)}
+    {msgFiles.length > 0 && <div className={cx(fresh && 'anim-rise')}><SentFiles files={msgFiles} align="start" /></div>}
     {surface && <div className={cx(fresh && 'anim-rise')}><SurfaceView surface={surface} /></div>}
     {m.meta.card?.type === 'mac_permission' && <div className={cx(fresh && 'anim-rise')}><ChatCard card={m.meta.card} /></div>}
     {m.meta.open && <OpenChip open={m.meta.open} />}
