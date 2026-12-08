@@ -1,0 +1,12 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨工作区 DAG 依赖方向、Protocol 2.0 与镜像类型契约"}
+{"file": ".trellis/spec/db/backend/database-guidelines.md", "reason": "Store.atomic 事务、afterCommit 与 Effects Outbox 规范"}
+{"file": ".trellis/spec/agent-runtime/backend/session-and-reliability.md", "reason": "无状态会话事件流、原子收件箱、步内中断与崩溃恢复规范"}
+{"file": ".trellis/spec/agent-runtime/backend/tools-and-isolation.md", "reason": "Jobs 进程组管理、workerEnv 脱敏与 Blob 溢出召回规范"}
+{"file": ".trellis/spec/core/backend/engine-and-agents.md", "reason": "Engine 唯一写入口、Router/Worker 工具物理边界与阶段派生规范"}
+{"file": ".trellis/spec/core/backend/security-and-memory.md", "reason": "Reviewer 确定性审批拦截、ToolGate 与记忆信任隔离规范"}
+{"file": ".trellis/spec/core/backend/voice-structured-surface.md", "reason": "脑声分相 VoiceRenderer、气泡切分与 prompts.ts 分工规范"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "v1-rbac.ts 默认拒绝权限矩阵与会话鉴权规范"}
+{"file": ".trellis/spec/daemon/backend/http-sse-and-errors.md", "reason": "Hono /v1/* 路由、EventMapper 与 SSE 帧协议规范"}
+{"file": ".trellis/spec/web/frontend/network-and-auth.md", "reason": "connection.ts 单飞刷新、streamAuthedSSE 与断线恢复规范"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "跨端类型同步、tx(...) 双语包裹与 i18n.en.ts 守卫"}
+{"file": ".trellis/spec/client/sdk/client-guidelines.md", "reason": "零依赖 SDK Protocol 2.0 对齐与 SSE 重连规范"}

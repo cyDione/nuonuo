@@ -61,3 +61,29 @@ Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello
 ### Status
 
 [OK] **Completed**
+
+
+## Session 3: 架构止血与日常轻聊秒回（PR 1–3）
+<!-- trellis-session: v=2 fp=ac5a0638a90f0e1f -->
+
+**Date**: 2026-12-08
+**Task**: 架构止血与日常轻聊秒回（PR 1–3）
+**Package**: daemon
+**Branch**: `main`
+
+### Summary
+
+完成审批沙箱 At-Most-Once 恢复与链式召回修复（PR 1）、bootId:seq 世代游标与合盖保草稿断线自愈（PR 2）、前后台优先分流 + 微信短气泡流式首弹 + AI 步内任务改道（PR 3），并通过全量 pnpm check（448 tests）与 pnpm eval。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `d145709` | fix(core,agent-runtime,daemon,db): enforce sandboxed at-most-once approvals and preserve recall links |
+| `84786e2` | feat(daemon,web,client): add bootId:seq SSE replay, /v1/state reconciliation, and draft-safe wake self-healing |
+| `3217caf` | feat(core,agent-runtime,daemon): prioritize foreground chat, stream first bubble, and support mid-step AI task steering |
+| `4f41170` | docs(audit,trellis): add Muse × Super-agent audit report and update cross-layer code specs |
+
+### Status
+
+[OK] **Completed**

@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "核验跨包依赖方向、RBAC 最小权限与双语护栏"}
+{"file": ".trellis/spec/core/backend/quality-guidelines.md", "reason": "核验 core 单测、prompts/voice 修改后的 pnpm eval 与安全红线"}
+{"file": ".trellis/spec/daemon/backend/quality-guidelines.md", "reason": "核验 harness.test.ts 五大守卫、web-types.test.ts 与零端口集成测试"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "核验前端多标签/重连纯逻辑测试与零 @nuonuo/* 依赖红线"}
+{"file": ".trellis/spec/client/sdk/client-guidelines.md", "reason": "核验 packages/client 与服务端 /v1/* 集成测试对齐"}

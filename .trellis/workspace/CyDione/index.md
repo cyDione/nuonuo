@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 2
-- **Last Active**: 2026-12-04
+- **Total Sessions**: 3
+- **Last Active**: 2026-12-08
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~63 | Active |
+| `journal-1.md` | ~89 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 3 | 2026-12-08 | 架构止血与日常轻聊秒回（PR 1–3） | `d145709`, `84786e2`, `3217caf`, `4f41170` | `main` |
 | 2 | 2026-12-04 | Conversation-Scoped Stop Endpoint (chat.stop) | `a5e69de` | `main` |
 | 1 | 2026-12-04 | 活动详情结构化时间线下沉至 /v1/tickets* 协议 | `efe1d2b` | `main` |
 <!-- @@@/auto:session-history -->
