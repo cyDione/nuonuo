@@ -305,7 +305,7 @@ export function moodContext(state: MoodState, text: string, diary: DiaryEntry[] 
   const feelings = hint.upset || s.id === 'listen' || s.id === 'banter' || s.id === 'cool' || s.id === 'guarded'
   const notes = feelings ? [...diary.filter(d => d.pinned), ...diary.filter(d => !d.pinned).slice(0, 2)].slice(0, 4) : []
   if (notes.length) lines.push('你自己的日记（只给你自己看，别原样念出来）：', ...notes.map(d => `- ${d.text}`))
-  lines.push('回复主人时，在同一步里顺手调用 mood_sync，简单报告主人这轮的状态；只有这次交流真让你有感触时才填 diary。不要为它单独多走一步，也不要在回复里提到它。', '</mood>')
+  lines.push('仅当主人有明显情绪起伏、夸奖/道谢、吐槽/委屈/撒娇、不耐烦/冷淡或纠偏时，才与 reply 同一步调 mood_sync（有感触才填 diary，勿提及）；普通打招呼（如“哈喽”“在吗”）、中性闲聊或简单事实问答直接 reply，勿调无意义的 neutral mood_sync。', '</mood>')
   return lines.join('\n')
 }
 
@@ -481,7 +481,7 @@ export const moodPlugin = definePlugin({
   },
   routerTools: (ctx): ToolSet => moodEnabled(ctx.state) ? {
     mood_sync: tool({
-      description: 'Report how the owner was in the message you are answering, in the same step as your reply (never a step of its own). Nothing is posted; it only updates your mood (and your private diary when you add a line).',
+      description: '仅在主人有明显情绪起伏、夸奖感谢、吐槽委屈撒娇、不耐烦/敌意，或对上轮回复给出正负反馈/纠偏时，才与 reply 同一步调用（绝不单独走一步；不对外发消息，仅更新心境与可选私人日记）。普通平淡问候（如“哈喽”“在吗”）、中性闲聊或常规事实问答（emotion="neutral" + attitude="casual" + feedback="neutral"，delta 全为 0）严禁调用 mood_sync，直接调用 reply。',
       inputSchema: Report,
       execute: async report => {
         const config = mindConfig(ctx.state)

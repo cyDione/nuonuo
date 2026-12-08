@@ -504,10 +504,11 @@ describe('Split-Phase VoiceRenderer unit suites', () => {
     expect(finalTurnUser).not.toContain('请仅针对下方主人的新消息直接回复')
   })
 
-  it('PR 3: 1-hop 0ms fast bypass skips Voice LLM when natural tone shares Router model with clean short bubbles, and still runs Voice when tone/grudge/model/slang requires it', async () => {
+  it('PR 3: 1-hop 0ms fast bypass skips Voice LLM when natural tone shares Router model with clean/cleaned short bubbles (including partner stance and ultra-short 2-bubble light chats), and still runs Voice when stance/grudge/tone/model/hygiene/anchors require it', async () => {
     store = openStore(':memory:')
     savePersona(store, { name: '糯糯', personality: '温和自然' })
-    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, history: [], tone: { x: 0, y: 0 } })
+    // Simulate real runtime state with moodPlugin enabled (lastStance defaults to 'partner')
+    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, lastStance: 'partner', history: [], tone: { x: 0, y: 0 } })
 
     let voiceCallCount = 0
     const sharedModel = new MockLanguageModelV4({
@@ -530,7 +531,7 @@ describe('Split-Phase VoiceRenderer unit suites', () => {
     const cnv = engine.mainConversation()
     const renderer = new VoiceRenderer(store, hub)
 
-    // 1. Natural tone + same model + clean short bubbles (<= 24 chars, within budget) -> 0ms bypass, 0 LLM calls
+    // 1. Natural tone + partner stance + same model + clean short bubbles -> 0ms bypass, 0 LLM calls
     const fast = await renderer.render({
       conversationId: cnv,
       userText: '今天中午准备去吃碗牛肉面吧',
@@ -541,18 +542,100 @@ describe('Split-Phase VoiceRenderer unit suites', () => {
     expect(fast.bubbles).toEqual(['牛肉面挺香的呀', '多加点香菜！'])
     expect(voiceCallCount).toBe(0)
 
-    // 2. Forbidden slang in draft -> does NOT bypass, invokes Voice LLM
-    const withSlang = await renderer.render({
+    // 1b. Casual greeting with partner stance + 2 short bubbles -> 0ms bypass
+    const helloFast = await renderer.render({
+      conversationId: cnv,
+      userText: '哈喽',
+      draftBubbles: ['哟，隔了一天又来啦', '今天外面冷多了吧'],
+      isChatSource: true,
+    })
+    expect(helloFast.bypassed).toBe(true)
+    expect(helloFast.bubbles).toEqual(['哟，隔了一天又来啦', '今天外面冷多了吧'])
+    expect(voiceCallCount).toBe(0)
+
+    // 1c. 10-char light-tier casual chat with 2 ultra-short bubbles (total 20 <= 36 chars) -> 0ms bypass
+    const lightTwoFast = await renderer.render({
+      conversationId: cnv,
+      userText: '感觉你说话速度不快啊',
+      draftBubbles: ['是，我打字前得先想一下', '不像你能连珠炮似的'],
+      isChatSource: true,
+    })
+    expect(lightTwoFast.bypassed).toBe(true)
+    expect(lightTwoFast.bubbles).toEqual(['是，我打字前得先想一下', '不像你能连珠炮似的'])
+    expect(voiceCallCount).toBe(0)
+
+    // 2. Mild slang or stage-paren leading comma cleaned locally in 0ms -> bypasses with scrubbed text
+    const mildSlang = await renderer.render({
       conversationId: cnv,
       userText: '今天中午准备去吃碗牛肉面吧',
       draftBubbles: ['好嘞，咋了'],
       isChatSource: true,
     })
-    expect(withSlang.bypassed).toBe(false)
+    expect(mildSlang.bypassed).toBe(true)
+    expect(mildSlang.bubbles).toEqual(['好呀，怎么啦'])
+    expect(voiceCallCount).toBe(0)
+
+    const leadingCommaAfterClean = await renderer.render({
+      conversationId: cnv,
+      userText: '今天中午准备去吃碗牛肉面吧',
+      draftBubbles: ['（微笑），好嘞，咋了。'],
+      isChatSource: true,
+    })
+    expect(leadingCommaAfterClean.bypassed).toBe(true)
+    expect(leadingCommaAfterClean.bubbles).toEqual(['好呀，怎么啦'])
+    expect(voiceCallCount).toBe(0)
+
+    // 2b. Quote-dissecting, standby-tail, or missing-anchor drafts -> reject bypass, invoke Voice LLM
+    const quoteDissect = await renderer.render({
+      conversationId: cnv,
+      userText: '吃了吃了',
+      draftBubbles: ['听你这两个“吃了”，怎么这么敷衍'],
+      isChatSource: true,
+    })
+    expect(quoteDissect.bypassed).toBe(false)
     expect(voiceCallCount).toBe(1)
 
-    // 3. Elevated grudge (>= 0.15) -> does NOT bypass
-    kvSet(store, 'plugin:mood:state:mood', { mood: -0.3, undertone: -0.2, grudge: 0.4, energy: 0.5, patience: 40, trust: 50, at: Date.now(), turns: 2, history: [], tone: { x: 0, y: 0 } })
+    const standbyTail = await renderer.render({
+      conversationId: cnv,
+      userText: '下午还没安排呢',
+      draftBubbles: ['在呢', '我下午本来也就在这边待着，又跑不了'],
+      isChatSource: true,
+    })
+    expect(standbyTail.bypassed).toBe(false)
+    expect(voiceCallCount).toBe(2)
+
+    const missingAnchors = await renderer.render({
+      conversationId: cnv,
+      userText: '帮我看下 package.json 的端口 5432',
+      draftBubbles: ['我刚瞄了一眼没啥事'],
+      isChatSource: true,
+    })
+    expect(missingAnchors.bypassed).toBe(false)
+    expect(voiceCallCount).toBe(3)
+
+    // 3. Cool or guarded stance -> does NOT bypass
+    kvSet(store, 'plugin:mood:state:mood', { mood: -0.5, undertone: -0.3, grudge: 0.1, energy: 0.5, patience: 25, trust: 50, at: Date.now(), turns: 2, lastStance: 'cool', history: [], tone: { x: 0, y: 0 } })
+    const withCool = await renderer.render({
+      conversationId: cnv,
+      userText: '今天中午准备去吃碗牛肉面吧',
+      draftBubbles: ['去吃吧'],
+      isChatSource: true,
+    })
+    expect(withCool.bypassed).toBe(false)
+    expect(voiceCallCount).toBe(4)
+
+    kvSet(store, 'plugin:mood:state:mood', { mood: 0, undertone: -0.25, grudge: 0.1, energy: 0.5, patience: 55, trust: 50, at: Date.now(), turns: 2, lastStance: 'guarded', history: [], tone: { x: 0, y: 0 } })
+    const withGuarded = await renderer.render({
+      conversationId: cnv,
+      userText: '今天中午准备去吃碗牛肉面吧',
+      draftBubbles: ['去吃吧'],
+      isChatSource: true,
+    })
+    expect(withGuarded.bypassed).toBe(false)
+    expect(voiceCallCount).toBe(5)
+
+    // 4. Elevated grudge (>= 0.15) -> does NOT bypass
+    kvSet(store, 'plugin:mood:state:mood', { mood: -0.3, undertone: -0.2, grudge: 0.4, energy: 0.5, patience: 40, trust: 50, at: Date.now(), turns: 2, lastStance: 'partner', history: [], tone: { x: 0, y: 0 } })
     const withGrudge = await renderer.render({
       conversationId: cnv,
       userText: '今天中午准备去吃碗牛肉面吧',
@@ -560,10 +643,10 @@ describe('Split-Phase VoiceRenderer unit suites', () => {
       isChatSource: true,
     })
     expect(withGrudge.bypassed).toBe(false)
-    expect(voiceCallCount).toBe(2)
+    expect(voiceCallCount).toBe(6)
 
-    // 4. Non-natural tone ('sharp') -> does NOT bypass
-    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, history: [], tone: { x: 0.85, y: -0.85 } })
+    // 5. Non-natural tone ('sharp') -> does NOT bypass
+    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, lastStance: 'partner', history: [], tone: { x: 0.85, y: -0.85 } })
     const withSharp = await renderer.render({
       conversationId: cnv,
       userText: '今天中午准备去吃碗牛肉面吧',
@@ -571,10 +654,10 @@ describe('Split-Phase VoiceRenderer unit suites', () => {
       isChatSource: true,
     })
     expect(withSharp.bypassed).toBe(false)
-    expect(voiceCallCount).toBe(3)
+    expect(voiceCallCount).toBe(7)
 
-    // 5. Distinct Voice model even with natural tone -> does NOT bypass
-    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, history: [], tone: { x: 0, y: 0 } })
+    // 6. Distinct Voice model even with natural tone -> does NOT bypass
+    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, lastStance: 'partner', history: [], tone: { x: 0, y: 0 } })
     hub.saveRole('voice', { chain: [{ providerId: p.id, model: 'voice-distinct' }] })
     const distinctModel = await renderer.render({
       conversationId: cnv,
@@ -583,7 +666,7 @@ describe('Split-Phase VoiceRenderer unit suites', () => {
       isChatSource: true,
     })
     expect(distinctModel.bypassed).toBe(false)
-    expect(voiceCallCount).toBe(4)
+    expect(voiceCallCount).toBe(8)
   })
 
   it('PR 3: streaming multi-bubble pop-out persists Bubble #1 (message.created) before Bubble #2/#3 finish streaming, then appends via message.updated with locked Bubble #1', async () => {

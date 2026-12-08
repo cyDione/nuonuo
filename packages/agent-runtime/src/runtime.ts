@@ -52,6 +52,8 @@ export interface AgentDefinition {
   /** Workers queue behind `maxWorkers`; the router never waits for a slot. */
   pool: 'router' | 'worker'
   maxSteps?: number
+  /** Optional per-role compaction threshold cap (tokens); combined via Math.min with the model window's base threshold when RuntimeOptions.compactAtTokens is unset. */
+  compactAtTokens?: number
   /**
    * Optional hook after a model step finishes. Returning `{ stop: true, assistantText? }` ends the turn right away
    * (avoiding a redundant post-tool step while keeping strict `tool -> assistant -> user` alternation for providers).
@@ -279,11 +281,13 @@ export class AgentRuntime {
     }
   }
 
-  /** The prompt size past which a session is compacted: the owner's setting, else a share of its layer's context window. */
+  /** The prompt size past which a session is compacted: the owner's setting, else a share of its layer's context window (capped by role `compactAtTokens` when set). */
   compactAt(session: SessionRecord): number {
     if (this.options.compactAtTokens !== undefined) return this.options.compactAtTokens
     const window = this.hub.contextWindow(session.modelRole)
-    return window ? Math.floor(window * COMPACT_SHARE) : DEFAULT_COMPACT_AT
+    const base = window ? Math.floor(window * COMPACT_SHARE) : DEFAULT_COMPACT_AT
+    const defLimit = this.defs.get(session.role)?.compactAtTokens
+    return defLimit !== undefined ? Math.min(defLimit, base) : base
   }
 
   /** The messages sent to the model: a compaction summary (if any) followed by the events after it. */
@@ -321,6 +325,7 @@ export class AgentRuntime {
     let lastText = ''
     let stepLimit = false
     let failed = false
+    let deferredCompact = false
     try {
       const maxSteps = def.maxSteps ?? 100
       for (;;) {
@@ -346,7 +351,7 @@ export class AgentRuntime {
         const step = await this.stepWithRetry(session, def, controller.signal)
         steps++
         if (step.text) lastText = step.text
-        if (step.inputTokens > this.compactAt(session)) await this.compact(session).catch(() => { /* retried next step */ })
+        const overCompactAt = step.inputTokens > this.compactAt(session)
         const after = def.afterStep?.(session, step)
         if (after?.stop) {
           if (after.assistantText?.trim()) {
@@ -355,16 +360,24 @@ export class AgentRuntime {
             this.appendEvent(session.id, 'message', { role: 'assistant', content: [{ type: 'text', text: closing }] })
             this.emit(session, { type: 'session.message' })
           }
+          if (overCompactAt) deferredCompact = true
           break
         }
-        if (step.finishReason === 'tool-calls' && !controller.signal.aborted) continue
-        if (this.hasWakingPending(session.id) && !controller.signal.aborted) continue
+        const willContinue = !controller.signal.aborted && (step.finishReason === 'tool-calls' || this.hasWakingPending(session.id))
+        if (willContinue) {
+          if (overCompactAt) await this.compact(session, controller.signal).catch(() => { /* retried next step */ })
+          continue
+        }
+        if (overCompactAt) deferredCompact = true
         break
       }
       const cancelled = controller.signal.aborted
       if (stepLimit) this.appendEvent(session.id, 'marker', { type: 'step-limit', steps })
       this.setState(session, 'idle')
       def.onTurnEnd?.(this.session(session.id) ?? session, { steps, lastText, stepLimit, cancelled, runningJobs: this.jobs.running(session.id).length })
+      if (deferredCompact && !cancelled && !controller.signal.aborted && !this.stopped) {
+        await this.compact(session, controller.signal).catch(() => { /* retried next turn */ })
+      }
     } catch (error) {
       if (controller.signal.aborted) {
         this.setState(session, 'idle')
@@ -504,7 +517,7 @@ export class AgentRuntime {
   }
 
   /** Summarizes all but the most recent messages with the summarizer layer; cut points fall on user messages so tool calls stay paired. */
-  async compact(session: SessionRecord): Promise<boolean> {
+  async compact(session: SessionRecord, signal?: AbortSignal): Promise<boolean> {
     const rows = this.store.db.select().from(schema.sessionEvents)
       .where(and(eq(schema.sessionEvents.sessionId, session.id), eq(schema.sessionEvents.kind, 'message'))).orderBy(asc(schema.sessionEvents.id)).all()
     const last = this.store.db.select().from(schema.sessionEvents)
@@ -520,7 +533,9 @@ export class AgentRuntime {
       model: this.hub.model('summarizer', { ref: session.ticketId ?? session.id, intent: 'compact' }),
       prompt: `${previous}请把下面这段 Agent 会话压缩成一份供它自己继续工作的摘要（中文，保留：目标、已做的决定与原因、已完成的步骤与结果、关键文件路径/ID/命令、未完成事项与下一步、用户的明确要求与禁忌）。不要编造。\n\n${transcript}`,
       maxOutputTokens: 4_000,
+      ...(signal ? { abortSignal: signal } : {}),
     })
+    if (signal?.aborted) return false
     this.appendEvent(session.id, 'compaction', { summary: text, upTo: older.at(-1)!.id })
     return true
   }

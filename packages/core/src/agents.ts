@@ -20,6 +20,8 @@ import { shouldBypassVoice, VoiceRenderer } from './voice'
 import { SurfaceBriefSchema, synthesizeSurface, validateSurface, type NuonuoSurface } from './surface'
 
 const CONTEXT_MESSAGES = 10
+/** Lightweight compaction threshold cap for the persistent router session so casual chats stay fast and lean. */
+export const ROUTER_COMPACT_AT_TOKENS = 24_000
 /** Retries of a failed router turn, the first after routerRetryMs(), then doubling. */
 const ROUTER_RETRIES = 3
 const routerRetryMs = () => Number(process.env.NUONUO_ROUTER_RETRY_MS) || 5_000
@@ -229,6 +231,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     role: 'router',
     pool: 'router',
     maxSteps: 30,
+    compactAtTokens: ROUTER_COMPACT_AT_TOKENS,
     system: () => `${ROUTER_PROMPT}${ext.routerPrompt ? `\n\n${ext.routerPrompt()}` : ''}${ext.sharedPrompt ? `\n\n${ext.sharedPrompt('router')}` : ''}\n\nToday: ${today()}`,
     selectBatch: items => {
       const isForeground = (i: InboxItem) =>

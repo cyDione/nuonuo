@@ -1354,8 +1354,8 @@ export class VoiceRenderer {
       codeBlocksCount: codeBlocks.length,
     })
 
-    // 1-Hop Fast Bypass: when tone is neutral natural (no active stance/grudge), voice inherits/shares the exact
-    // same model as router, and router already provided 1..3 clean short spoken bubbles, return them in 0ms.
+    // 1-Hop Fast Bypass: when tone is neutral natural (not cool/guarded and low grudge), voice inherits/shares the
+    // exact same model as router, and router already provided 1..3 clean short spoken bubbles, return them in 0ms.
     const resolvedRouter = hub.resolve('router')
     const voicePrimary = resolvedVoice.config.chain[0]
     const routerPrimary = resolvedRouter?.config.chain[0]
@@ -1368,19 +1368,40 @@ export class VoiceRenderer {
     if (
       sameModelAsRouter &&
       snapshot.toneId === 'natural' &&
-      !snapshot.stance &&
+      snapshot.stance !== 'cool' &&
+      snapshot.stance !== 'guarded' &&
       snapshot.grudge < 0.15 &&
       codeBlocks.length === 0 &&
       input.draftBubbles &&
       input.draftBubbles.length >= 1 &&
-      input.draftBubbles.length <= 3
+      input.draftBubbles.length <= 3 &&
+      input.draftBubbles.every(
+        raw =>
+          !raw.includes('\n') &&
+          !raw.includes('```') &&
+          !LIST_PREFIX_RE.test(raw) &&
+          !/^\s*#{1,6}\s/.test(raw),
+      )
     ) {
-      const directClean = cleanSpokenBubbles(input.draftBubbles)
+      const cleanedDrafts = input.draftBubbles
+        .map(b => cleanSlangAndHygiene(b).replace(/^[，,、；;：:\s]+/u, '').trim())
+        .filter(Boolean)
+      const directClean = cleanSpokenBubbles(cleanedDrafts)
+      const isClosingUser = Boolean(userText && CLOSING_USER_RE.test(userText))
+      const totalChars = directClean.reduce((sum, b) => sum + Array.from(b).length, 0)
+      const maxFastBubbles =
+        !isClosingUser && directClean.length <= 2 && totalChars <= 36
+          ? Math.max(budget.maxSpokenBubbles, 2)
+          : budget.maxSpokenBubbles
+      const joinedLower = directClean.join('\n').toLowerCase()
+      const anchorsPreserved = anchors.every(a => joinedLower.includes(a.toLowerCase()))
       const allValidShort =
         directClean.length >= 1 &&
-        directClean.length <= Math.min(3, budget.maxSpokenBubbles) &&
+        directClean.length <= Math.min(3, maxFastBubbles) &&
+        anchorsPreserved &&
         directClean.every(
           b =>
+            Array.from(b).length >= 1 &&
             Array.from(b).length <= 24 &&
             !b.includes('\n') &&
             !b.includes('```') &&
@@ -1389,6 +1410,7 @@ export class VoiceRenderer {
             !FORBIDDEN_SLANG_RE.test(b) &&
             !STANDBY_TAIL_BUBBLE_RE.test(b) &&
             !QUOTE_DISSECT_BUBBLE_RE.test(b) &&
+            !LEGACY_SETTING_REFUSAL_RE.test(b) &&
             b.match(EMOJI_STRIP_RE) === null &&
             b.match(STAGE_PAREN_ANY_RE) === null &&
             b.match(STAGE_ASTERISK_ANY_RE) === null,

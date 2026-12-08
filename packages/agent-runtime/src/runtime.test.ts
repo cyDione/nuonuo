@@ -140,13 +140,86 @@ describe('AgentRuntime', () => {
 describe('model limits', () => {
   const listed = (providerId: string, models: unknown[]) => kvSet(store, `models:${providerId}`, { at: Date.now(), models })
 
-  it('compacts at a share of the listed context window, else at the default', () => {
+  it('compacts at a share of the listed context window, else at the default, capped by AgentDefinition.compactAtTokens unless RuntimeOptions overrides it', () => {
     const { provider } = setup(() => ({ text: 'x' }))
+    runtime.register(def({ role: 'router_capped', pool: 'router', compactAtTokens: 24_000 }))
     const session = runtime.session(runtime.createSession('test', 'router'))!
+    const capped = runtime.session(runtime.createSession('router_capped', 'router'))!
     listed(provider, [])
     expect(runtime.compactAt(session)).toBe(120_000)
+    expect(runtime.compactAt(capped)).toBe(24_000)
+    listed(provider, [{ id: 'm', type: 'chat', context: 200_000 }])
+    expect(runtime.compactAt(session)).toBe(140_000)
+    expect(runtime.compactAt(capped)).toBe(24_000)
     listed(provider, [{ id: 'm', type: 'chat', context: 32_000 }])
     expect(runtime.compactAt(session)).toBe(22_400)
+    expect(runtime.compactAt(capped)).toBe(22_400)
+
+    // Explicit RuntimeOptions.compactAtTokens takes precedence over AgentDefinition.compactAtTokens
+    setup(() => ({ text: 'x' }), { compactAtTokens: 50_000 })
+    runtime.register(def({ role: 'router_capped', pool: 'router', compactAtTokens: 24_000 }))
+    const overridden = runtime.session(runtime.createSession('router_capped', 'router'))!
+    expect(runtime.compactAt(overridden)).toBe(50_000)
+  })
+
+  it('sets session state to idle and persists afterStep closing text BEFORE awaiting deferred post-turn compaction', async () => {
+    let compactStarted!: () => void
+    const compactStartedP = new Promise<void>(r => { compactStarted = r })
+    let releaseCompact!: () => void
+    const compactGate = new Promise<void>(r => { releaseCompact = r })
+
+    setup(async opts => {
+      if (lastUserText(opts).includes('压缩成一份')) {
+        compactStarted()
+        await compactGate
+        return { text: '摘要：前面的闲聊已压缩' }
+      }
+      return { calls: [{ name: 'reply', input: {} }], inputTokens: 500 }
+    }, { compactAtTokens: 100, keepRecent: 2 })
+
+    const states: string[] = []
+    runtime.bus.on(ev => {
+      if (ev.type === 'session.state') states.push(String(ev.state))
+    })
+    let turnEnded = false
+    runtime.register(def({
+      tools: () => ({
+        reply: tool({ inputSchema: z.object({}), execute: async () => ({ ok: true }) }),
+      }),
+      afterStep: () => ({ stop: true, assistantText: '已经帮你记下来啦' }),
+      onTurnEnd: () => { turnEnded = true },
+    }))
+
+    const id = runtime.createSession('test', 'router')
+    // Seed earlier history so compact() has older turns to summarize before the current turn
+    runtime.appendEvent(id, 'message', { role: 'user', content: 'earlier user 1' })
+    runtime.appendEvent(id, 'message', { role: 'assistant', content: [{ type: 'text', text: 'earlier assistant 1' }] })
+    runtime.appendEvent(id, 'message', { role: 'user', content: 'earlier user 2' })
+    runtime.appendEvent(id, 'message', { role: 'assistant', content: [{ type: 'text', text: 'earlier assistant 2' }] })
+
+    store.atomic(() => runtime.push(id, { text: 'current message' }))
+    await compactStartedP
+
+    // While slow compaction is still in-flight, the UI already sees idle, onTurnEnd ran, and closing text is saved!
+    expect(runtime.session(id)!.state).toBe('idle')
+    expect(states).toEqual(['running', 'idle'])
+    expect(turnEnded).toBe(true)
+    expect(runtime.isRunning(id)).toBe(true)
+    const eventsDuringCompact = runtime.events(id)
+    const closingEvt = eventsDuringCompact.find(e => e.kind === 'message' && JSON.stringify(e.payload).includes('已经帮你记下来啦'))
+    expect(closingEvt).toBeDefined()
+    expect(eventsDuringCompact.some(e => e.kind === 'compaction')).toBe(false)
+
+    releaseCompact()
+    await runtime.idle()
+
+    const finalEvents = runtime.events(id)
+    const compactEvt = finalEvents.find(e => e.kind === 'compaction')
+    expect(compactEvt).toBeDefined()
+    expect(compactEvt!.id).toBeGreaterThan(closingEvt!.id)
+    const hist = runtime.history(id)
+    expect(String(hist[0]!.content)).toContain('摘要：前面的闲聊已压缩')
+    expect(JSON.stringify(hist.at(-1))).toContain('已经帮你记下来啦')
   })
 
   it('has the vision layer describe images for a model that cannot see them', async () => {

@@ -43,7 +43,12 @@ describe('心境 model', () => {
     expect(block).toContain('直接、友善地指出')
     expect(block).toContain('换个方式')
     expect(block).toContain('mood_sync')
+    expect(block).toMatch(/普通打招呼|中性闲聊/)
+    expect(block).toContain('neutral')
     expect(block.length).toBeLessThan(600)
+    // High-load context (grudge + undertone diff + trust + negative feedback) also stays well under 600 chars
+    const heavy = moodContext({ ...s, mood: -0.1, undertone: 0.2, grudge: 0.3, trust: 75, lastFeedback: 'negative' }, '你怎么这么笨')
+    expect(heavy.length).toBeLessThan(600)
   })
 
   it('moves with the report: thanks lift mood and trust, hostility stings a little, all within bounds', () => {
@@ -117,6 +122,10 @@ describe('心境 built in', () => {
     expect(moodEnabled(state)).toBe(true)
     expect(moodView(state).enabled).toBe(true)
     expect(Object.keys(ext.routerTools!())).toEqual(['mood_sync'])
+    const moodSyncDesc = (ext.routerTools!().mood_sync as { description?: string }).description ?? ''
+    expect(moodSyncDesc).toContain('严禁调用 mood_sync')
+    expect(moodSyncDesc).toContain('emotion="neutral"')
+    expect(moodSyncDesc).toMatch(/平淡问候|中性闲聊/)
 
     setMoodEnabled(state, false)
     expect(moodEnabled(state)).toBe(false)
