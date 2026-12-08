@@ -23,9 +23,60 @@
 ## 3. Fetch SSE 与受保护媒体（`connection.ts`, `live.ts`, `AuthedMedia.tsx`）
 
 - **Fetch SSE（`streamAuthedSSE` + `useLiveEvents`）**：
-  - 通过 `authedFetch('/events', { headers: { accept: 'text/event-stream' }, cache: 'no-store', signal })` 消费流，用 `TextDecoder(..., { stream: true })` 处理跨 chunk UTF-8，支持 `\r\n?` → `\n` 与多行 `data:`。
-  - 断线指数退避 `1s → 2s → 4s → 8s → 10s`，45s 心跳超时 / 15s 建连超时，监听 `online` 与 `visibilitychange` 自动恢复。
-  - `message.created` / `message.updated` 直接通过 `upsertConversationMessage` 写入 TanStack Query 缓存；`reply.delta` 刻意留空 no-op（Web 端以完整消息气泡原子落盘）。
+  - 通过 `authedFetch('/events', { headers: { accept: 'text/event-stream', ...(lastEventId ? { 'last-event-id': lastEventId } : {}) }, cache: 'no-store', signal })` 消费流，解析每帧 `id:`（`<bootId>:<seq>`）并在重连时自动回传 `Last-Event-ID`。
+  - 初连（`ready.replayed === false`）或收到 `event: reset` 时，请求 `GET /v1/state` 通过 `applyStateSnapshot` **原子替换**内存中的 `routerState`、`workerState` 与 `workerText`（彻底清除睡眠/断网期间错过的 `idle` 僵尸运行态）；增量续传命中（`ready.replayed === true`）时跳过全量 `invalidateQueries()` 风暴。
+  - **保草稿休眠唤醒自愈（`connection.ts`）**：`refreshSession()` 严格区分硬鉴权失效（`401/403` → `status: 'unauthenticated'`）与瞬态网络/唤醒未就绪错误（`TypeError` / `502/503/504`）：已持有会话（`hadSession || status === 'ready'`）时**保持 `status: 'ready'`**，严禁切 `status: 'offline'` 卸载 `<Shell>` 导致输入框草稿丢失，并通过 `1s..15s` 抖动退避 + `online` / `visibilitychange` 自动静默恢复（冷启动 `offline` 同样监听自动恢复）。
+  - `tasks.tsx` 中服务端确认的 `stage === 'ended'` 始终优先于客户端 `liveRunning`；`<ApprovalCardView>` 必须绑定 `key={approval.id}`；缺少 `tasks:read` 但具备 `approvals` scope 的轻客户端自动回退 `GET /v1/approvals` 合成审批视图。
+  - `message.created` / `message.updated` 直接通过 `upsertConversationMessage` 写入 TanStack Query 缓存（配合声带层首气泡 `message.created` 先行弹出 + 后续气泡 `message.updated` 增量补齐）；`reply.delta` 刻意留空 no-op。
+
+## Scenario: Draft-Preserving Sleep/Wake Refresh & State Snapshot Reconciliation
+
+### 1. Scope / Trigger
+- Trigger: 修改 `apps/web/src/connection.ts` 刷新错误分支、`apps/web/src/live.ts` SSE 重连逻辑或 `apps/web/src/tasks.tsx` 运行态/审批卡片渲染时触发。
+
+### 2. Signatures
+- `streamAuthedSSE(path: string, onEvent: (event: string, data: string, id?: string) => void, signal: AbortSignal, opts?: { lastEventId?: string }): Promise<void>`
+- `applyStateSnapshot(snap: V1StateSnapshot): void`
+- `computeTicketRunning(detail: Pick<TicketDetail, 'ticket' | 'running'> | undefined, liveRunning: boolean): boolean`
+
+### 3. Contracts
+- `ConnectionState`: 含 `networkError: string | null`；已登录会话刷新遇网络异常保持 `status: 'ready'`，不触发 `App.tsx` 卸载 `<Shell>`。
+- `applyStateSnapshot`: 仅保留 `snap.activeTickets` 中 `sessionState === 'running'` 的工单，其余残留 `workerState`/`workerText` 一律清空。
+
+### 4. Validation & Error Matrix
+- `/v1/auth/refresh` 返回 `401 / 403`（且同行标签无新令牌） → 清空会话转 `status: 'unauthenticated'`。
+- `/v1/auth/refresh` 抛 `Failed to fetch` 或 `502/503/504` → 已登录态维持 `status: 'ready'` + 记录 `networkError` + 退避及 `online`/`visibilitychange` 自愈；冷启动无会话置 `status: 'offline'` 并自动监听恢复。
+- `GET /v1/tickets` 对轻客户端返回 `403` → 若含 `approvals` scope 自动回退 `GET /v1/approvals`。
+
+### 5. Good/Base/Bad Cases
+- Good: 笔记本合盖 30 分钟唤醒时 Wi-Fi 尚未就绪，聊天页与输入框草稿完好保留，1 秒后 Wi-Fi 恢复触发 `online` 自动续期令牌并通过 `reset -> /v1/state` 清掉已结束任务的转圈态。
+- Base: 同一工单连续弹出 `apv_1`、`apv_2` 两张审批卡，`key={a.id}` 使第二张卡按钮正常处于可点击初始态。
+- Bad: 任何 `refreshSession` `catch` 都无脑 `update({ status: 'offline' })` 卸载 `<Shell>`，或让残留 `liveRunning` 覆盖 `t.stage === 'ended'` 隐藏最终交付产物。
+
+### 6. Tests Required
+- `apps/web/src/connection.test.ts`：断言已登录刷新网络报错保持 `status === 'ready'` 且 `online` 自动恢复，冷启动 `offline` 在 `online` 后自动恢复。
+- `apps/web/src/live.test.ts`：断言 `Last-Event-ID` 传递、`reset` 与 `/v1/state` 清除僵尸 `routerState`/`workerState`、`ended` 优先级、`ApprovalCardView` key 更新及轻客户端审批回退。
+
+### 7. Wrong vs Correct
+#### Wrong
+```ts
+catch (error) {
+  update({ status: 'offline', error: (error as Error).message }) // 直接卸载 <Shell> 丢失输入框草稿且无自动恢复
+}
+```
+#### Correct
+```ts
+catch (error) {
+  if (hadSession || conn.status === 'ready') {
+    pendingRefreshRetry = true
+    update({ networkError: message })
+    scheduleRefreshRetry() // 保住 <Shell> 与草稿，配合 online/visibilitychange 自愈
+  } else {
+    update({ status: 'offline', error: message, networkError: message })
+    scheduleRefreshRetry()
+  }
+}
+```
   - 收到版本变更时经 `checkFreshUi` 平滑刷新前端静态包。
 - **受保护媒体（严禁 URL 携带长期令牌）**：
   - 图片：使用 `<AuthedImage>` / `useAuthedBlobUrl(v1Path)`（Bearer `fetch` 转 `blob:` 并在卸载时 revoke）。

@@ -14,8 +14,58 @@
 
 **审核执行与 `ToolGate`**：
 - `Reviewer` 支持 TypeSafe Jev 决策模型（置信度阈值 `DECISION_CONFIDENCE = 0.75`，不可达时回退 `router` LLM，但绝不绕过 `budget` 错误）与 LLM `generateStructured`。
-- 审批是异步非阻塞的：`Reviewer.decide(id, true)` 通过 `runtime.jobs.run` 或 `registerExecutor(toolId, fn)` 执行已批操作并将结果推回 Worker 收件箱；`describe()` 异步补齐结构化 `ApprovalCard`。
-- `ToolGate`（`gate.ts`）对 `off` 应用隐藏全部工具、对 `read` 应用/来源隐藏写工具；**第三方插件写工具（`thirdParty: true`）强制每次询问主人**（未启用 Reviewer 时直接拒绝）。
+- 审批是持久化且严格最多执行一次（At-Most-Once）的：`Reviewer.decide(id, true)` 在同一 `store.atomic()` 事务内将状态置为 `'approved'` 并入队 `Effects('approval.execute')`；`executeApproved(id)` 先用 `'approved' -> 'executing'` 原子 CAS 抢锁，通过 `wrapShell` 强制走同一 Docker 沙箱与超时配置（`jobs.run(..., { promotable: false })` 等待完整退出），并将所有业务错误捕获为工具消息写入 `'executed'`（严禁抛错触发 `Effects` 退避二次重跑）；`describe()` 异步补齐结构化 `ApprovalCard`。
+- `ToolGate`（`gate.ts`）对 `off` 应用隐藏全部工具、对 `read` 应用/来源隐藏写工具；**第三方插件写工具（`thirdParty: true`）强制每次询问主人**（未启用 Reviewer 时直接拒绝）。`source:*` 与 `plugin:*` 执行器在启动期通过 `gatedToolsExtension(..., gate, engine, runtime)` 注册 `DynamicApprovalExecutor`，按批准记录自身的 `{ ticketId, sessionId, cwd }` 动态解析原始工具，严禁在 `ToolGate.wrap()` 内写全局无 `ticketId` 闭包。
+
+## Scenario: At-Most-Once Sandboxed Approval Execution & Crash Recovery
+
+### 1. Scope / Trigger
+- Trigger: 涉及高危 Shell / 插件写操作挂起审批、跨进程重启持久化执行、Docker 沙箱包装与 Router `selectBatch` 前后台信任隔离。
+
+### 2. Signatures
+- `ApprovalStatus = 'pending' | 'approved' | 'executing' | 'executed' | 'interrupted' | 'denied' | 'expired'`
+- `Reviewer.executeApproved(id: string): Promise<void>`
+- `Reviewer.recover(): Set<string>`
+- `DynamicApprovalExecutor = (toolId: string, input: Record<string, unknown>, ctx: { ticketId: string; sessionId: string; cwd: string }) => Promise<string> | undefined`
+- `Engine.attach(input: { ticketId: string; triggerId: string; note?: string; interrupt?: boolean }): void`
+
+### 3. Contracts
+- Request / Hook fields:
+  - `reviewer.wrapShell?: (ticket: Ticket, command: string, cwd: string) => { command: string; timeoutMs: number }`（`approvals.input.command` 保留人类可读原始命令，实际运行前做沙箱转换）。
+  - `reviewer.enqueueApproval?: (approvalId: string) => void`（`decide()` 事务内写入 SQLite `effects` 表）。
+- Response / Side-effect fields:
+  - `Engine.stage(ticket)`：存在 `'pending'` → `'person/approve'`；存在 `'executing'` 或活跃 Job → `'working'`；存在 `'approved'` → `'queued'`。
+  - `subagent.onTurnEnd`：若会话存在 `status IN ('pending', 'approved', 'executing')` 的审批，保持挂起，禁止提前向父 Worker 汇报 `'done'`。
+
+### 4. Validation & Error Matrix
+- 并发重复触发 `executeApproved(id)`（`status !== 'approved'`） → SQLite CAS `changes === 0` 立即无副作用返回。
+- 批准执行期间工具或 Shell 报错 → 捕获为 `approval-result` / `job` 结果写回会话并置 `'executed'`，绝不向外抛出异常触发 `Effects` 指数退避重试。
+- 执行中途宿主进程崩溃重启 → 启动期 `Reviewer.recover()` 将 `'executing'` 原子置为 `'interrupted'` 并 `{ wake: true }` 唤醒会话核实现场，绝不自动重跑。
+- 同一会话 ≥2 个未投递工单且 Router `reply()` 未显式传 `ticket_id` → 返回 `{ ok: false, error: 'There are multiple finished tasks...' }` 强制分条精确投递。
+
+### 5. Good/Base/Bad Cases
+- Good: `sandbox.mode = 'all'` 下批准 `rm -rf old_build`，经 `wrapShell` 在 Docker 容器内执行一次并唤醒 Worker。
+- Base: Daemon 重启后用户直接点击重启前挂起的 `plugin:write_note` 审批卡，`DynamicApprovalExecutor` 按 `ctx.ticketId` 即时解析并执行。
+- Bad: 在 `ToolGate.wrap()` 里用全局键覆盖闭包导致 Ticket B 串扰 Ticket A，或在事务外裸跑异步 IIFE 导致崩溃失忆。
+
+### 6. Tests Required
+- `packages/core/src/review.test.ts`：断言 `sandbox.mode = 'all'` 容器命令前缀、CAS At-Most-Once 防重入、`executing -> interrupted` 零重跑唤醒及 `promotable: false` 防早退。
+- `packages/core/src/gate.test.ts` & `engine.test.ts`：断言跨重启与并发双工单零串扰、`subagent` 审批挂起、`ses_* -> blob_*` 召回保留及 `attach({ interrupt: true })` 步内抢占。
+
+### 7. Wrong vs Correct
+#### Wrong
+```ts
+// 事务外裸跑原始 command，既逃逸 Docker 沙箱，又在崩溃或重试时失控
+void this.runtime.jobs.run({ sessionId, command, cwd, env, foregroundMs: 0, timeoutMs: 30 * 60_000 })
+```
+#### Correct
+```ts
+// 事务内入队 Effects；执行器用 CAS 抢 'executing' 锁，过 wrapShell 沙箱并 promotable: false 等待完整结束
+const claimed = this.store.sqlite.prepare("UPDATE approvals SET status = 'executing' WHERE id = ? AND status = 'approved'").run(id).changes
+if (claimed === 0) return
+const wrapped = this.wrapShell ? this.wrapShell(ticket, command, ctx.cwd) : { command, timeoutMs }
+const jobRes = await this.runtime.jobs.run({ sessionId, command: wrapped.command, cwd: ctx.cwd, env, foregroundMs, timeoutMs: wrapped.timeoutMs, promotable: false })
+```
 
 ## 2. 记忆信任隔离与分级召回（`memory.ts`, `distiller.ts`, `agents.ts`）
 
