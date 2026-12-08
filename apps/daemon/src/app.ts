@@ -13,7 +13,7 @@ import { mountAuthRoutes } from './auth-routes'
 import { AuthError, hasScope, PROTOCOL_VERSION } from './auth-service'
 import { connectHost, DEFAULT_HOST, DEFAULT_PORT, networkUrls, readSavedConfig, resolveConfig, validHost, VERSION, writeSavedConfig } from './config'
 import { Conversations, type Message } from './conversations'
-import { EventMapper } from './events'
+import { EventHub, type SseOutgoingFrame } from './events'
 import { buildTicketTimeline, extractRouterActionRuns } from './activity-runs'
 import { dispositionText, reportsOf, ticketView, transcript } from './views'
 import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice } from '@nuonuo/core'
@@ -294,6 +294,73 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       recalled: Boolean(meta.recalled),
     }
   }
+  const approvalView = (a: ReturnType<typeof rt.reviewer.pending>[number], isAdmin = true) => {
+    let task: string | null = null
+    let conversationId: string | null = null
+    try {
+      const t = rt.engine.ticket(a.ticketId)
+      task = t.title
+      const cnv = rt.engine.conversationOfThread(t.threadId) ?? null
+      conversationId = cnv && (isAdmin || conversations.get(cnv)?.source !== 'watchdog') ? cnv : null
+    } catch { /* gone */ }
+    const input = a.input as { command?: string; summary?: string; card?: unknown; standing?: boolean }
+    const card = (a as { card?: unknown }).card ?? input.card
+    const standing = (a as { standing?: boolean }).standing ?? input.standing
+    return {
+      ...a,
+      taskId: a.ticketId,
+      task,
+      conversationId,
+      command: String(input.command ?? input.summary ?? a.tool),
+      action: String(input.summary ?? input.command ?? a.tool).slice(0, 500),
+      ...(card !== undefined ? { card } : {}),
+      ...(typeof standing === 'boolean' ? { standing } : {}),
+    }
+  }
+  const eventHub = new EventHub(rt.bus, {
+    enrichMessage: e => {
+      const m = conversations.message(e.messageId)
+      return m ? { ...e, message: enrichMessage(m) } : e
+    },
+    resolveApproval: id => {
+      const pending = rt.reviewer.pending().find(a => a.id === id)
+      return pending ? { op: 'requested', approval: approvalView(pending, false) } : { op: 'resolved', id }
+    },
+  })
+  closing?.addEventListener('abort', () => eventHub.close(), { once: true })
+
+  /** Lightweight reconnect state snapshot (`chat` scope); dynamically filtered by caller RBAC scopes. */
+  api.get('/state', c => {
+    const principal = c.get('principal')
+    const scopes = principal.scopes
+    const isAdmin = hasScope(scopes, 'admin')
+    const canReadAllTickets = hasScope(scopes, 'tasks:read')
+    const canReadApprovals = hasScope(scopes, 'approvals')
+    const activeTickets = rt.engine.tickets({ open: true })
+      .map(t => ({ t, conversationId: rt.engine.conversationOfThread(t.threadId) ?? null }))
+      .filter(({ conversationId }) => {
+        if (canReadAllTickets) return true
+        if (!conversationId) return false
+        return isAdmin || conversations.get(conversationId)?.source !== 'watchdog'
+      })
+      .map(({ t, conversationId }) => ({
+        id: t.id,
+        conversationId,
+        title: t.title,
+        stage: rt.engine.stage(t),
+        sessionState: rt.agents.isRunning(t.sessionId) ? ('running' as const) : ('idle' as const),
+        updatedAt: t.updatedAt,
+      }))
+    return c.json({
+      cursor: eventHub.cursor,
+      bootId: eventHub.bootId,
+      serverTime: Date.now(),
+      router: { state: rt.agents.isRunning(ROUTER_SESSION) ? 'running' : 'idle' },
+      activeTickets,
+      pendingApprovals: canReadApprovals ? rt.reviewer.pending().map(a => approvalView(a, isAdmin)) : [],
+    })
+  })
+
   const sentByClientId = new Map<string, string>()
 
   // Conversations & messages (unified for full clients + lightweight SDK clients)
@@ -761,18 +828,10 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     rt.bus.emit({ type: 'settings.updated', keys: ['review'] })
     return c.json({ settings: rt.reviewer.settings() })
   })
-  const approvalView = (a: ReturnType<typeof rt.reviewer.pending>[number]) => {
-    let task: string | null = null
-    try { task = rt.engine.ticket(a.ticketId).title } catch { /* gone */ }
-    const input = a.input as { command?: string; summary?: string }
-    return {
-      ...a,
-      taskId: a.ticketId,
-      task,
-      action: String(input.summary ?? input.command ?? a.tool).slice(0, 500),
-    }
-  }
-  api.get('/approvals', c => c.json({ approvals: rt.reviewer.pending().map(approvalView) }))
+  api.get('/approvals', c => {
+    const isAdmin = hasScope(c.get('principal').scopes, 'admin')
+    return c.json({ approvals: rt.reviewer.pending().map(a => approvalView(a, isAdmin)) })
+  })
   api.post('/approvals/:id', async c => {
     const principal = c.get('principal')
     const { approve, note, scope } = await body(c, z.object({ approve: z.boolean(), note: z.string().max(500).optional(), scope: z.enum(['once', 'task', 'always']).optional() }))
@@ -1459,34 +1518,31 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     const isAdmin = hasScope(scopes, 'admin')
     const onlyRaw = c.req.query('conversation')
     const only = onlyRaw ? resolveConversationId(onlyRaw) : undefined
+    const rawLastId = c.req.header('last-event-id') || c.req.query('lastEventId')
     c.header('x-accel-buffering', 'no')
     return streamSSE(c, async sse => {
-      const mapper = new EventMapper()
-      const queue: { event: string; data: unknown }[] = []
+      const queue: SseOutgoingFrame[] = []
       let wake: (() => void) | undefined
-      let seq = 0
       let isClosed = c.req.raw.signal.aborted || Boolean(closing?.aborted)
       const wantConv = (cnv: string) => (!only || cnv === only) && (isAdmin || conversations.get(cnv)?.source !== 'watchdog')
-      const off = rt.bus.on(event => {
-        if (isClosed) return
-        for (const e of mapper.map(event)) {
-          if (!eventAllowedForScopes(e, scopes)) continue
-          if ((e.type === 'message.created' || e.type === 'message.updated') && !wantConv(e.conversationId)) continue
-          if ((e.type === 'reply.delta' || e.type === 'conversation.updated') && !wantConv(e.conversationId)) continue
-          if (e.type === 'message.created' || e.type === 'message.updated') {
-            const m = conversations.message(e.messageId)
-            queue.push({ event: 'message', data: m ? { ...e, message: enrichMessage(m) } : e })
-          } else {
-            queue.push({ event: 'message', data: e })
-          }
-        }
-        if (event.type === 'approval.updated' && hasScope(scopes, 'approvals')) {
-          const id = String((event as { approvalId?: string }).approvalId)
-          const pending = rt.reviewer.pending().find(a => a.id === id)
-          queue.push({ event: 'approval', data: pending ? { op: 'requested', approval: approvalView(pending) } : { op: 'resolved', id } })
-        }
-        if (queue.length) wake?.()
+      // Synchronously compute replay/reset/ready frames and attach live listener with zero async gap.
+      const { initial, unsubscribe } = eventHub.subscribe({
+        rawLastEventId: rawLastId ?? null,
+        readyMeta: { protocol: PROTOCOL_VERSION, device: principal.deviceId, sessionId: principal.sessionId },
+        allow: frame => {
+          if (frame.sseEvent === 'approval') return hasScope(scopes, 'approvals')
+          const e = frame.clientEvent
+          if (!e || !eventAllowedForScopes(e, scopes)) return false
+          if (frame.conversationId !== undefined && !wantConv(frame.conversationId)) return false
+          return true
+        },
+        onFrame: frame => {
+          if (isClosed) return
+          queue.push(frame)
+          wake?.()
+        },
       })
+      queue.push(...initial)
       let onClose: (() => void) | undefined
       const closed = new Promise<void>(resolve => {
         onClose = () => { isClosed = true; resolve() }
@@ -1496,12 +1552,11 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
         closing?.addEventListener('abort', onClose, { once: true })
       })
       try {
-        await sse.writeSSE({ event: 'ready', id: String(seq++), data: JSON.stringify({ protocol: PROTOCOL_VERSION, device: principal.deviceId, sessionId: principal.sessionId }) })
         for (;;) {
           while (queue.length) {
             if (isClosed) break
             const next = queue.shift()!
-            await sse.writeSSE({ event: next.event, id: String(seq++), data: JSON.stringify(next.data) })
+            await sse.writeSSE({ event: next.event, id: next.id, data: JSON.stringify(next.data) })
           }
           if (isClosed) break
           let pingTimer: ReturnType<typeof setTimeout> | undefined
@@ -1519,7 +1574,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
         }
       } finally {
         isClosed = true
-        off()
+        unsubscribe()
         if (onClose) {
           c.req.raw.signal.removeEventListener('abort', onClose)
           closing?.removeEventListener('abort', onClose)

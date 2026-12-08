@@ -47,7 +47,7 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
   ) {
     return 'chat'
   }
-  if (isRead && (v1SubPath === '/persona' || v1SubPath === '/mood' || /^\/artifacts\/[^/]+$/.test(v1SubPath))) return 'chat'
+  if (isRead && (v1SubPath === '/state' || v1SubPath === '/persona' || v1SubPath === '/mood' || /^\/artifacts\/[^/]+$/.test(v1SubPath))) return 'chat'
 
   // Approvals surface
   if (v1SubPath === '/approvals' || v1SubPath.startsWith('/approvals/')) return 'approvals'
@@ -108,8 +108,9 @@ export function eventAllowedForScopes(event: ClientEvent, scopes: readonly Scope
       return has('chat')
     case 'notice':
       return has('notices')
-    case 'ticket.updated':
     case 'session.state':
+      return event.role === 'router' ? (has('chat') || has('tasks:read')) : has('tasks:read')
+    case 'ticket.updated':
     case 'worker.part':
     case 'activity.updated':
     case 'goals.updated':

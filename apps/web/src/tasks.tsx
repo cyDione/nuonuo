@@ -8,7 +8,8 @@ import { AlertTriangle, AppWindow, Brain, Check, CheckCircle2, ChevronDown, Chev
 import { useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { api, type Stage, type Ticket, type TicketDetail, type TranscriptItem } from './api'
+import { api, ApiError, type ApprovalItem, type Stage, type Ticket, type TicketDetail, type TranscriptItem } from './api'
+import { getConnection } from './connection'
 import { SurfaceView } from './surface'
 import { openTask, useLive, useOpenTask } from './live'
 import { go } from './route'
@@ -19,7 +20,82 @@ import { AuthedImage } from './AuthedMedia'
 import { usePresence } from './shell'
 import { locale, tx } from './i18n'
 
-export const useTickets = (enabled = true) => useQuery({ queryKey: ['tickets'], queryFn: () => api.get<{ tickets: Ticket[] }>('/tickets'), enabled })
+/** Synthesizes lightweight `Ticket` views from `/v1/approvals` when a paired client lacks `tasks:read`. */
+export function approvalsToTickets(approvals: readonly ApprovalItem[]): Ticket[] {
+  const byTicket = new Map<string, ApprovalItem[]>()
+  for (const a of approvals) {
+    const tid = a.ticketId || a.taskId
+    if (!tid) continue
+    const list = byTicket.get(tid) ?? []
+    list.push(a)
+    byTicket.set(tid, list)
+  }
+  const out: Ticket[] = []
+  for (const [ticketId, list] of byTicket) {
+    const first = list[0]!
+    const createdAt = Math.min(...list.map(a => a.createdAt))
+    const updatedAt = Math.max(...list.map(a => a.createdAt))
+    out.push({
+      id: ticketId,
+      kind: 'ticket',
+      title: first.task || first.action || STATE_TEXT['person/approve'],
+      name: first.task || ticketId,
+      note: null,
+      stage: 'person/approve',
+      stageLabel: STATE_TEXT['person/approve'],
+      conversationId: first.conversationId ?? null,
+      source: 'approvals',
+      directory: '',
+      latestReport: null,
+      attention: null,
+      approvals: list.map(a => {
+        const card = a.card ?? a.input?.card ?? null
+        const standing = a.standing ?? a.input?.standing
+        return {
+          id: a.id,
+          command: a.command ?? a.input?.command ?? a.action ?? a.tool,
+          reason: a.reason,
+          risk: a.risk,
+          createdAt: a.createdAt,
+          ...(card ? { card } : {}),
+          ...(typeof standing === 'boolean' ? { standing } : {}),
+          ...(a.status ? { status: a.status } : {}),
+        }
+      }),
+      ended: null,
+      createdAt,
+      updatedAt,
+      proactive: false,
+      why: null,
+    })
+  }
+  return out
+}
+
+export async function fetchTicketsWithFallback(
+  scopes: readonly string[] = getConnection().scopes,
+  fetcher: { get: typeof api.get } = api,
+): Promise<{ tickets: Ticket[] }> {
+  const canReadTasks = scopes.length === 0 || scopes.includes('admin') || scopes.includes('tasks:read')
+  const canReadApprovals = scopes.includes('admin') || scopes.includes('approvals')
+  if (!canReadTasks) {
+    if (!canReadApprovals) return { tickets: [] }
+    const { approvals } = await fetcher.get<{ approvals: ApprovalItem[] }>('/approvals')
+    return { tickets: approvalsToTickets(approvals ?? []) }
+  }
+  try {
+    return await fetcher.get<{ tickets: Ticket[] }>('/tickets')
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 403) {
+      if (!canReadApprovals) return { tickets: [] }
+      const { approvals } = await fetcher.get<{ approvals: ApprovalItem[] }>('/approvals')
+      return { tickets: approvalsToTickets(approvals ?? []) }
+    }
+    throw error
+  }
+}
+
+export const useTickets = (enabled = true) => useQuery({ queryKey: ['tickets'], queryFn: () => fetchTicketsWithFallback(), enabled })
 
 /** What a stage means to the owner, in plain words. */
 export const STATE_TEXT: Record<Stage, string> = {
@@ -52,7 +128,7 @@ export function StateIcon({ t, size = 14 }: { t: Ticket; size?: number }) {
  */
 export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned }: { t: Ticket; hideSurface?: boolean; onAnswer(text: string, ticketId: string): void; onEdit?(text: string): void; onLearned?(l: Learned): void }) {
   const qc = useQueryClient()
-  const refresh = () => qc.invalidateQueries({ queryKey: ['tickets'] })
+  const refresh = () => { qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['approvals'] }) }
   const decide = useMutation({ mutationFn: (v: { id: string; approve: boolean; note?: string; scope?: Scope }) => api.post<Decided>(`/approvals/${v.id}`, { approve: v.approve, ...(v.note ? { note: v.note } : {}), ...(v.scope ? { scope: v.scope } : {}) }),
     onSuccess: (r, v) => {
       if (v.scope === 'always' && r.approval.grantId) onLearned?.({ id: v.id, grantId: r.approval.grantId, title: t.approvals[0]?.reason ?? tx('已同意') })
@@ -65,7 +141,7 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned }: { t: T
 
   const shell = (children: React.ReactNode) => <div className="ceramic-card max-w-xl rounded-[22px] px-5 py-4">{children}</div>
 
-  if (t.approvals[0]?.card) return <ApprovalCardView t={t} onEdit={onEdit} onLearned={onLearned} />
+  if (t.approvals[0]?.card) return renderApprovalCard(t, { onEdit, onLearned })
   if (t.approvals.length) {
     const a = t.approvals[0]!
     return shell(<>
@@ -104,6 +180,13 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned }: { t: T
   return null
 }
 
+export function renderApprovalCard(
+  t: Ticket,
+  opts: { onEdit?: ((text: string) => void) | undefined; onLearned?: ((l: Learned) => void) | undefined } = {},
+) {
+  return <ApprovalCardView key={t.approvals[0]?.id ?? t.id} t={t} onEdit={opts.onEdit} onLearned={opts.onLearned} />
+}
+
 /**
  * The structured confirmation (Figma v6, 18a): before spending, sending or changing something that cannot be taken back,
  * a card with exactly what will happen. Only its button confirms: 「好」 in the chat does not. The button draws a check
@@ -117,11 +200,11 @@ function ApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text
   const decide = useMutation({
     mutationFn: (v: { approve: boolean; scope?: Scope }) => api.post<Decided>(`/approvals/${a.id}`, { approve: v.approve, ...(v.scope ? { scope: v.scope } : {}) }),
     onSuccess: (r, v) => {
-      if (!v.approve) { qc.invalidateQueries({ queryKey: ['tickets'] }); return }
+      if (!v.approve) { qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['approvals'] }); return }
       setDone(true)
       setTimeout(() => {
         if (v.scope === 'always' && r.approval.grantId) onLearned?.({ id: a.id, grantId: r.approval.grantId, title: card.title })
-        qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['grants'] })
+        qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['approvals'] }); qc.invalidateQueries({ queryKey: ['grants'] })
       }, 750)
     },
   })
@@ -403,13 +486,26 @@ type InspectorNode =
     }
   | { id: 'end'; kind: 'end'; title: string; completed: boolean; at: number }
 
-function buildInspectorNodes(d: TicketDetail, isLiveRunning: boolean): InspectorNode[] {
+/** Server-confirmed `ended` state always takes precedence over stale client-side `liveRunning`. */
+export function computeTicketRunning(
+  d: Pick<TicketDetail, 'ticket' | 'running'> | undefined,
+  liveRunning: boolean,
+): boolean {
+  const t = d?.ticket
+  if (!t) return Boolean(liveRunning || d?.running)
+  if (t.stage === 'ended' || Boolean(t.ended)) return false
+  return Boolean(liveRunning || d?.running || t.stage === 'working' || t.stage === 'queued')
+}
+
+export function buildInspectorNodes(d: TicketDetail, isLiveRunning: boolean): InspectorNode[] {
   const { ticket: t, transcript } = d
+  const isEnded = t.stage === 'ended' || Boolean(t.ended)
+  const effectiveLiveRunning = isEnded ? false : isLiveRunning
   const nodes: InspectorNode[] = [
     {
       id: 'start',
       kind: 'start',
-      title: isLiveRunning ? `${tx('已开始')} (${hmSec(t.createdAt)})` : tx('已开始'),
+      title: effectiveLiveRunning ? `${tx('已开始')} (${hmSec(t.createdAt)})` : tx('已开始'),
       at: t.createdAt,
     },
   ]
@@ -450,7 +546,7 @@ function buildInspectorNodes(d: TicketDetail, isLiveRunning: boolean): Inspector
       const res = resultsByCallId.get(item.callId)
       let status: 'running' | 'done' | 'failed'
       if (!res) {
-        if (isLiveRunning || t.stage === 'working') status = 'running'
+        if (effectiveLiveRunning || t.stage === 'working') status = 'running'
         else if (t.ended?.outcome === 'completed') status = 'done'
         else status = 'failed'
       } else {
@@ -484,7 +580,7 @@ function buildInspectorNodes(d: TicketDetail, isLiveRunning: boolean): Inspector
     })
   }
 
-  if (t.stage === 'ended' && !isLiveRunning) {
+  if (isEnded) {
     const completed = t.ended?.outcome === 'completed'
     nodes.push({
       id: 'end',
@@ -897,7 +993,7 @@ export function TaskDrawer() {
 
   const d = detail.data
   const t = d?.ticket
-  const isRunning = Boolean(liveRunning || d?.running || t?.stage === 'working' || t?.stage === 'queued')
+  const isRunning = computeTicketRunning(d, liveRunning)
 
   useEffect(() => {
     if (!id || !isRunning) return

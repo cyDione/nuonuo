@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MockLanguageModelV4 } from 'ai/test'
 import { generateOf, lastUserText, streamOf, systemText } from '@nuonuo/agent-runtime/src/testing'
-import { EventMapper, partialString } from './events'
+import { EventHub, EventMapper, partialString } from './events'
+import { eventAllowedForScopes, requiredScopeFor } from './v1-rbac'
 import { ModelHub } from '@nuonuo/models'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { schema } from '@nuonuo/db'
@@ -1102,5 +1103,288 @@ describe('Section 38 activity stream & step inspector (backend)', () => {
     expect(rt.engine.tickets({ threadId: rt.engine.threadOf(conversation.id), open: true })).toEqual([])
     expect(rt.engine.ticket(ticket.id).ended).toBeTruthy()
     expect(rt.agents.pending('router').length).toBe(0)
+  })
+})
+
+describe('PR2: <bootId>:<seq> SSE EventHub, Last-Event-ID replay/reset, RBAC & GET /v1/state', () => {
+  async function readSseUntil(
+    res: Response,
+    predicate: (frames: Array<{ event: string; id?: string; data: any }>) => boolean,
+    abort: AbortController,
+    timeoutMs = 3_000,
+  ): Promise<Array<{ event: string; id?: string; data: any }>> {
+    const frames: Array<{ event: string; id?: string; data: any }> = []
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const timer = setTimeout(() => abort.abort(), timeoutMs)
+    try {
+      while (!predicate(frames)) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, '\n')
+        let cut: number
+        while ((cut = buffer.indexOf('\n\n')) >= 0) {
+          const block = buffer.slice(0, cut)
+          buffer = buffer.slice(cut + 2)
+          let event = 'message'
+          let id: string | undefined
+          const dataLines: string[] = []
+          for (const line of block.split('\n')) {
+            if (!line || line.startsWith(':')) continue
+            const colon = line.indexOf(':')
+            const field = colon < 0 ? line : line.slice(0, colon)
+            const val = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '')
+            if (field === 'event') event = val
+            else if (field === 'id') id = val
+            else if (field === 'data') dataLines.push(val)
+          }
+          const rawData = dataLines.join('\n')
+          let parsed: any = rawData
+          try { parsed = rawData ? JSON.parse(rawData) : undefined } catch { /* keep raw */ }
+          frames.push({ event, ...(id !== undefined ? { id } : {}), data: parsed })
+          if (predicate(frames)) break
+        }
+      }
+    } finally {
+      clearTimeout(timer)
+      abort.abort()
+      await reader.cancel().catch(() => {})
+    }
+    return frames
+  }
+
+  it('assigns global <bootId>:<seq> cursors, replays RBAC-filtered deltas on Last-Event-ID, and emits event: reset on stale/wrong bootId', async () => {
+    // 1. Initial connection establishes bootId & starting cursor (`replayed: false`)
+    const ctrl1 = new AbortController()
+    const res1 = await call('/v1/events', { signal: ctrl1.signal })
+    expect(res1.status).toBe(200)
+    const initial = await readSseUntil(res1, fs => fs.some(f => f.event === 'ready'), ctrl1)
+    expect(initial).toHaveLength(1)
+    const ready1 = initial[0]!
+    expect(ready1.event).toBe('ready')
+    expect(ready1.data.replayed).toBe(false)
+    expect(ready1.data.bootId).toMatch(/^[0-9a-f]{8}$/)
+    const bootId: string = ready1.data.bootId
+    expect(ready1.id).toBe(ready1.data.cursor)
+    const startSeq = Number(ready1.data.cursor.split(':')[1])
+
+    // 2. Emit mixed bus events while disconnected:
+    //    - router session.state (allowed for `chat` & `admin`)
+    //    - worker session.state (requires `tasks:read` — must be filtered out for `['chat', 'approvals']`)
+    //    - settings.updated (admin only — must be filtered out for `['chat', 'approvals']`)
+    //    - approval.updated (produces ticket.updated [tasks:read] + approval [approvals])
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, '需要确认一下')
+    rt.agents.discardPending('ses_router')
+    rt.agents.cancel('ses_router')
+    await rt.agents.idle()
+    const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '部署任务' })
+    rt.agents.discardPending(ticket.sessionId)
+    rt.agents.cancel(ticket.sessionId)
+    await rt.agents.idle()
+    rt.store.db.insert(schema.approvals).values({
+      id: 'apv_replay_1',
+      ticketId: ticket.id,
+      sessionId: ticket.sessionId,
+      tool: 'shell',
+      input: { command: 'rm -rf ./tmp-cache', summary: '清理缓存' },
+      risk: 'destructive',
+      reason: '清理临时目录',
+      status: 'pending',
+      createdAt: Date.now(),
+    }).run()
+
+    // Capture current cursor right before our controlled delta sequence
+    const snapBefore = await (await call('/v1/state')).json() as any
+    expect(snapBefore.bootId).toBe(bootId)
+    const baseCursor: string = snapBefore.cursor
+    const baseSeq = Number(baseCursor.split(':')[1])
+    expect(baseSeq).toBeGreaterThanOrEqual(startSeq)
+
+    rt.bus.emit({ type: 'session.state', role: 'router', sessionId: 'ses_router', ticketId: null, state: 'running' })
+    rt.bus.emit({ type: 'session.state', role: 'worker', sessionId: ticket.sessionId, ticketId: ticket.id, state: 'running' })
+    rt.bus.emit({ type: 'settings.updated', keys: ['review'] })
+    rt.bus.emit({ type: 'approval.updated', ticketId: ticket.id, approvalId: 'apv_replay_1', status: 'pending' })
+
+    // 3. Reconnect as lightweight `['chat', 'approvals']` client with `Last-Event-ID: <bootId>:<baseSeq>`
+    const light = rt.auth.issueDeviceSession({ name: 'Phone', kind: 'phone' }, ['chat', 'approvals'], {}, 'test')
+    const ctrl2 = new AbortController()
+    const res2 = await app.request(`${base}/v1/events`, {
+      signal: ctrl2.signal,
+      headers: {
+        host: '127.0.0.1:7420',
+        authorization: `Bearer ${light.accessToken}`,
+        'last-event-id': baseCursor,
+      },
+    })
+    expect(res2.status).toBe(200)
+    const lightReplay = await readSseUntil(res2, fs => fs.some(f => f.event === 'ready'), ctrl2)
+
+    // Light client MUST receive router session.state + approval requested + ready(replayed: true),
+    // and MUST NOT receive worker session.state, ticket.updated, or settings.updated!
+    const lightReady = lightReplay.at(-1)!
+    expect(lightReady.event).toBe('ready')
+    expect(lightReady.data.replayed).toBe(true)
+    expect(lightReady.data.bootId).toBe(bootId)
+
+    const replayedItems = lightReplay.slice(0, -1)
+    expect(replayedItems.map(f => ({ event: f.event, type: f.data?.type, role: f.data?.role, op: f.data?.op }))).toEqual([
+      { event: 'message', type: 'session.state', role: 'router', op: undefined },
+      { event: 'approval', type: undefined, role: undefined, op: 'requested' },
+    ])
+    const endCursor: string = lightReady.data.cursor
+    const endSeq = Number(endCursor.split(':')[1])
+    expect(endSeq).toBeGreaterThanOrEqual(baseSeq + 5)
+    expect(replayedItems[0]!.id).toBe(`${bootId}:${baseSeq + 1}`)
+    expect(replayedItems[1]!.id).toBe(endCursor)
+    expect(replayedItems[1]!.data.approval).toMatchObject({ id: 'apv_replay_1', ticketId: ticket.id, conversationId: cnv })
+
+    // 4. Reconnect as admin via `?lastEventId=` query param -> receives ALL delta frames in exact monotonic seq order
+    const ctrl3 = new AbortController()
+    const res3 = await call(`/v1/events?lastEventId=${encodeURIComponent(baseCursor)}`, { signal: ctrl3.signal })
+    const adminReplay = await readSseUntil(res3, fs => fs.some(f => f.event === 'ready'), ctrl3)
+    expect(adminReplay.at(-1)).toMatchObject({ event: 'ready', data: { replayed: true, cursor: endCursor } })
+    const expectedIds = Array.from({ length: endSeq - baseSeq }, (_, idx) => `${bootId}:${baseSeq + 1 + idx}`)
+    expect(adminReplay.slice(0, -1).map(f => f.id)).toEqual(expectedIds)
+
+    // 5. Wrong bootId cursor -> immediately receives `event: reset` followed by `event: ready (replayed: false)`
+    const ctrl4 = new AbortController()
+    const res4 = await call('/v1/events', {
+      signal: ctrl4.signal,
+      headers: { 'last-event-id': '00000000:1' },
+    })
+    const resetFrames = await readSseUntil(res4, fs => fs.some(f => f.event === 'ready'), ctrl4)
+    expect(resetFrames).toHaveLength(2)
+    expect(resetFrames[0]).toMatchObject({
+      event: 'reset',
+      id: endCursor,
+      data: { bootId, cursor: endCursor, reason: 'stale_cursor' },
+    })
+    expect(resetFrames[1]).toMatchObject({
+      event: 'ready',
+      id: endCursor,
+      data: { bootId, cursor: endCursor, replayed: false },
+    })
+  })
+
+  it('evicts old cursors past the ring buffer boundary and triggers event: reset', () => {
+    const listeners = new Set<(e: any) => void>()
+    const fakeBus = {
+      on: (fn: (e: any) => void) => {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+      emit: (e: any) => { for (const fn of listeners) fn(e) },
+    }
+    const hub = new EventHub(fakeBus, { maxBuffer: 3, bootId: 'a1b2c3d4' })
+    for (let i = 1; i <= 5; i++) {
+      fakeBus.emit({ type: 'conversation.updated', conversationId: `cnv_${i}` })
+    }
+    // Buffer holds seq [3, 4, 5]. Cursor seq=2 (oldest - 1) can replay 3, 4, 5 cleanly!
+    const exactBoundary = hub.subscribe({
+      rawLastEventId: 'a1b2c3d4:2',
+      readyMeta: { protocol: '2.0', device: 'd1', sessionId: 's1' },
+      allow: () => true,
+      onFrame: () => {},
+    })
+    expect(exactBoundary.initial.map(f => `${f.event}:${f.id}`)).toEqual([
+      'message:a1b2c3d4:3',
+      'message:a1b2c3d4:4',
+      'message:a1b2c3d4:5',
+      'ready:a1b2c3d4:5',
+    ])
+    expect((exactBoundary.initial.at(-1)!.data as any).replayed).toBe(true)
+    exactBoundary.unsubscribe()
+
+    // Cursor seq=1 (< oldest - 1) lost seq 2 -> must emit reset + ready(replayed: false)
+    const evicted = hub.subscribe({
+      rawLastEventId: 'a1b2c3d4:1',
+      readyMeta: { protocol: '2.0', device: 'd1', sessionId: 's1' },
+      allow: () => true,
+      onFrame: () => {},
+    })
+    expect(evicted.initial.map(f => f.event)).toEqual(['reset', 'ready'])
+    expect(evicted.initial[0]!.data).toEqual({ bootId: 'a1b2c3d4', cursor: 'a1b2c3d4:5', reason: 'stale_cursor' })
+    expect((evicted.initial[1]!.data as any).replayed).toBe(false)
+    evicted.unsubscribe()
+    hub.close()
+  })
+
+  it('serves GET /v1/state with chat scope, exposing pendingApprovals for lightweight [chat, approvals] clients and hiding approvals without approvals scope', async () => {
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, '准备发布')
+    rt.agents.discardPending('ses_router')
+    rt.agents.cancel('ses_router')
+    await rt.agents.idle()
+    const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '发布版本' })
+    rt.agents.discardPending(ticket.sessionId)
+    rt.agents.cancel(ticket.sessionId)
+    await rt.agents.idle()
+    rt.store.db.insert(schema.approvals).values({
+      id: 'apv_state_1',
+      ticketId: ticket.id,
+      sessionId: ticket.sessionId,
+      tool: 'shell',
+      input: { command: 'npm publish', summary: '发布到 npm' },
+      risk: 'external',
+      reason: '对外发布包',
+      status: 'pending',
+      createdAt: Date.now(),
+    }).run()
+
+    // Lightweight client with ['chat', 'approvals'] (NO tasks:read!) gets 200 on /v1/state with pendingApprovals and non-watchdog tickets
+    const light = rt.auth.issueDeviceSession({ name: 'Phone', kind: 'phone' }, ['chat', 'approvals'], {}, 'test')
+    const resLight = await app.request(`${base}/v1/state`, {
+      headers: { host: '127.0.0.1:7420', authorization: `Bearer ${light.accessToken}` },
+    })
+    expect(resLight.status).toBe(200)
+    const snapLight = (await resLight.json()) as any
+    expect(snapLight.bootId).toMatch(/^[0-9a-f]{8}$/)
+    expect(snapLight.cursor).toMatch(/^[0-9a-f]{8}:\d+$/)
+    expect(typeof snapLight.serverTime).toBe('number')
+    expect(snapLight.router).toEqual({ state: 'idle' })
+    expect(snapLight.activeTickets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: ticket.id,
+          conversationId: cnv,
+          title: '发布版本',
+          stage: 'person/approve',
+          sessionState: 'idle',
+        }),
+      ]),
+    )
+    expect(snapLight.pendingApprovals).toEqual([
+      expect.objectContaining({
+        id: 'apv_state_1',
+        ticketId: ticket.id,
+        conversationId: cnv,
+        command: 'npm publish',
+      }),
+    ])
+
+    // Chat-only client (no approvals) gets 200 on /v1/state with empty pendingApprovals
+    const chatOnly = rt.auth.issueDeviceSession({ name: 'Speaker', kind: 'speaker' }, ['chat'], {}, 'test')
+    const resChat = await app.request(`${base}/v1/state`, {
+      headers: { host: '127.0.0.1:7420', authorization: `Bearer ${chatOnly.accessToken}` },
+    })
+    expect(resChat.status).toBe(200)
+    expect(((await resChat.json()) as any).pendingApprovals).toEqual([])
+
+    // RBAC scope matrix checks for /state and router vs worker session.state
+    expect(requiredScopeFor('/state', 'GET')).toBe('chat')
+    expect(requiredScopeFor('/state', 'POST')).toBe('admin')
+    expect(eventAllowedForScopes({ type: 'session.state', role: 'router', sessionId: 'ses_router', state: 'running' }, ['chat'])).toBe(true)
+    expect(eventAllowedForScopes({ type: 'session.state', role: 'worker', sessionId: 'ses_1', ticketId: 'tkt_1', state: 'running' }, ['chat'])).toBe(false)
+    expect(eventAllowedForScopes({ type: 'session.state', role: 'worker', sessionId: 'ses_1', ticketId: 'tkt_1', state: 'running' }, ['tasks:read'])).toBe(true)
+
+    // Unauthenticated GET /v1/state returns 401; non-admin POST /v1/state returns 403
+    expect((await app.request(`${base}/v1/state`)).status).toBe(401)
+    const resPostDenied = await app.request(`${base}/v1/state`, {
+      method: 'POST',
+      headers: { host: '127.0.0.1:7420', authorization: `Bearer ${chatOnly.accessToken}` },
+    })
+    expect(resPostDenied.status).toBe(403)
   })
 })

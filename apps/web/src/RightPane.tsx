@@ -76,17 +76,18 @@ export function useNow(enabled: boolean): number {
 export function RightPane({ onClose }: { onClose(): void }) {
   const persona = usePersona()
   const connected = useLive(s => s.connected)
+  const routerState = useLive(s => s.routerState)
   const live = (useTickets().data?.tickets ?? []).filter(t => t.stage !== 'ended')
   const waiting = live.filter(needsOwner)
   const going = live.filter(t => !needsOwner(t))
-  const status = statusLine(live)
+  const status = statusLine(live, routerState)
   const activeTab = usePaneTab()
-  const mood = !connected ? 'sleepy' : status.tone === 'working' ? 'working' : status.tone
+  const mood = !connected ? 'sleepy' : status.tone
   const statusDotCls = !connected
     ? 'bg-faint'
     : waiting.length > 0
       ? 'bg-warn'
-      : going.length > 0
+      : going.length > 0 || status.tone === 'thinking'
         ? 'bg-accent'
         : 'bg-ok'
   const statusText = !connected
@@ -95,7 +96,9 @@ export function RightPane({ onClose }: { onClose(): void }) {
       ? `${tx('已连接')} · ${tx('{0} 件事等你点头', waiting.length)}`
       : going.length > 0
         ? `${tx('已连接')} · ${tx('正在执行 {0} 项任务', going.length)}`
-        : tx('已连接')
+        : status.tone === 'thinking'
+          ? `${tx('已连接')} · ${tx('在想…')}`
+          : tx('已连接')
 
   return <div className="flex h-full flex-col">
     <div className="flex shrink-0 items-center gap-3 px-5 pt-4 pb-2.5">

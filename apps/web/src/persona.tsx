@@ -25,7 +25,7 @@ export const isMascot = (p: Persona) => !p.avatar || p.avatar === MASCOT || p.av
 export const isImageAvatar = (avatar: string | undefined) => Boolean(avatar && /^https?:\/\/|^data:image\/|^\//.test(avatar))
 
 export type Mood = 'idle' | 'working' | 'waiting' | 'thinking' | 'happy' | 'sleepy' | 'listening'
-export const moodOf = (tone: 'idle' | 'working' | 'waiting'): Mood => tone
+export const moodOf = (tone: 'idle' | 'working' | 'waiting' | 'thinking'): Mood => tone
 
 export function Avatar({ persona, size = 28, className, mood = 'idle', track }: { persona: Persona; size?: number; className?: string; mood?: Mood; track?: boolean }) {
   if (isMascot(persona)) return <Mascot color={persona.color} size={size} mood={mood} {...(className ? { className } : {})} {...(track ? { track } : {})} />
@@ -146,13 +146,15 @@ export function BrandIcon({ size = 52, className }: { size?: number; className?:
 }
 
 /** "正在整理周报 · 1 件事等你": what the avatar's status line says. */
-export function statusLine(tickets: Ticket[]): { text: string; tone: 'idle' | 'working' | 'waiting' } {
+export function statusLine(tickets: Ticket[], routerState?: string): { text: string; tone: 'idle' | 'working' | 'waiting' | 'thinking' } {
   const waiting = tickets.filter(t => t.stage.startsWith('person/'))
   const working = tickets.filter(t => t.stage === 'working' || t.stage === 'queued')
   const parts: string[] = []
   if (working.length) parts.push(working.length === 1 ? tx('正在做：{0}', working[0]!.title) : tx('正在做 {0} 件事', working.length))
   if (waiting.length) parts.push(tx('{0} 件事等你', waiting.length))
-  return { text: parts.join(' · ') || tx('在，有事叫我'), tone: waiting.length ? 'waiting' : working.length ? 'working' : 'idle' }
+  if (parts.length) return { text: parts.join(' · '), tone: waiting.length ? 'waiting' : 'working' }
+  if (routerState === 'running') return { text: tx('在想…'), tone: 'thinking' }
+  return { text: tx('在，有事叫我'), tone: 'idle' }
 }
 
 /** 早上好 / 下午好 …, for the greeting on the main conversation's empty screen. */

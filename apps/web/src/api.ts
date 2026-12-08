@@ -78,10 +78,44 @@ export type Stage = 'person/approve' | 'person/answer' | 'person/blocked' | 'per
 export type StepIconKind = 'file' | 'terminal' | 'web' | 'settings' | 'memory' | 'error' | 'check'
 export interface CurrentStep { tool: string; label: string; status: 'running' | 'done' | 'failed'; command?: string }
 export interface Report { status: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; summary: string; humanAction?: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface }; at: number }
+export type ApprovalStatus = 'pending' | 'approved' | 'executing' | 'executed' | 'interrupted' | 'denied' | 'expired'
+export interface ApprovalItem {
+  id: string
+  ticketId: string
+  taskId: string
+  task: string | null
+  conversationId?: string | null
+  tool: string
+  command?: string
+  action: string
+  risk: string
+  reason: string
+  status?: ApprovalStatus
+  createdAt: number
+  card?: ApprovalCard | null
+  standing?: boolean
+  input?: { command?: string; summary?: string; card?: ApprovalCard | null; standing?: boolean; [k: string]: unknown }
+}
+export interface V1StateTicketSummary {
+  id: string
+  conversationId: string | null
+  title: string
+  stage: Stage
+  sessionState: 'running' | 'idle'
+  updatedAt: number
+}
+export interface V1StateSnapshot {
+  cursor: string
+  bootId: string
+  serverTime: number
+  router: { state: 'running' | 'idle' }
+  activeTickets: V1StateTicketSummary[]
+  pendingApprovals: ApprovalItem[]
+}
 export interface Ticket {
   id: string; title: string; name: string; note: string | null; stage: Stage; stageLabel: string; conversationId: string | null; source: string; directory: string
   latestReport: Report | null; attention: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface; at: number } | null
-  approvals: { id: string; command: string; reason: string; risk: string; createdAt: number; card?: ApprovalCard | null; standing?: boolean }[]
+  approvals: { id: string; command: string; reason: string; risk: string; status?: ApprovalStatus; createdAt: number; card?: ApprovalCard | null; standing?: boolean }[]
   ended: { at: number; by: string; outcome: 'completed' | 'stopped' | 'dropped'; reason?: string } | null; createdAt: number; updatedAt: number
   proactive: boolean; why: string | null
   kind?: 'ticket' | 'action'

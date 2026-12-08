@@ -84,6 +84,7 @@ const day = (t: number) => { const d = new Date(t); return `${d.getMonth() + 1}.
 function FloatingRail({ route }: { route: Route }) {
   const persona = usePersona()
   const connected = useLive(s => s.connected)
+  const routerState = useLive(s => s.routerState)
   const { rightOpen, leftOpen } = usePanes()
   const tickets = (useTickets().data?.tickets ?? []).filter(t => t.stage !== 'ended')
   const conversations = useQuery({ queryKey: ['conversations'], queryFn: () => api.get<{ conversations: Conversation[] }>('/conversations') }).data?.conversations ?? []
@@ -92,8 +93,8 @@ function FloatingRail({ route }: { route: Route }) {
   const freshIdeas = !!batch && !batch.seen && batch.cards.some(c => !c.dismissed && !c.done)
   const update = useQuery({ queryKey: ['update'], queryFn: () => api.get<UpdateStatus>('/update'), refetchInterval: 30 * 60_000, retry: false }).data
 
-  const status = statusLine(tickets)
-  const mood = !connected ? 'sleepy' : status.tone === 'working' ? 'working' : status.tone
+  const status = statusLine(tickets, routerState)
+  const mood = !connected ? 'sleepy' : status.tone
   const dotTone = !connected ? 'offline' : status.tone
   const chatAlert = tickets.some(needsOwner) || conversations.some(c => (c.unread ?? 0) > 0)
 
@@ -321,10 +322,11 @@ function ThreadList({ route, onNavigate }: { route: Route; onNavigate?: () => vo
 function MobileSidebarBody({ route }: { route: Route }) {
   const tickets = useTickets().data?.tickets ?? []
   const connected = useLive(s => s.connected)
+  const routerState = useLive(s => s.routerState)
   const persona = usePersona()
   const paneOpen = usePanes().rightOpen
-  const status = statusLine(tickets.filter(t => t.stage !== 'ended'))
-  const mood = !connected ? 'sleepy' : status.tone === 'working' ? 'working' : status.tone
+  const status = statusLine(tickets.filter(t => t.stage !== 'ended'), routerState)
+  const mood = !connected ? 'sleepy' : status.tone
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <div className="px-3 pt-1">
@@ -373,10 +375,10 @@ function StatusText({ text }: { text: string }) {
   </span>
 }
 
-export function StatusDot({ tone }: { tone: 'idle' | 'working' | 'waiting' | 'offline' }) {
-  const color = tone === 'waiting' ? 'bg-warn' : tone === 'working' ? 'bg-accent' : tone === 'offline' ? 'bg-faint' : 'bg-ok'
+export function StatusDot({ tone }: { tone: 'idle' | 'working' | 'waiting' | 'thinking' | 'offline' }) {
+  const color = tone === 'waiting' ? 'bg-warn' : (tone === 'working' || tone === 'thinking') ? 'bg-accent' : tone === 'offline' ? 'bg-faint' : 'bg-ok'
   return <span className="relative flex size-2 shrink-0">
-    {(tone === 'working' || tone === 'waiting') && <span className={cx('ping-soft absolute inset-0 rounded-full', color)} />}
+    {(tone === 'working' || tone === 'waiting' || tone === 'thinking') && <span className={cx('ping-soft absolute inset-0 rounded-full', color)} />}
     <span className={cx('relative size-2 rounded-full', color)} />
   </span>
 }

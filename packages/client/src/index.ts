@@ -157,16 +157,41 @@ export interface Message {
   recalled: boolean
 }
 
+export type ApprovalStatus = 'pending' | 'approved' | 'executing' | 'executed' | 'interrupted' | 'denied' | 'expired'
+
 export interface Approval {
   id: string
   ticketId: string
   taskId: string
   task: string | null
+  conversationId?: string | null
   tool: string
+  command?: string
   action: string
   risk: string
   reason: string
+  status?: ApprovalStatus
   createdAt: number
+  card?: unknown
+  standing?: boolean
+}
+
+export interface V1StateTicketSummary {
+  id: string
+  conversationId: string | null
+  title: string
+  stage: string
+  sessionState: 'running' | 'idle'
+  updatedAt: number
+}
+
+export interface V1StateSnapshot {
+  cursor: string
+  bootId: string
+  serverTime: number
+  router: { state: 'running' | 'idle' }
+  activeTickets: V1StateTicketSummary[]
+  pendingApprovals: Approval[]
 }
 
 export type StepIconKind = 'file' | 'terminal' | 'web' | 'settings' | 'memory' | 'error' | 'check'
@@ -247,10 +272,14 @@ export interface TicketDetail {
 export interface Notice { id: string; kind: string; title: string; body: string; silent: boolean; hash?: string }
 
 export type ClientEvent =
-  | { type: 'ready'; protocol: string; device: string; sessionId?: string }
+  | { type: 'ready'; protocol: string; device: string; sessionId?: string; bootId?: string; cursor?: string; replayed?: boolean }
+  | { type: 'reset'; bootId: string; cursor: string; reason: string }
   | { type: 'message'; op: 'created' | 'updated'; conversationId: string; messageId: string; message?: Message }
   | { type: 'reply.delta'; conversationId: string; callId: string; text: string }
   | { type: 'conversation'; conversationId: string }
+  | { type: 'ticket.updated'; ticketId: string }
+  | { type: 'session.state'; role: string; sessionId: string; ticketId?: string | null; state: string }
+  | { type: 'worker.part'; ticketId: string; part: unknown }
   | { type: 'notice'; notice: Notice }
   | { type: 'approval'; op: 'requested'; approval: Approval }
   | { type: 'approval'; op: 'resolved'; id: string }
@@ -335,7 +364,9 @@ export async function* parseSSE(body: ReadableStream<Uint8Array>, signal?: Abort
           else if (field === 'data') data.push(value)
           else if (field === 'id') id = value
         }
-        yield { event, data: data.join('\n'), ...(id !== undefined ? { id } : {}) }
+        if (data.length || event !== 'message' || id !== undefined) {
+          yield { event, data: data.join('\n'), ...(id !== undefined ? { id } : {}) }
+        }
       }
     }
   } finally {
@@ -446,6 +477,9 @@ export class NuonuoClient {
   }
 
   hello(): Promise<Hello> { return this.request('GET', '/hello') }
+
+  /** Fetches the lightweight runtime state snapshot (`cursor`, `router.state`, `activeTickets`, `pendingApprovals`). */
+  state(): Promise<V1StateSnapshot> { return this.request<V1StateSnapshot>('GET', '/state') }
 
   async conversations(opts: { archived?: boolean } = {}): Promise<Conversation[]> {
     const qs = opts.archived ? '?archived=1' : ''
@@ -581,24 +615,34 @@ export class NuonuoClient {
     }
   }
 
-  /** Live SSE stream over `/v1/events` using fetch streaming + automatic token refresh & reconnect. */
-  async *events(opts: { conversation?: string; signal?: AbortSignal; reconnect?: boolean } = {}): AsyncGenerator<ClientEvent> {
+  /** Live SSE stream over `/v1/events` using fetch streaming + automatic token refresh, `Last-Event-ID` resume & reconnect. */
+  async *events(opts: { conversation?: string; lastEventId?: string; signal?: AbortSignal; reconnect?: boolean } = {}): AsyncGenerator<ClientEvent> {
     let delay = 1_000
+    let lastEventId = opts.lastEventId
     for (;;) {
       if (opts.signal?.aborted) return
       try {
         const token = await this.ensureToken()
         const url = `${this.baseUrl}${API_BASE}/events${opts.conversation ? `?conversation=${encodeURIComponent(opts.conversation)}` : ''}`
-        let res = await this.f(url, { headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream' }, ...(opts.signal ? { signal: opts.signal } : {}) })
+        const makeHeaders = (t: string): Record<string, string> => ({
+          authorization: `Bearer ${t}`,
+          accept: 'text/event-stream',
+          ...(lastEventId ? { 'last-event-id': lastEventId } : {}),
+        })
+        let res = await this.f(url, { headers: makeHeaders(token), ...(opts.signal ? { signal: opts.signal } : {}) })
         if (res.status === 401 && this.refreshToken) {
           const next = await this.refresh()
-          res = await this.f(url, { headers: { authorization: `Bearer ${next.accessToken}`, accept: 'text/event-stream' }, ...(opts.signal ? { signal: opts.signal } : {}) })
+          res = await this.f(url, { headers: makeHeaders(next.accessToken), ...(opts.signal ? { signal: opts.signal } : {}) })
         }
         if (res.status === 401 || res.status === 403) throw new NuonuoError(res.status, 'unauthorized', '会话无效或已被吊销，请重新认证')
         if (!res.ok || !res.body) throw new NuonuoError(res.status, 'http', `HTTP ${res.status}`)
         delay = 1_000
         for await (const raw of parseSSE(res.body, opts.signal)) {
+          if (raw.id) lastEventId = raw.id
           const event = toEvent(raw.event, raw.data)
+          if (event && (event.type === 'ready' || event.type === 'reset') && event.cursor && !raw.id) {
+            lastEventId = event.cursor
+          }
           if (event) yield event
         }
       } catch (error) {
@@ -616,7 +660,25 @@ export class NuonuoClient {
 function toEvent(event: string, data: string): ClientEvent | undefined {
   let d: any
   try { d = JSON.parse(data) } catch { return undefined }
-  if (event === 'ready') return { type: 'ready', protocol: d.protocol, device: d.device, sessionId: d.sessionId }
+  if (event === 'ready') {
+    return {
+      type: 'ready',
+      protocol: d.protocol,
+      device: d.device,
+      ...(d.sessionId !== undefined ? { sessionId: d.sessionId } : {}),
+      ...(typeof d.bootId === 'string' ? { bootId: d.bootId } : {}),
+      ...(typeof d.cursor === 'string' ? { cursor: d.cursor } : {}),
+      ...(typeof d.replayed === 'boolean' ? { replayed: d.replayed } : {}),
+    }
+  }
+  if (event === 'reset') {
+    return {
+      type: 'reset',
+      bootId: String(d.bootId ?? ''),
+      cursor: String(d.cursor ?? ''),
+      reason: String(d.reason ?? 'stale_cursor'),
+    }
+  }
   if (event === 'approval') {
     return d.op === 'requested'
       ? { type: 'approval', op: 'requested', approval: d.approval }
@@ -628,6 +690,9 @@ function toEvent(event: string, data: string): ClientEvent | undefined {
     }
     if (d.type === 'reply.delta') return { type: 'reply.delta', conversationId: d.conversationId, callId: d.callId, text: d.text }
     if (d.type === 'conversation.updated') return { type: 'conversation', conversationId: d.conversationId }
+    if (d.type === 'ticket.updated') return { type: 'ticket.updated', ticketId: d.ticketId }
+    if (d.type === 'session.state') return { type: 'session.state', role: d.role, sessionId: d.sessionId, ...(d.ticketId !== undefined ? { ticketId: d.ticketId } : {}), state: d.state }
+    if (d.type === 'worker.part') return { type: 'worker.part', ticketId: d.ticketId, part: d.part }
     if (d.type === 'notice') return { type: 'notice', notice: d }
     return { type: 'raw', event: d.type, data: d }
   }

@@ -270,6 +270,214 @@ describe('multi-tab auth sync & refresh serialization (connection.ts)', () => {
     expect(tabB.getConnection().status).toBe('unauthenticated')
     expect(tabB.getConnection().accessToken).toBe('')
   })
+
+  it('keeps authenticated session ready on Failed to fetch during refresh (preserving Shell & Composer draft) and auto-recovers on online / visibilitychange', async () => {
+    const winTarget = new EventTarget()
+    const docTarget = new EventTarget() as EventTarget & {
+      visibilityState: string
+      documentElement: {
+        lang: string
+        dataset: Record<string, string>
+        classList: { toggle: () => void }
+        style: { setProperty: () => void }
+      }
+    }
+    docTarget.visibilityState = 'visible'
+    docTarget.documentElement = { lang: 'zh', dataset: {}, classList: { toggle: () => {} }, style: { setProperty: () => {} } }
+    vi.stubGlobal('window', winTarget)
+    vi.stubGlobal('document', docTarget)
+
+    let failRefresh = false
+    const baseFetch = server.fetchMock
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/auth/refresh') && failRefresh) {
+        throw new TypeError('Failed to fetch')
+      }
+      return baseFetch(input, init)
+    }))
+
+    const tab = await loadTabModule()
+    await tab.bootstrapConnection()
+    expect(tab.getConnection().status).toBe('ready')
+    expect(tab.getConnection().accessToken).toBe('nna_v1')
+
+    // Simulate laptop wake before Wi-Fi is back: token refresh throws TypeError('Failed to fetch')
+    failRefresh = true
+    const failed = await tab.refreshSession(undefined, { staleToken: 'nna_v1' })
+    expect(failed).toBeNull()
+    // CRITICAL (User Decision A3): MUST stay 'ready' so <Shell> & half-typed Composer draft stay mounted!
+    expect(tab.getConnection().status).toBe('ready')
+    expect(tab.getConnection().networkError).toContain('Failed to fetch')
+
+    // Network returns and browser fires `online` -> immediately retries and rotates to `nna_v2`!
+    failRefresh = false
+    winTarget.dispatchEvent(new Event('online'))
+    await new Promise(r => setTimeout(r, 90))
+
+    expect(tab.getConnection().status).toBe('ready')
+    expect(tab.getConnection().accessToken).toBe('nna_v2')
+    expect(tab.getConnection().networkError).toBeNull()
+
+    // Simulate a second transient 503 failure, then recover via `visibilitychange` -> `visible`
+    const prevFetch = globalThis.fetch
+    let fail503 = true
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/auth/refresh') && fail503) {
+        return new Response('Bad Gateway', { status: 503 })
+      }
+      return prevFetch(input, init)
+    }))
+    await tab.refreshSession(undefined, { staleToken: 'nna_v2' })
+    expect(tab.getConnection().status).toBe('ready')
+    expect(tab.getConnection().networkError).toContain('503')
+
+    fail503 = false
+    docTarget.visibilityState = 'visible'
+    docTarget.dispatchEvent(new Event('visibilitychange'))
+    await new Promise(r => setTimeout(r, 90))
+    expect(tab.getConnection().status).toBe('ready')
+    expect(tab.getConnection().accessToken).toBe('nna_v3')
+    expect(tab.getConnection().networkError).toBeNull()
+
+    // Cleanup timers so nothing fires after test completes
+    await tab.disconnectCurrent(false)
+  })
+
+  it('auto-recovers transient refresh failure via jittered backoff timer while staying ready', async () => {
+    vi.useFakeTimers()
+    try {
+      let failRefresh = false
+      const baseFetch = server.fetchMock
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/auth/refresh') && failRefresh) {
+          throw new TypeError('Failed to fetch')
+        }
+        return baseFetch(input, init)
+      }))
+
+      const tab = await loadTabModule()
+      const bootP = tab.bootstrapConnection()
+      await vi.advanceTimersByTimeAsync(500)
+      await bootP
+      expect(tab.getConnection().status).toBe('ready')
+      expect(tab.getConnection().accessToken).toBe('nna_v1')
+
+      // Transient network error keeps status === 'ready' and schedules backoff retry (~1s..1.25s)
+      failRefresh = true
+      await tab.refreshSession(undefined, { staleToken: 'nna_v1' })
+      expect(tab.getConnection().status).toBe('ready')
+      expect(tab.getConnection().networkError).toContain('Failed to fetch')
+
+      // Network recovers before backoff timer fires -> backoff auto-refreshes to `nna_v2`!
+      failRefresh = false
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(tab.getConnection().status).toBe('ready')
+      expect(tab.getConnection().accessToken).toBe('nna_v2')
+      expect(tab.getConnection().networkError).toBeNull()
+
+      await tab.disconnectCurrent(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('still transitions immediately to unauthenticated on hard 401/403 during refresh', async () => {
+    const tab = await loadTabModule()
+    await tab.bootstrapConnection()
+    expect(tab.getConnection().status).toBe('ready')
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: { code: 'revoked', message: '会话已被吊销' } }), {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    })))
+
+    const res = await tab.refreshSession(undefined, { staleToken: 'nna_v1' })
+    expect(res).toBeNull()
+    expect(tab.getConnection().status).toBe('unauthenticated')
+    expect(tab.getConnection().accessToken).toBe('')
+  })
+
+  it('auto-recovers cold-boot offline status when server becomes reachable on online event', async () => {
+    const winTarget = new EventTarget()
+    const docTarget = new EventTarget() as EventTarget & {
+      visibilityState: string
+      documentElement: {
+        lang: string
+        dataset: Record<string, string>
+        classList: { toggle: () => void }
+        style: { setProperty: () => void }
+      }
+    }
+    docTarget.visibilityState = 'visible'
+    docTarget.documentElement = { lang: 'zh', dataset: {}, classList: { toggle: () => {} }, style: { setProperty: () => {} } }
+    vi.stubGlobal('window', winTarget)
+    vi.stubGlobal('document', docTarget)
+
+    // Pre-populate a saved profile (cold start with saved server)
+    localStore.setItem('nuonuo:profiles:v1', JSON.stringify([{
+      id: 'srv_1',
+      name: 'Home',
+      baseUrl: 'http://localhost:5173',
+      createdAt: 1,
+    }]))
+    localStore.setItem('nuonuo:active-profile:v1', 'srv_1')
+
+    let offline = true
+    const baseFetch = server.fetchMock
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (offline) throw new TypeError('Failed to fetch')
+      return baseFetch(input, init)
+    }))
+
+    const tab = await loadTabModule()
+    await tab.bootstrapConnection()
+    expect(tab.getConnection().status).toBe('offline')
+
+    // Wi-Fi / daemon comes back online -> `online` event auto-recovers to 'ready'
+    offline = false
+    winTarget.dispatchEvent(new Event('online'))
+    await new Promise(r => setTimeout(r, 90))
+
+    expect(tab.getConnection().status).toBe('ready')
+    expect(tab.getConnection().accessToken).toBe('nna_v1')
+    expect(tab.getConnection().error).toBeNull()
+    await tab.disconnectCurrent(false)
+  })
+
+  it('parses SSE id field and sends Last-Event-ID header in streamAuthedSSE', async () => {
+    const tab = await loadTabModule()
+    await tab.bootstrapConnection()
+
+    let seenLastEventId: string | null = null
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenLastEventId = new Headers(init?.headers).get('last-event-id')
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: ready\nid: deadbeef:5\ndata: {"cursor":"deadbeef:5","replayed":true}\n\n'))
+          controller.enqueue(encoder.encode('event: message\nid: deadbeef:6\ndata: {"type":"session.state","role":"router","sessionId":"ses_router","state":"running"}\n\n'))
+          controller.close()
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }))
+
+    const received: Array<{ event: string; data: string; id?: string }> = []
+    const ctrl = new AbortController()
+    await tab.streamAuthedSSE('/events', (event, data, id) => {
+      received.push({ event, data, ...(id !== undefined ? { id } : {}) })
+    }, ctrl.signal, { lastEventId: 'deadbeef:4' })
+
+    expect(seenLastEventId).toBe('deadbeef:4')
+    expect(received).toEqual([
+      { event: 'ready', id: 'deadbeef:5', data: '{"cursor":"deadbeef:5","replayed":true}' },
+      { event: 'message', id: 'deadbeef:6', data: '{"type":"session.state","role":"router","sessionId":"ses_router","state":"running"}' },
+    ])
+    await tab.disconnectCurrent(false)
+  })
 })
 
 describe('SSE instant message cache upsert (live.ts)', () => {

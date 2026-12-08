@@ -2,7 +2,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { playChime } from './sounds'
 import { useEffect, useSyncExternalStore } from 'react'
-import type { Conversation, Message, Notice, ServerEvent } from './api'
+import type { Conversation, Message, Notice, ServerEvent, V1StateSnapshot } from './api'
 import { authedFetch, getConnection, streamAuthedSSE, useConnection } from './connection'
 import { setUiLanguage, uiLanguage, type UiLanguage } from './i18n'
 import { ACCENTS, getPrefs, setPrefs, type AccentId, type Prefs } from './prefs'
@@ -33,6 +33,48 @@ export function useLive<T>(select: (s: LiveState) => T): T {
 
 export function getLiveState(): LiveState {
   return state
+}
+
+export function resetLiveState(): void {
+  set({ connected: false, routerState: 'idle', drafts: {}, workerText: {}, workerState: {} })
+}
+
+const CURSOR_RE = /^([^:\s]+):(\d+)$/
+
+export function isValidEventCursor(id: string | undefined | null): id is string {
+  return typeof id === 'string' && CURSOR_RE.test(id)
+}
+
+function parseCursor(cursor: string | undefined | null): { bootId: string; seq: number } | null {
+  if (!cursor) return null
+  const m = CURSOR_RE.exec(cursor)
+  if (!m) return null
+  const seq = Number(m[2])
+  return Number.isSafeInteger(seq) && seq >= 0 ? { bootId: m[1]!, seq } : null
+}
+
+/**
+ * Atomically replaces live `routerState` and `workerState` from a `/v1/state` snapshot,
+ * wiping any stale zombie running entries (and their `workerText`) left over from missed SSE events.
+ */
+export function applyStateSnapshot(snap: V1StateSnapshot): void {
+  const nextWorkerState: Record<string, string> = {}
+  const nextWorkerText: Record<string, string> = {}
+  for (const ticket of snap.activeTickets ?? []) {
+    if (ticket.sessionState === 'running') {
+      nextWorkerState[ticket.id] = 'running'
+      if (state.workerText[ticket.id]) {
+        nextWorkerText[ticket.id] = state.workerText[ticket.id]!
+      }
+    }
+  }
+  const routerState = snap.router?.state === 'running' ? 'running' : 'idle'
+  set({
+    routerState,
+    ...(routerState !== 'running' ? { drafts: {} } : {}),
+    workerState: nextWorkerState,
+    workerText: nextWorkerText,
+  })
 }
 
 export function clearDraft(conversationId: string, callId?: string) {
@@ -132,268 +174,437 @@ export function upsertConversationMessage(
   return { ...old, messages: [...old.messages, message] }
 }
 
+export interface LiveQueryClient {
+  setQueryData: <T>(queryKey: readonly unknown[], updater: (old: T | undefined) => T | undefined) => unknown
+  getQueryState: (queryKey: readonly unknown[]) => { fetchStatus?: string; data?: unknown } | undefined
+  cancelQueries: (filters: { queryKey: readonly unknown[] }) => Promise<void>
+  invalidateQueries: (filters?: { queryKey?: readonly unknown[] }) => Promise<void>
+}
+
+export interface LiveControllerDeps {
+  qc: LiveQueryClient
+  isReady?: () => boolean
+  streamSSE?: typeof streamAuthedSSE
+  fetchState?: () => Promise<V1StateSnapshot | null>
+  onReadySideEffects?: () => void
+}
+
+async function defaultFetchState(): Promise<V1StateSnapshot | null> {
+  const res = await authedFetch('/state', { cache: 'no-store' })
+  if (!res.ok) return null
+  return (await res.json()) as V1StateSnapshot
+}
+
+function defaultReadySideEffects(): void {
+  void checkFreshUi()
+  const p = getPrefs()
+  void authedFetch('/settings/client-prefs', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      theme: p.theme,
+      accent: p.accent,
+      uiLanguage,
+      text: p.text,
+      reduceMotion: p.reduceMotion,
+      voiceInput: p.voiceInput,
+      voiceLang: p.voiceLang,
+      autoSend: p.autoSend,
+      readAloud: p.readAloud,
+      voiceRate: p.voiceRate,
+      showRaw: p.showRaw,
+      broadcast: false,
+    }),
+  }).catch(() => {})
+}
+
+/**
+ * Stateful SSE lifecycle + `<bootId>:<seq>` cursor tracking + `/v1/state` reconciliation controller.
+ * Instantiated per active session/profile by `useLiveEvents` (so switching servers resets `lastCursor`).
+ */
+export function createLiveController(deps: LiveControllerDeps) {
+  const {
+    qc,
+    isReady = () => getConnection().status === 'ready',
+    streamSSE = streamAuthedSSE,
+    fetchState = defaultFetchState,
+    onReadySideEffects = defaultReadySideEffects,
+  } = deps
+
+  let active = true
+  let ctrl: AbortController | undefined
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let attempt = 0
+  let lastEventAt = Date.now()
+  let connectStartedAt = Date.now()
+  let isConnected = false
+  let inFlight = false
+  let reconnectImmediately = false
+  let lastCursor: string | null = null
+  let needsStateSync = false
+  let reconciledCursor: string | null = null
+  let reconcileSeq = 0
+  let reconciling = false
+  let bufferedSessionEvents: Array<{
+    cursor: { bootId: string; seq: number } | null
+    event: Extract<ServerEvent, { type: 'session.state' }>
+  }> = []
+
+  const timers = new Map<string, ReturnType<typeof setTimeout>>()
+  const soon = (key: string, fn: () => void, ms = 300) => {
+    if (timers.has(key)) return
+    timers.set(key, setTimeout(() => { timers.delete(key); fn() }, ms))
+  }
+
+  const refreshThread = (conversationId: string, message?: Message) => {
+    const key = ['messages', conversationId] as const
+    if (message) {
+      qc.setQueryData<{ conversation: Conversation; messages: Message[] }>(
+        key,
+        old => upsertConversationMessage(old, message),
+      )
+    }
+    const qState = qc.getQueryState(key)
+    if (qState?.fetchStatus === 'fetching' && qState.data === undefined) {
+      // TanStack Query v5 skips cancelRefetch when cached data is still undefined;
+      // cancel the stale initial fetch explicitly so it cannot overwrite the newly arrived message.
+      return qc.cancelQueries({ queryKey: key }).finally(() => qc.invalidateQueries({ queryKey: key }))
+    }
+    return qc.invalidateQueries({ queryKey: key })
+  }
+
+  const applySessionStateEvent = (e: Extract<ServerEvent, { type: 'session.state' }>) => {
+    if (e.role === 'router') {
+      const wasRunning = state.routerState === 'running'
+      set({ routerState: e.state, ...(e.state !== 'running' ? { drafts: {} } : {}) })
+      // When the router finishes a turn, ensure any active chat thread reconciles with persisted replies.
+      if (wasRunning && e.state !== 'running') {
+        soon('router-idle-sync', () => {
+          void qc.invalidateQueries({ queryKey: ['messages'] })
+          void qc.invalidateQueries({ queryKey: ['conversations'] })
+        }, 120)
+      }
+    } else if (e.ticketId) {
+      set(s => ({
+        workerState: { ...s.workerState, [e.ticketId!]: e.state },
+        ...(e.state !== 'running' ? { workerText: { ...s.workerText, [e.ticketId!]: '' } } : {}),
+      }))
+      soon(`ticket:${e.ticketId}`, () => {
+        void qc.invalidateQueries({ queryKey: ['tickets'] })
+        void qc.invalidateQueries({ queryKey: ['ticket', e.ticketId] })
+      }, 150)
+    }
+  }
+
+  const reconcileState = async (cursorAtTrigger: string | null) => {
+    const token = ++reconcileSeq
+    reconciledCursor = cursorAtTrigger
+    needsStateSync = false
+    reconciling = true
+    bufferedSessionEvents = []
+    try {
+      const snap = await fetchState()
+      if (!active || token !== reconcileSeq) return
+      if (snap) {
+        if (isValidEventCursor(snap.cursor)) {
+          const parsedSnap = parseCursor(snap.cursor)
+          const parsedLast = parseCursor(lastCursor)
+          if (!parsedLast || !parsedSnap || parsedSnap.bootId !== parsedLast.bootId || parsedSnap.seq >= parsedLast.seq) {
+            lastCursor = snap.cursor
+          }
+        }
+        applyStateSnapshot(snap)
+        const parsedSnap = parseCursor(snap.cursor)
+        for (const item of bufferedSessionEvents) {
+          if (!parsedSnap || !item.cursor || (item.cursor.bootId === parsedSnap.bootId && item.cursor.seq > parsedSnap.seq)) {
+            applySessionStateEvent(item.event)
+          }
+        }
+      }
+    } catch {
+      // Ignore transient /state error; still invalidate queries below.
+    } finally {
+      if (token === reconcileSeq) {
+        reconciling = false
+        bufferedSessionEvents = []
+        if (active) void qc.invalidateQueries()
+      }
+    }
+  }
+
+  const handle = (e: ServerEvent, eventId?: string) => {
+    switch (e.type) {
+      case 'message.created':
+        clearDraft(e.conversationId)
+        void readAloud(e.conversationId, e.messageId)
+        void refreshThread(e.conversationId, e.message).then(() => clearDraft(e.conversationId))
+        soon('conversations', () => { void qc.invalidateQueries({ queryKey: ['conversations'] }) })
+        break
+      case 'message.updated':
+        void refreshThread(e.conversationId, e.message)
+        break
+      case 'conversation.updated':
+        void qc.invalidateQueries({ queryKey: ['conversations'] })
+        break
+      case 'notice':
+        showNotice(e)
+        break
+      case 'persona.updated':
+        void qc.invalidateQueries({ queryKey: ['persona'] })
+        break
+      case 'settings.updated':
+        for (const k of e.keys ?? []) {
+          void qc.invalidateQueries({ queryKey: [k] })
+        }
+        break
+      case 'prefs.updated': {
+        const raw = (e.patch ?? {}) as Record<string, unknown>
+        const webPatch: Partial<Prefs> = {}
+        if (raw.theme === 'light' || raw.theme === 'dark' || raw.theme === 'system') webPatch.theme = raw.theme
+        if (typeof raw.accent === 'string' && ACCENTS.some(a => a.id === raw.accent)) webPatch.accent = raw.accent as AccentId
+        const nextText = raw.text ?? raw.text_size
+        if (nextText === 'small' || nextText === 'normal' || nextText === 'large') webPatch.text = nextText
+        const nextMotion = raw.reduceMotion ?? raw.reduce_motion
+        if (typeof nextMotion === 'boolean') webPatch.reduceMotion = nextMotion
+        const nextVoiceInput = raw.voiceInput ?? raw.voice_input
+        if (typeof nextVoiceInput === 'boolean') webPatch.voiceInput = nextVoiceInput
+        const nextVoiceLang = raw.voiceLang ?? raw.voice_lang
+        if (typeof nextVoiceLang === 'string' && nextVoiceLang) webPatch.voiceLang = nextVoiceLang
+        const nextAutoSend = raw.autoSend ?? raw.auto_send
+        if (typeof nextAutoSend === 'boolean') webPatch.autoSend = nextAutoSend
+        const nextReadAloud = raw.readAloud ?? raw.read_aloud
+        if (typeof nextReadAloud === 'boolean') webPatch.readAloud = nextReadAloud
+        const nextVoiceRate = raw.voiceRate ?? raw.voice_rate
+        if (nextVoiceRate === 'slow' || nextVoiceRate === 'normal' || nextVoiceRate === 'fast') webPatch.voiceRate = nextVoiceRate
+        const nextShowRaw = raw.showRaw ?? raw.show_raw
+        if (typeof nextShowRaw === 'boolean') webPatch.showRaw = nextShowRaw
+        if (Object.keys(webPatch).length > 0) setPrefs(webPatch, { fromServer: true })
+
+        const desktopPatch: Partial<Omit<DesktopPrefs, 'registered'>> = {}
+        const nextOpenAtLogin = raw.openAtLogin ?? raw.open_at_login
+        if (typeof nextOpenAtLogin === 'boolean') desktopPatch.openAtLogin = nextOpenAtLogin
+        if (typeof raw.tray === 'boolean') desktopPatch.tray = raw.tray
+        const nextClose = raw.close ?? raw.close_action
+        if (nextClose === 'hide' || nextClose === 'quit') desktopPatch.close = nextClose
+        if (Object.keys(desktopPatch).length > 0 && desktop?.prefs) {
+          void desktop.prefs.set(desktopPatch).then(d => qc.setQueryData(['desktop-prefs'], () => d)).catch(() => {})
+        }
+
+        const nextLang = (raw.uiLanguage ?? raw.ui_language) as UiLanguage | undefined
+        if ((nextLang === 'zh' || nextLang === 'en' || nextLang === 'system') && nextLang !== uiLanguage) {
+          setUiLanguage(nextLang)
+        }
+        break
+      }
+      case 'goals.updated':
+        void qc.invalidateQueries({ queryKey: ['goals'] })
+        break
+      case 'ideas.updated':
+        void qc.invalidateQueries({ queryKey: ['ideas'] })
+        break
+      case 'feed.updated':
+        void qc.invalidateQueries({ queryKey: ['feed'] })
+        break
+      case 'activity.updated':
+        soon('activity', () => { void qc.invalidateQueries({ queryKey: ['activity'] }) }, 500)
+        break
+      case 'reply.delta':
+        // Streaming partial chat bubbles are disabled; replies appear only once saved (message.created).
+        break
+      case 'ticket.updated':
+        soon(`ticket:${e.ticketId}`, () => {
+          void qc.invalidateQueries({ queryKey: ['tickets'] })
+          void qc.invalidateQueries({ queryKey: ['ticket', e.ticketId] })
+          void qc.invalidateQueries({ queryKey: ['inbox'] })
+          void qc.invalidateQueries({ queryKey: ['activity'] })
+          void qc.invalidateQueries({ queryKey: ['artifacts'] })
+          void qc.invalidateQueries({ queryKey: ['grants'] })
+        }, 150)
+        break
+      case 'session.state':
+        if (reconciling) {
+          bufferedSessionEvents.push({ cursor: parseCursor(eventId), event: e })
+        }
+        applySessionStateEvent(e)
+        break
+      case 'worker.part': {
+        const { part, ticketId } = e
+        if (part.kind === 'text' || part.kind === 'reasoning') set(s => ({ workerText: { ...s.workerText, [ticketId]: (s.workerText[ticketId] ?? '') + (part.delta ?? '') } }))
+        if (part.kind === 'step-start') set(s => ({ workerText: { ...s.workerText, [ticketId]: '' } }))
+        if (part.kind === 'tool-call' || part.kind === 'tool-result' || part.kind === 'step-start') soon(`transcript:${ticketId}`, () => { void qc.invalidateQueries({ queryKey: ['ticket', ticketId] }) }, 400)
+        break
+      }
+    }
+  }
+
+  const onEvent = (event: string, data: string, id?: string) => {
+    if (!active) return
+    lastEventAt = Date.now()
+    if (isValidEventCursor(id)) lastCursor = id
+
+    if (event === 'reset') {
+      let payload: { bootId?: string; cursor?: string; reason?: string } | undefined
+      try { payload = data ? (JSON.parse(data) as { bootId?: string; cursor?: string; reason?: string }) : undefined } catch { /* ignore */ }
+      if (isValidEventCursor(payload?.cursor)) lastCursor = payload.cursor
+      needsStateSync = true
+      void reconcileState(lastCursor)
+      return
+    }
+
+    if (event === 'ready') {
+      let payload: { cursor?: string; replayed?: boolean } | undefined
+      try { payload = data ? (JSON.parse(data) as { cursor?: string; replayed?: boolean }) : undefined } catch { /* ignore */ }
+      if (isValidEventCursor(payload?.cursor)) lastCursor = payload.cursor
+      attempt = 0
+      isConnected = true
+      set({ connected: true })
+      onReadySideEffects()
+      const replayed = payload?.replayed === true
+      if (!replayed || needsStateSync) {
+        if (!needsStateSync && reconciledCursor !== null && reconciledCursor === lastCursor) {
+          reconciledCursor = null
+        } else {
+          void reconcileState(lastCursor)
+        }
+      } else {
+        // Clean incremental replay caught us up without a full query storm.
+        reconciledCursor = null
+      }
+      return
+    }
+
+    if (event === 'approval') {
+      soon('approvals', () => {
+        void qc.invalidateQueries({ queryKey: ['tickets'] })
+        void qc.invalidateQueries({ queryKey: ['approvals'] })
+        void qc.invalidateQueries({ queryKey: ['grants'] })
+      }, 150)
+      return
+    }
+
+    if (event === 'message' && data) {
+      try { handle(JSON.parse(data) as ServerEvent, id) } catch { /* ignore */ }
+    }
+  }
+
+  const scheduleReconnect = () => {
+    if (!active || retry) return
+    if (!isReady()) return
+    const delay = Math.min(10_000, 1_000 * 2 ** Math.min(attempt, 3))
+    attempt++
+    retry = setTimeout(() => {
+      retry = undefined
+      connect()
+    }, delay)
+  }
+
+  const connect = () => {
+    if (!active || inFlight || !isReady()) return
+    inFlight = true
+    reconciledCursor = null
+    connectStartedAt = Date.now()
+    lastEventAt = connectStartedAt
+    const currentCtrl = new AbortController()
+    ctrl = currentCtrl
+    const onDone = () => {
+      if (ctrl === currentCtrl) ctrl = undefined
+      const immediate = reconnectImmediately
+      reconnectImmediately = false
+      inFlight = false
+      isConnected = false
+      if (!active) return
+      set({ connected: false })
+      if (!isReady()) return
+      if (immediate) { attempt = 0; connect() } else scheduleReconnect()
+    }
+    void streamSSE(
+      '/events',
+      onEvent,
+      currentCtrl.signal,
+      lastCursor ? { lastEventId: lastCursor } : undefined,
+    ).then(onDone, onDone)
+  }
+
+  const reconnectNow = () => {
+    if (!active || !isReady()) return
+    if (retry) { clearTimeout(retry); retry = undefined }
+    attempt = 0
+    if (inFlight) {
+      reconnectImmediately = true
+      ctrl?.abort()
+      return
+    }
+    connect()
+  }
+
+  const tickWatchdog = (now = Date.now()) => {
+    if (!active || !isReady()) return
+    if (isConnected && now - lastEventAt > HEARTBEAT_TIMEOUT_MS) {
+      reconnectNow()
+    } else if (inFlight && !isConnected && now - connectStartedAt > CONNECT_TIMEOUT_MS) {
+      // Recover wedged pre-`ready` SSE connections (e.g., half-open socket after sleep or proxy drop).
+      reconnectNow()
+    } else if (!inFlight && !retry) {
+      connect()
+    }
+  }
+
+  const onOnline = () => {
+    if (!isConnected) reconnectNow()
+  }
+
+  const onVisible = () => {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    if (!isConnected || Date.now() - lastEventAt > VISIBLE_STALE_MS) {
+      reconnectNow()
+    } else {
+      void qc.invalidateQueries({ queryKey: ['messages'] })
+      void qc.invalidateQueries({ queryKey: ['conversations'] })
+    }
+  }
+
+  const stop = () => {
+    active = false
+    reconcileSeq++
+    reconciling = false
+    bufferedSessionEvents = []
+    ctrl?.abort()
+    if (retry) { clearTimeout(retry); retry = undefined }
+    for (const t of timers.values()) clearTimeout(t)
+    timers.clear()
+    set({ connected: false })
+  }
+
+  return {
+    start: connect,
+    stop,
+    reconnectNow,
+    tickWatchdog,
+    onOnline,
+    onVisible,
+    onEvent,
+    getCursor: () => lastCursor,
+  }
+}
+
 export function useLiveEvents() {
   const qc = useQueryClient()
   const { status, baseUrl, activeProfileId, sessionId } = useConnection()
   useEffect(() => {
     if (status !== 'ready') {
-      set({ connected: false })
+      resetLiveState()
       return
     }
-    let active = true
-    let ctrl: AbortController | undefined
-    let retry: ReturnType<typeof setTimeout> | undefined
-    let attempt = 0
-    let lastEventAt = Date.now()
-    let connectStartedAt = Date.now()
-    let isConnected = false
-    let inFlight = false
-    let reconnectImmediately = false
-    const timers = new Map<string, ReturnType<typeof setTimeout>>()
-    const soon = (key: string, fn: () => void, ms = 300) => {
-      if (timers.has(key)) return
-      timers.set(key, setTimeout(() => { timers.delete(key); fn() }, ms))
-    }
-    const refreshThread = (conversationId: string, message?: Message) => {
-      const key = ['messages', conversationId] as const
-      if (message) {
-        qc.setQueryData<{ conversation: Conversation; messages: Message[] }>(
-          key,
-          old => upsertConversationMessage(old, message),
-        )
-      }
-      const qState = qc.getQueryState(key)
-      if (qState?.fetchStatus === 'fetching' && qState.data === undefined) {
-        // TanStack Query v5 skips cancelRefetch when cached data is still undefined;
-        // cancel the stale initial fetch explicitly so it cannot overwrite the newly arrived message.
-        return qc.cancelQueries({ queryKey: key }).finally(() => qc.invalidateQueries({ queryKey: key }))
-      }
-      return qc.invalidateQueries({ queryKey: key })
-    }
-    const scheduleReconnect = () => {
-      if (!active || retry) return
-      if (getConnection().status !== 'ready') return
-      const delay = Math.min(10_000, 1_000 * 2 ** Math.min(attempt, 3))
-      attempt++
-      retry = setTimeout(() => {
-        retry = undefined
-        connect()
-      }, delay)
-    }
-    const reconnectNow = () => {
-      if (!active || getConnection().status !== 'ready') return
-      if (retry) { clearTimeout(retry); retry = undefined }
-      attempt = 0
-      if (inFlight) {
-        reconnectImmediately = true
-        ctrl?.abort()
-        return
-      }
-      connect()
-    }
-    const connect = () => {
-      if (!active || inFlight || getConnection().status !== 'ready') return
-      inFlight = true
-      connectStartedAt = Date.now()
-      lastEventAt = connectStartedAt
-      const currentCtrl = new AbortController()
-      ctrl = currentCtrl
-      const onDone = () => {
-        if (ctrl === currentCtrl) ctrl = undefined
-        const immediate = reconnectImmediately
-        reconnectImmediately = false
-        inFlight = false
-        isConnected = false
-        if (!active) return
-        set({ connected: false })
-        if (getConnection().status !== 'ready') return
-        if (immediate) { attempt = 0; connect() } else scheduleReconnect()
-      }
-      void streamAuthedSSE('/events', (event, data) => {
-        if (!active) return
-        lastEventAt = Date.now()
-        if (event === 'ready') {
-          attempt = 0
-          isConnected = true
-          set({ connected: true })
-          void checkFreshUi()
-          const p = getPrefs()
-          void authedFetch('/settings/client-prefs', {
-            method: 'PUT',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              theme: p.theme,
-              accent: p.accent,
-              uiLanguage,
-              text: p.text,
-              reduceMotion: p.reduceMotion,
-              voiceInput: p.voiceInput,
-              voiceLang: p.voiceLang,
-              autoSend: p.autoSend,
-              readAloud: p.readAloud,
-              voiceRate: p.voiceRate,
-              showRaw: p.showRaw,
-              broadcast: false,
-            }),
-          }).catch(() => {})
-          qc.invalidateQueries()
-          return
-        }
-        if (event === 'message' && data) {
-          try { handle(JSON.parse(data) as ServerEvent) } catch { /* ignore */ }
-        }
-      }, currentCtrl.signal).then(onDone, onDone)
-    }
-    const handle = (e: ServerEvent) => {
-      switch (e.type) {
-        case 'message.created':
-          clearDraft(e.conversationId)
-          void readAloud(e.conversationId, e.messageId)
-          void refreshThread(e.conversationId, e.message).then(() => clearDraft(e.conversationId))
-          soon('conversations', () => qc.invalidateQueries({ queryKey: ['conversations'] }))
-          break
-        case 'message.updated':
-          void refreshThread(e.conversationId, e.message)
-          break
-        case 'conversation.updated':
-          qc.invalidateQueries({ queryKey: ['conversations'] })
-          break
-        case 'notice':
-          showNotice(e)
-          break
-        case 'persona.updated':
-          qc.invalidateQueries({ queryKey: ['persona'] })
-          break
-        case 'settings.updated':
-          for (const k of e.keys ?? []) {
-            qc.invalidateQueries({ queryKey: [k] })
-          }
-          break
-        case 'prefs.updated': {
-          const raw = (e.patch ?? {}) as Record<string, unknown>
-          const webPatch: Partial<Prefs> = {}
-          if (raw.theme === 'light' || raw.theme === 'dark' || raw.theme === 'system') webPatch.theme = raw.theme
-          if (typeof raw.accent === 'string' && ACCENTS.some(a => a.id === raw.accent)) webPatch.accent = raw.accent as AccentId
-          const nextText = raw.text ?? raw.text_size
-          if (nextText === 'small' || nextText === 'normal' || nextText === 'large') webPatch.text = nextText
-          const nextMotion = raw.reduceMotion ?? raw.reduce_motion
-          if (typeof nextMotion === 'boolean') webPatch.reduceMotion = nextMotion
-          const nextVoiceInput = raw.voiceInput ?? raw.voice_input
-          if (typeof nextVoiceInput === 'boolean') webPatch.voiceInput = nextVoiceInput
-          const nextVoiceLang = raw.voiceLang ?? raw.voice_lang
-          if (typeof nextVoiceLang === 'string' && nextVoiceLang) webPatch.voiceLang = nextVoiceLang
-          const nextAutoSend = raw.autoSend ?? raw.auto_send
-          if (typeof nextAutoSend === 'boolean') webPatch.autoSend = nextAutoSend
-          const nextReadAloud = raw.readAloud ?? raw.read_aloud
-          if (typeof nextReadAloud === 'boolean') webPatch.readAloud = nextReadAloud
-          const nextVoiceRate = raw.voiceRate ?? raw.voice_rate
-          if (nextVoiceRate === 'slow' || nextVoiceRate === 'normal' || nextVoiceRate === 'fast') webPatch.voiceRate = nextVoiceRate
-          const nextShowRaw = raw.showRaw ?? raw.show_raw
-          if (typeof nextShowRaw === 'boolean') webPatch.showRaw = nextShowRaw
-          if (Object.keys(webPatch).length > 0) setPrefs(webPatch, { fromServer: true })
-
-          const desktopPatch: Partial<Omit<DesktopPrefs, 'registered'>> = {}
-          const nextOpenAtLogin = raw.openAtLogin ?? raw.open_at_login
-          if (typeof nextOpenAtLogin === 'boolean') desktopPatch.openAtLogin = nextOpenAtLogin
-          if (typeof raw.tray === 'boolean') desktopPatch.tray = raw.tray
-          const nextClose = raw.close ?? raw.close_action
-          if (nextClose === 'hide' || nextClose === 'quit') desktopPatch.close = nextClose
-          if (Object.keys(desktopPatch).length > 0 && desktop?.prefs) {
-            void desktop.prefs.set(desktopPatch).then(d => qc.setQueryData(['desktop-prefs'], d)).catch(() => {})
-          }
-
-          const nextLang = (raw.uiLanguage ?? raw.ui_language) as UiLanguage | undefined
-          if ((nextLang === 'zh' || nextLang === 'en' || nextLang === 'system') && nextLang !== uiLanguage) {
-            setUiLanguage(nextLang)
-          }
-          break
-        }
-        case 'goals.updated':
-          qc.invalidateQueries({ queryKey: ['goals'] })
-          break
-        case 'ideas.updated':
-          qc.invalidateQueries({ queryKey: ['ideas'] })
-          break
-        case 'feed.updated':
-          qc.invalidateQueries({ queryKey: ['feed'] })
-          break
-        case 'activity.updated':
-          soon('activity', () => qc.invalidateQueries({ queryKey: ['activity'] }), 500)
-          break
-        case 'reply.delta':
-          // Streaming partial chat bubbles are disabled; replies appear only once saved (message.created).
-          break
-        case 'ticket.updated':
-          soon(`ticket:${e.ticketId}`, () => {
-            qc.invalidateQueries({ queryKey: ['tickets'] })
-            qc.invalidateQueries({ queryKey: ['ticket', e.ticketId] })
-            qc.invalidateQueries({ queryKey: ['inbox'] })
-            qc.invalidateQueries({ queryKey: ['activity'] })
-            qc.invalidateQueries({ queryKey: ['artifacts'] })
-            qc.invalidateQueries({ queryKey: ['grants'] })
-          }, 150)
-          break
-        case 'session.state':
-          if (e.role === 'router') {
-            const wasRunning = state.routerState === 'running'
-            set({ routerState: e.state, ...(e.state !== 'running' ? { drafts: {} } : {}) })
-            // When the router finishes a turn, ensure any active chat thread reconciles with persisted replies.
-            if (wasRunning && e.state !== 'running') {
-              soon('router-idle-sync', () => {
-                qc.invalidateQueries({ queryKey: ['messages'] })
-                qc.invalidateQueries({ queryKey: ['conversations'] })
-              }, 120)
-            }
-          } else if (e.ticketId) {
-            set(s => ({ workerState: { ...s.workerState, [e.ticketId!]: e.state }, ...(e.state !== 'running' ? { workerText: { ...s.workerText, [e.ticketId!]: '' } } : {}) }))
-            soon(`ticket:${e.ticketId}`, () => { qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['ticket', e.ticketId] }) }, 150)
-          }
-          break
-        case 'worker.part': {
-          const { part, ticketId } = e
-          if (part.kind === 'text' || part.kind === 'reasoning') set(s => ({ workerText: { ...s.workerText, [ticketId]: (s.workerText[ticketId] ?? '') + (part.delta ?? '') } }))
-          if (part.kind === 'step-start') set(s => ({ workerText: { ...s.workerText, [ticketId]: '' } }))
-          if (part.kind === 'tool-call' || part.kind === 'tool-result' || part.kind === 'step-start') soon(`transcript:${ticketId}`, () => qc.invalidateQueries({ queryKey: ['ticket', ticketId] }), 400)
-          break
-        }
-      }
-    }
-    const watchdog = setInterval(() => {
-      if (!active || getConnection().status !== 'ready') return
-      const now = Date.now()
-      if (isConnected && now - lastEventAt > HEARTBEAT_TIMEOUT_MS) {
-        reconnectNow()
-      } else if (inFlight && !isConnected && now - connectStartedAt > CONNECT_TIMEOUT_MS) {
-        // Recover wedged pre-`ready` SSE connections (e.g., half-open socket after sleep or proxy drop).
-        reconnectNow()
-      } else if (!inFlight && !retry) {
-        connect()
-      }
-    }, HEARTBEAT_CHECK_MS)
-    const onOnline = () => {
-      if (!isConnected) reconnectNow()
-    }
-    const onVisible = () => {
-      if (document.visibilityState !== 'visible') return
-      if (!isConnected || Date.now() - lastEventAt > VISIBLE_STALE_MS) {
-        reconnectNow()
-      } else {
-        qc.invalidateQueries({ queryKey: ['messages'] })
-        qc.invalidateQueries({ queryKey: ['conversations'] })
-      }
-    }
-    window.addEventListener('online', onOnline)
-    document.addEventListener('visibilitychange', onVisible)
-    connect()
+    const controller = createLiveController({ qc })
+    const watchdog = setInterval(() => controller.tickWatchdog(), HEARTBEAT_CHECK_MS)
+    window.addEventListener('online', controller.onOnline)
+    document.addEventListener('visibilitychange', controller.onVisible)
+    controller.start()
     return () => {
-      active = false
       clearInterval(watchdog)
-      window.removeEventListener('online', onOnline)
-      document.removeEventListener('visibilitychange', onVisible)
-      ctrl?.abort()
-      if (retry) clearTimeout(retry)
-      for (const t of timers.values()) clearTimeout(t)
-      set({ connected: false })
+      window.removeEventListener('online', controller.onOnline)
+      document.removeEventListener('visibilitychange', controller.onVisible)
+      controller.stop()
     }
   }, [qc, status, baseUrl, activeProfileId, sessionId, MODULE_EPOCH])
 }

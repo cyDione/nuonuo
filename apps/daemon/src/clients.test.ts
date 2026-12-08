@@ -173,4 +173,47 @@ describe('unified /v1 client protocol & @nuonuo/client SDK', () => {
     await nuonuo.logout()
     await expect(nuonuo.hello()).rejects.toMatchObject({ status: 401 })
   })
+
+  it('fetches /v1/state snapshot, resumes SSE via Last-Event-ID, and surfaces event: reset via @nuonuo/client', async () => {
+    const { code } = await makePairCode({ scopes: ['chat', 'approvals'] })
+    const auth = await NuonuoClient.pair(base, code, { name: 'Watch', kind: 'phone' }, { fetch: viaApp })
+    const client = new NuonuoClient({
+      baseUrl: base,
+      accessToken: auth.accessToken,
+      refreshToken: auth.refreshToken,
+      fetch: viaApp,
+    })
+
+    const snap = await client.state()
+    expect(snap.bootId).toMatch(/^[0-9a-f]{8}$/)
+    expect(snap.cursor).toMatch(/^[0-9a-f]{8}:\d+$/)
+    expect(snap.router).toEqual({ state: 'idle' })
+    expect(Array.isArray(snap.activeTickets)).toBe(true)
+    expect(Array.isArray(snap.pendingApprovals)).toBe(true)
+
+    // Emit a router session.state event after capturing `snap.cursor`
+    rt.bus.emit({ type: 'session.state', role: 'router', sessionId: 'ses_router', ticketId: null, state: 'running' })
+
+    // Reconnect with `lastEventId: snap.cursor` -> receives replayed router session.state + ready(replayed: true)
+    const abort1 = new AbortController()
+    const replayed: ClientEvent[] = []
+    for await (const e of client.events({ lastEventId: snap.cursor, signal: abort1.signal, reconnect: false })) {
+      replayed.push(e)
+      if (e.type === 'ready') abort1.abort()
+    }
+    expect(replayed).toEqual([
+      { type: 'session.state', role: 'router', sessionId: 'ses_router', ticketId: null, state: 'running' },
+      expect.objectContaining({ type: 'ready', bootId: snap.bootId, replayed: true }),
+    ])
+
+    // Reconnect with stale/wrong bootId cursor -> receives reset followed by ready(replayed: false)
+    const abort2 = new AbortController()
+    const resetEvents: ClientEvent[] = []
+    for await (const e of client.events({ lastEventId: 'deadbeef:1', signal: abort2.signal, reconnect: false })) {
+      resetEvents.push(e)
+      if (e.type === 'ready') abort2.abort()
+    }
+    expect(resetEvents[0]).toMatchObject({ type: 'reset', bootId: snap.bootId, reason: 'stale_cursor' })
+    expect(resetEvents[1]).toMatchObject({ type: 'ready', bootId: snap.bootId, replayed: false })
+  })
 })
