@@ -177,3 +177,84 @@ describe('workspace safety', () => {
     expect(env).toEqual({ PATH: '/bin', HOME: '/h', X: '1', NUONUO_WORKER: '1' })
   })
 })
+
+describe('PR 3: selectBatch, discardPendingWhere, and mid-step interrupt()', () => {
+  it('selectBatch dequeues priority items first while leaving unselected items pending for the next step/turn', async () => {
+    const batches: string[] = []
+    setup(opts => {
+      batches.push(lastUserText(opts).replace(/\n<now>.*<\/now>$/, ''))
+      return { text: 'ok' }
+    })
+    runtime.register(def({
+      selectBatch: items => {
+        const hi = items.filter(i => i.payload.priority === 'high')
+        return hi.length && hi.length < items.length ? hi : items
+      },
+    }))
+    const id = runtime.createSession('test', 'router')
+    store.atomic(() => {
+      runtime.push(id, { text: 'bg-report', priority: 'low' }, { wake: false })
+      runtime.push(id, { text: 'fg-owner', priority: 'high' }, { wake: false })
+      runtime.push(id, { text: 'bg-cron', priority: 'low' }, { wake: true })
+    })
+    await new Promise(r => setTimeout(r, 30)); await runtime.idle()
+    expect(batches).toEqual(['fg-owner', 'bg-report\nbg-cron'])
+    expect(runtime.pending(id)).toEqual([])
+  })
+
+  it('discardPendingWhere removes only matching items and keeps unrelated pending items intact', () => {
+    setup(() => ({ text: 'ok' }))
+    const id = runtime.createSession('test', 'router')
+    store.atomic(() => {
+      runtime.push(id, { text: 'main-1', cnv: 'cnv_main' }, { wake: false })
+      runtime.push(id, { text: 'side-1', cnv: 'cnv_side' }, { wake: false })
+      runtime.push(id, { text: 'main-2', cnv: 'cnv_main' }, { wake: false })
+    })
+    const dropped = runtime.discardPendingWhere(id, i => i.payload.cnv === 'cnv_side')
+    expect(dropped).toBe(1)
+    expect(runtime.pending(id).map(i => i.payload.text)).toEqual(['main-1', 'main-2'])
+  })
+
+  it('interrupt() aborts an in-flight tool step without closing tool-end, preserves pending inbox, and restarts with <interrupted_calls>', async () => {
+    const seen: string[] = []
+    let toolStarted!: () => void
+    const toolStartedP = new Promise<void>(r => { toolStarted = r })
+    let turnNum = 0
+    setup(opts => {
+      seen.push(lastUserText(opts))
+      turnNum++
+      if (turnNum === 1) return { calls: [{ name: 'slow_op', input: { target: 'old.txt' } }] }
+      return { text: 'adapted to amendment' }
+    })
+    runtime.register(def({
+      tools: ctx => ({
+        slow_op: tool({
+          inputSchema: z.object({ target: z.string() }),
+          execute: async () => {
+            toolStarted()
+            await new Promise<void>((resolve, reject) => {
+              const t = setTimeout(resolve, 10_000)
+              ctx.signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')) }, { once: true })
+            })
+            return 'deleted'
+          },
+        }),
+      }),
+    }))
+    const id = runtime.createSession('test', 'router')
+    store.atomic(() => runtime.push(id, { text: 'clean up old files' }))
+    await toolStartedP
+    expect(runtime.isRunning(id)).toBe(true)
+
+    store.atomic(() => runtime.push(id, { text: '先别删旧文件' }, { human: true }))
+    expect(runtime.interrupt(id)).toBe(true)
+
+    await new Promise(r => setTimeout(r, 40)); await runtime.idle()
+    expect(seen).toHaveLength(2)
+    expect(seen[1]).toContain('先别删旧文件')
+    expect(seen[1]).toContain('<interrupted_calls>')
+    expect(seen[1]).toContain('slow_op')
+    expect(seen[1]).toContain('old.txt')
+    expect(runtime.history(id).at(-1)).toMatchObject({ role: 'assistant' })
+  })
+})

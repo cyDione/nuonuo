@@ -1388,3 +1388,34 @@ describe('PR2: <bootId>:<seq> SSE EventHub, Last-Event-ID replay/reset, RBAC & G
     expect(resPostDenied.status).toBe(403)
   })
 })
+
+describe('PR3: surgical POST /v1/conversations/:id/stop isolation', () => {
+  it('stopping side conversation B drops only B items and preserves main conversation A queued router inbox items', async () => {
+    const mainCnv = rt.engine.mainConversation()
+    const { conversation: sideB } = await (await call('/v1/conversations', { method: 'POST', body: '{}' })).json() as any
+
+    // Push pending Router inbox items for both Main A and Side B without waking (no model configured in daemon test)
+    rt.engine.ensureThread(mainCnv)
+    rt.engine.ensureThread(sideB.id)
+    const now = Date.now()
+    rt.store.db.insert(schema.triggers).values([
+      { id: 'trg_main_keep', threadId: `webchat:${mainCnv}`, source: 'webchat', actor: 'owner', human: true, text: '主聊保留消息', at: now },
+      { id: 'trg_side_drop', threadId: `webchat:${sideB.id}`, source: 'webchat', actor: 'owner', human: true, text: '侧聊要停掉的消息', at: now + 1 },
+    ]).run()
+    rt.store.atomic(() => {
+      rt.agents.push('ses_router', { type: 'trigger', triggerId: 'trg_main_keep' }, { wake: false, human: true })
+      rt.agents.push('ses_router', { type: 'trigger', triggerId: 'trg_side_drop' }, { wake: false, human: true })
+    })
+
+    const res = await call(`/v1/conversations/${sideB.id}/stop`, { method: 'POST' })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as any
+    expect(body.ok).toBe(true)
+    expect(body.cancelledRouter).toBe(true)
+
+    // Side B's pending trigger was surgically discarded while Main A's trigger stays intact!
+    const remaining = rt.agents.pending('ses_router').map(i => i.payload.triggerId)
+    expect(remaining).toContain('trg_main_keep')
+    expect(remaining).not.toContain('trg_side_drop')
+  })
+})

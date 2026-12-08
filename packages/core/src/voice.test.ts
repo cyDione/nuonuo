@@ -2,6 +2,7 @@ import type { LanguageModelV4CallOptions } from '@ai-sdk/provider'
 import { AgentRuntime, Bus } from '@nuonuo/agent-runtime'
 import { generateOf, lastUserText, streamOf, systemText, type Scripted } from '@nuonuo/agent-runtime/src/testing'
 import { kvSet, newId, openStore, schema, type Store } from '@nuonuo/db'
+import { eq } from 'drizzle-orm'
 import { MemorySecrets, ModelHub } from '@nuonuo/models'
 import { MockLanguageModelV4 } from 'ai/test'
 import { mkdtempSync } from 'node:fs'
@@ -501,5 +502,214 @@ describe('Split-Phase VoiceRenderer unit suites', () => {
     expect(finalTurnUser).toContain('请紧承上方正在进行的真实对话上下文')
     expect(finalTurnUser).not.toContain('上方前几组对话仅为语气风格示范')
     expect(finalTurnUser).not.toContain('请仅针对下方主人的新消息直接回复')
+  })
+
+  it('PR 3: 1-hop 0ms fast bypass skips Voice LLM when natural tone shares Router model with clean short bubbles, and still runs Voice when tone/grudge/model/slang requires it', async () => {
+    store = openStore(':memory:')
+    savePersona(store, { name: '糯糯', personality: '温和自然' })
+    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, history: [], tone: { x: 0, y: 0 } })
+
+    let voiceCallCount = 0
+    const sharedModel = new MockLanguageModelV4({
+      doGenerate: async () => {
+        voiceCallCount++
+        return generateOf({ text: '走声带模型改写啦' })
+      },
+    })
+    const hub = new ModelHub(store, new MemorySecrets(), {
+      language: () => sharedModel,
+      embedding: () => { throw new Error('unused') },
+    })
+    const p = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+    // Router configured; Voice inherits exact same provider+model
+    hub.saveRole('router', { chain: [{ providerId: p.id, model: 'gpt-same' }] })
+
+    const bus = new Bus()
+    runtime = new AgentRuntime(store, hub, bus)
+    const engine = new Engine(store, runtime, bus, { home: mkdtempSync(join(tmpdir(), 'nn-voice-1hop-')) })
+    const cnv = engine.mainConversation()
+    const renderer = new VoiceRenderer(store, hub)
+
+    // 1. Natural tone + same model + clean short bubbles (<= 24 chars, within budget) -> 0ms bypass, 0 LLM calls
+    const fast = await renderer.render({
+      conversationId: cnv,
+      userText: '今天中午准备去吃碗牛肉面吧',
+      draftBubbles: ['牛肉面挺香的呀。', '多加点香菜！'],
+      isChatSource: true,
+    })
+    expect(fast.bypassed).toBe(true)
+    expect(fast.bubbles).toEqual(['牛肉面挺香的呀', '多加点香菜！'])
+    expect(voiceCallCount).toBe(0)
+
+    // 2. Forbidden slang in draft -> does NOT bypass, invokes Voice LLM
+    const withSlang = await renderer.render({
+      conversationId: cnv,
+      userText: '今天中午准备去吃碗牛肉面吧',
+      draftBubbles: ['好嘞，咋了'],
+      isChatSource: true,
+    })
+    expect(withSlang.bypassed).toBe(false)
+    expect(voiceCallCount).toBe(1)
+
+    // 3. Elevated grudge (>= 0.15) -> does NOT bypass
+    kvSet(store, 'plugin:mood:state:mood', { mood: -0.3, undertone: -0.2, grudge: 0.4, energy: 0.5, patience: 40, trust: 50, at: Date.now(), turns: 2, history: [], tone: { x: 0, y: 0 } })
+    const withGrudge = await renderer.render({
+      conversationId: cnv,
+      userText: '今天中午准备去吃碗牛肉面吧',
+      draftBubbles: ['去吃吧'],
+      isChatSource: true,
+    })
+    expect(withGrudge.bypassed).toBe(false)
+    expect(voiceCallCount).toBe(2)
+
+    // 4. Non-natural tone ('sharp') -> does NOT bypass
+    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, history: [], tone: { x: 0.85, y: -0.85 } })
+    const withSharp = await renderer.render({
+      conversationId: cnv,
+      userText: '今天中午准备去吃碗牛肉面吧',
+      draftBubbles: ['去吃吧'],
+      isChatSource: true,
+    })
+    expect(withSharp.bypassed).toBe(false)
+    expect(voiceCallCount).toBe(3)
+
+    // 5. Distinct Voice model even with natural tone -> does NOT bypass
+    kvSet(store, 'plugin:mood:state:mood', { mood: 0.2, undertone: 0.2, grudge: 0, energy: 0.6, patience: 70, trust: 75, at: Date.now(), turns: 1, history: [], tone: { x: 0, y: 0 } })
+    hub.saveRole('voice', { chain: [{ providerId: p.id, model: 'voice-distinct' }] })
+    const distinctModel = await renderer.render({
+      conversationId: cnv,
+      userText: '今天中午准备去吃碗牛肉面吧',
+      draftBubbles: ['牛肉面挺香的呀'],
+      isChatSource: true,
+    })
+    expect(distinctModel.bypassed).toBe(false)
+    expect(voiceCallCount).toBe(4)
+  })
+
+  it('PR 3: streaming multi-bubble pop-out persists Bubble #1 (message.created) before Bubble #2/#3 finish streaming, then appends via message.updated with locked Bubble #1', async () => {
+    store = openStore(':memory:')
+    savePersona(store, { name: '糯糯', personality: '温和自然' })
+    kvSet(store, 'plugin:mood:state:mood', { mood: 0.4, undertone: 0.3, grudge: 0, energy: 0.7, patience: 80, trust: 80, at: Date.now(), turns: 1, history: [], tone: { x: 0.7, y: 0.6 } })
+
+    let releaseRest!: () => void
+    const restGate = new Promise<void>(r => { releaseRest = r })
+    let streamMode: 'normal' | 'fail-after-first' = 'normal'
+
+    const routerModel = new MockLanguageModelV4({
+      doStream: async o => {
+        const last = lastUserText(o)
+        const cnv = /conversation_id="([a-z]+_[a-z0-9]+)"/.exec(last)?.[1]
+        return streamOf({
+          calls: [{
+            name: 'reply',
+            input: {
+              conversation_id: cnv,
+              bubbles: ['快去便利店躲雨，小心着凉。'],
+            },
+          }],
+        })
+      },
+      doGenerate: async o => generateOf({ text: systemText(o) }),
+    })
+
+    const voiceModel = new MockLanguageModelV4({
+      doStream: async () => {
+        const mode = streamMode
+        const stream = new ReadableStream({
+          async start(controller) {
+            controller.enqueue({ type: 'text-start', id: 'v1' })
+            controller.enqueue({ type: 'text-delta', id: 'v1', delta: '（叹气）真的吗。\n' })
+            await restGate
+            if (mode === 'fail-after-first') {
+              controller.enqueue({ type: 'error', error: new Error('stream dropped mid-flight') })
+              controller.close()
+              return
+            }
+            controller.enqueue({ type: 'text-delta', id: 'v1', delta: '快找个便利店先躲一躲\n' })
+            controller.enqueue({ type: 'text-delta', id: 'v1', delta: '万一淋感冒了我就要找你麻烦了。' })
+            controller.enqueue({ type: 'text-end', id: 'v1' })
+            controller.enqueue({
+              type: 'finish',
+              finishReason: { unified: 'stop', raw: undefined },
+              usage: {
+                inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+                outputTokens: { total: 20, text: 20, reasoning: 0 },
+              },
+            })
+            controller.close()
+          },
+        })
+        return { stream }
+      },
+    })
+
+    const hub = new ModelHub(store, new MemorySecrets(), {
+      language: (_p, _k, model) => (model === 'voice-stream' ? voiceModel : routerModel),
+      embedding: () => { throw new Error('unused') },
+    })
+    const p = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+    hub.saveRole('router', { chain: [{ providerId: p.id, model: 'router-fast' }] })
+    hub.saveRole('voice', { chain: [{ providerId: p.id, model: 'voice-stream' }] })
+
+    const bus = new Bus()
+    const busEvents: { type: string; messageId?: string }[] = []
+    let firstCreated!: () => void
+    const firstCreatedP = new Promise<void>(r => { firstCreated = r })
+    bus.on(e => {
+      if (e.type === 'message.created' || e.type === 'message.updated') {
+        const ev = e as unknown as { type: string; messageId: string }
+        const row = store.db.select().from(schema.messages).where(eq(schema.messages.id, ev.messageId)).get()
+        if (row?.role === 'assistant') {
+          busEvents.push({ type: ev.type, messageId: ev.messageId })
+          if (ev.type === 'message.created') firstCreated()
+        }
+      }
+    })
+
+    runtime = new AgentRuntime(store, hub, bus)
+    const engine = new Engine(store, runtime, bus, { home: mkdtempSync(join(tmpdir(), 'nn-voice-stream-')) })
+    registerAgents(store, runtime, engine)
+
+    const cnv = engine.mainConversation()
+    engine.receiveMessage(cnv, '刚出地铁站就开始下暴雨，还没带伞，服了')
+
+    // Wait for Bubble #1 to pop out BEFORE releasing Bubble #2 and #3!
+    await firstCreatedP
+    expect(busEvents).toHaveLength(1)
+    expect(busEvents[0]!.type).toBe('message.created')
+    const earlyId = busEvents[0]!.messageId!
+    const midRow = store.db.select().from(schema.messages).where(eq(schema.messages.id, earlyId)).get()!
+    expect(midRow.content).toBe('真的吗')
+
+    // Now release the rest of the stream
+    releaseRest()
+    for (let i = 0; i < 6; i++) { await new Promise(r => setTimeout(r, 30)); await runtime.idle() }
+
+    // Same message updated in-place with Bubble #1 locked and Bubble #2/#3 appended!
+    expect(busEvents).toEqual([
+      { type: 'message.created', messageId: earlyId },
+      { type: 'message.updated', messageId: earlyId },
+    ])
+    const finalRow = store.db.select().from(schema.messages).where(eq(schema.messages.id, earlyId)).get()!
+    expect((finalRow.meta as { bubbles?: string[] }).bubbles).toEqual([
+      '真的吗',
+      '快找个便利店先躲一躲',
+      '万一淋感冒了我就要找你麻烦了',
+    ])
+
+    // Also verify mid-stream failure AFTER Bubble #1 emitted keeps Bubble #1 cleanly without throwing or duplicating
+    streamMode = 'fail-after-first'
+    const renderer = new VoiceRenderer(store, hub)
+    const emitted: string[] = []
+    const partialRes = await renderer.render({
+      conversationId: cnv,
+      userText: '刚出地铁站就开始下暴雨，还没带伞，服了',
+      draftBubbles: ['快去便利店躲雨'],
+      isChatSource: true,
+      onFirstBubble: b => { emitted.push(b) },
+    })
+    expect(emitted).toEqual(['真的吗'])
+    expect(partialRes.bypassed).toBe(false)
+    expect(partialRes.bubbles).toEqual(['真的吗'])
   })
 })

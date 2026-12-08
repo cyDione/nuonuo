@@ -198,10 +198,10 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
   // ── Router ────────────────────────────────────────────────────────────────
   // Models sometimes answer in plain text, which nobody sees. A turn that had something to answer and ended with text but
   // no message gets one reminder carrying that text, so it is sent properly (or dropped) instead of lost.
-  const SPEAKING = new Set(['reply', 'message_owner', 'start_task', 'attach', 'ignore', 'stop_task'])
+  const SPEAKING = new Set(['reply', 'message_owner', 'start_task', 'attach', 'ignore', 'stop_task', 'start_silent_task', 'react'])
   const ANSWERABLE = new Set(['trigger', 'handback', 'report', 'approval', 'unsent'])
-  SPEAKING.add('start_silent_task')
   let spoke = false
+  let answeredOwner = false
   let answerable = false
   let reminded = false
   // The router is the single point every request passes (article §2.1), so a failed turn is retried with backoff, and
@@ -209,12 +209,36 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
   let failures = 0
   let unanswered: string[] = []
   const turnPluginSurfaces = new Map<string, NuonuoSurface>()
-  const TERMINAL_CHAT_TOOLS = new Set(['reply', 'mood_sync', 'react', 'remember', 'update_instructions', 'update_proactive'])
+  // Terminal router actions that can finish the turn in 1 step (update_my_settings intentionally excluded so step 2 replies in updated persona).
+  const TERMINAL_ROUTER_TOOLS = new Set([
+    'reply',
+    'message_owner',
+    'mood_sync',
+    'react',
+    'remember',
+    'update_instructions',
+    'update_proactive',
+    'start_task',
+    'start_silent_task',
+    'attach',
+    'stop_task',
+    'note_task',
+    'ignore',
+  ])
   const router: AgentDefinition = {
     role: 'router',
     pool: 'router',
     maxSteps: 30,
     system: () => `${ROUTER_PROMPT}${ext.routerPrompt ? `\n\n${ext.routerPrompt()}` : ''}${ext.sharedPrompt ? `\n\n${ext.sharedPrompt('router')}` : ''}\n\nToday: ${today()}`,
+    selectBatch: items => {
+      const isForeground = (i: InboxItem) =>
+        (i.payload.type === 'trigger' && engine.isForegroundOwnerChat(String(i.payload.triggerId))) ||
+        i.payload.type === 'regenerate' ||
+        (i.payload.type === 'recalled' && Boolean(i.payload.conversationId))
+      if (!items.some(isForeground)) return items
+      const selected = items.filter(i => isForeground(i) || i.payload.type === 'unsent' || i.payload.type === 'retry')
+      return selected.length < items.length ? selected : items
+    },
     afterStep: (_session, info) => {
       if (info.finishReason !== 'tool-calls') return
       const calls: { name: string }[] = []
@@ -239,13 +263,17 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         }
       }
       if (!calls.length || calls.length !== results.length) return
-      if (!calls.every(c => TERMINAL_CHAT_TOOLS.has(c.name))) return
+      if (!calls.every(c => TERMINAL_ROUTER_TOOLS.has(c.name))) return
       if (!results.every(r => r.ok)) return
-      const deliveredTexts = results.filter(r => r.name === 'reply' && r.delivered).map(r => r.delivered!)
-      if (!deliveredTexts.length) return
-      return { stop: true, assistantText: deliveredTexts.join('\n') }
+      if (answerable && !answeredOwner) return
+      const deliveredTexts = results
+        .filter(r => (r.name === 'reply' || r.name === 'message_owner' || r.name === 'start_task') && r.delivered)
+        .map(r => r.delivered!)
+      return { stop: true, assistantText: deliveredTexts.length ? deliveredTexts.join('\n') : '' }
     },
     formatInbox: async items => {
+      const cnvIds = items.map(i => engine.inboxItemConversation(i.payload)).filter((c): c is string => Boolean(c))
+      engine.addActiveRouterConversations(cnvIds)
       const routerContext = routerContextOf(engine)
       if (items.some(i => ANSWERABLE.has(i.payload.type) && (i.payload.type !== 'report' || ['ready', 'blocked', 'failed'].includes(i.payload.status) || i.payload.humanAction))) answerable = true
       // What the router may remember directly depends on whose words this batch carries, decided here in code.
@@ -269,10 +297,12 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       return `${body}${await recallFor(requests)}`
     },
     onTurnEnd: (_session, info) => {
+      engine.clearActiveRouterConversations()
       turnPluginSurfaces.clear()
       if (!info.cancelled) { failures = 0; unanswered = [] }
       const remind = answerable && !spoke && !reminded && !info.cancelled && info.lastText.trim().length > 0
       spoke = false
+      answeredOwner = false
       answerable = false
       reminded = remind
       if (remind) store.atomic(() => runtime.push(ROUTER_SESSION, { type: 'unsent', text: clip(info.lastText.trim(), 3_000) }))
@@ -330,6 +360,8 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             })
           let finalText = bodyText
           let finalBubbles = forceSingleBubble ? undefined : cleanedBubbles
+          let earlyMessageId: string | undefined
+          const canStreamFirstBubble = isChat && source === 'webchat' && !detailed && !forceSingleBubble && !surface_brief && !surface_id
           if (isChat && !detailed && bodyText) {
             const rendered = await voiceRenderer.render({
               conversationId,
@@ -339,6 +371,20 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
               ticketId: ticket_id,
               isChatSource: isChat,
               detailed,
+              ...(canStreamFirstBubble ? {
+                onFirstBubble: (firstBubble: string) => {
+                  earlyMessageId = engine.reply({
+                    conversationId,
+                    text: firstBubble,
+                    bubbles: [firstBubble],
+                    ...(files?.length ? { files } : {}),
+                    callId: toolCallId,
+                    ...(ticket_id ? { ticketId: ticket_id } : {}),
+                    ...(reply_to ? { replyTo: reply_to } : {}),
+                    ...(open || card ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}) } } : {}),
+                  })
+                },
+              } : {}),
             })
             if (!forceSingleBubble && !rendered.bypassed && rendered.bubbles.length) {
               finalBubbles = rendered.bubbles
@@ -348,12 +394,20 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           if (forceSingleBubble) {
             finalBubbles = undefined
           }
-          let surface: NuonuoSurface | undefined = surface_id ? turnPluginSurfaces.get(surface_id) : undefined
-          if (!surface && surface_brief) {
-            surface = await synthesizeSurface((runtime as any).hub, 'router', surface_brief, { ref: conversationId })
+          let messageId: string
+          if (earlyMessageId) {
+            if (finalBubbles && finalBubbles.length > 1) {
+              engine.updateReplyBubbles(earlyMessageId, finalBubbles)
+            }
+            messageId = earlyMessageId
+          } else {
+            let surface: NuonuoSurface | undefined = surface_id ? turnPluginSurfaces.get(surface_id) : undefined
+            if (!surface && surface_brief) {
+              surface = await synthesizeSurface((runtime as any).hub, 'router', surface_brief, { ref: conversationId })
+            }
+            messageId = engine.reply({ conversationId, text: finalText, ...(finalBubbles ? { bubbles: finalBubbles } : {}), ...(files?.length ? { files } : {}), callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}), ...(reply_to ? { replyTo: reply_to } : {}),
+              ...(open || card || surface ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(surface ? { surface } : {}) } } : {}) })
           }
-          const messageId = engine.reply({ conversationId, text: finalText, ...(finalBubbles ? { bubbles: finalBubbles } : {}), ...(files?.length ? { files } : {}), callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}), ...(reply_to ? { replyTo: reply_to } : {}),
-            ...(open || card || surface ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(surface ? { surface } : {}) } } : {}) })
           const savedRow = store.db.select().from(schema.messages).where(eq(schema.messages.id, messageId)).get()
           const sentAttachments = ((savedRow?.meta as { attachments?: { id: string; name: string }[] } | undefined)?.attachments ?? []).map(a => ({ id: a.id, name: a.name }))
           return {
@@ -396,7 +450,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         inputSchema: z.object({ text: z.string().min(1), ticket_id: z.string().optional().describe('The work it is about') }),
         execute: async ({ text, ticket_id }, { toolCallId }) => {
           if (chatLength(text) > CHAT_LIMIT) return { ok: false, error: `Not sent: chat messages must stay under ${CHAT_LIMIT} words.` }
-          return { ok: true, message_id: engine.reply({ conversationId: engine.mainConversation(), text, callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}) }) }
+          return { ok: true, message_id: engine.reply({ conversationId: engine.mainConversation(), text, callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}) }), delivered: text.trim() }
         },
       }),
       start_task: tool({
@@ -415,13 +469,22 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           const ticket = engine.startTask({ ...(input.conversation_id ? { conversationId: input.conversation_id } : {}), triggerIds: input.trigger_ids, title: input.title, callId: toolCallId,
             ...(input.name ? { name: input.name } : {}), ...(input.ack ? { ack: input.ack } : {}), ...(input.note ? { note: input.note } : {}),
             ...(input.directory ? { directory: input.directory } : {}), ...(input.project ? { project: input.project } : {}) })
-          return { ok: true, ticket_id: ticket.id, directory: ticket.directory }
+          const ackText = input.ack?.trim()
+          return { ok: true, ticket_id: ticket.id, directory: ticket.directory, ...(ackText ? { delivered: ackText } : {}) }
         },
       }),
       attach: tool({
         description: 'Route an owner message to an existing task it explicitly refers to. An ended task resumes.',
-        inputSchema: z.object({ ticket_id: z.string(), trigger_id: z.string(), note: z.string().max(200).optional() }),
-        execute: async ({ ticket_id, trigger_id, note }) => { engine.attach({ ticketId: ticket_id, triggerId: trigger_id, ...(note ? { note } : {}) }); return { ok: true } },
+        inputSchema: z.object({
+          ticket_id: z.string(),
+          trigger_id: z.string(),
+          note: z.string().max(200).optional(),
+          interrupt: z.boolean().optional().describe('Set true when the owner is telling an ongoing task to immediately stop/avoid an action or change direction right now (e.g. "先别删旧文件", "停一下换个方案"), preempting its current step without killing the task'),
+        }),
+        execute: async ({ ticket_id, trigger_id, note, interrupt }) => {
+          engine.attach({ ticketId: ticket_id, triggerId: trigger_id, ...(note ? { note } : {}), ...(interrupt ? { interrupt: true } : {}) })
+          return { ok: true }
+        },
       }),
       stop_task: tool({
         description: 'Stop a task. Only when the owner asks.',
@@ -444,6 +507,8 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       ...recallTool(runtime),
     }),
     onTurnError: (_s, error) => {
+      engine.clearActiveRouterConversations()
+      turnPluginSurfaces.clear()
       const message = error instanceof Error ? error.message : String(error)
       console.error('[router] turn failed:', message)
       failures++
@@ -455,6 +520,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         return
       }
       spoke = false
+      answeredOwner = false
       answerable = false
       const conversations = new Set(unanswered.filter(id => engine.isOwnerChat(id)).map(id => store.db.select({ threadId: schema.triggers.threadId }).from(schema.triggers).where(eq(schema.triggers.id, id)).get())
         .map(t => t && engine.conversationOfThread(t.threadId)).filter((c): c is string => Boolean(c)))
@@ -473,7 +539,19 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       const run = t.execute
       t.execute = async (input: any, options: any) => {
         const result = await run(input, options)
-        if (!(result && typeof result === 'object' && (result as { ok?: boolean }).ok === false)) spoke = true
+        if (!(result && typeof result === 'object' && (result as { ok?: boolean }).ok === false)) {
+          spoke = true
+          if (
+            name === 'reply' ||
+            name === 'message_owner' ||
+            name === 'react' ||
+            name === 'ignore' ||
+            name === 'start_silent_task' ||
+            (name === 'start_task' && typeof input?.ack === 'string' && input.ack.trim().length > 0)
+          ) {
+            answeredOwner = true
+          }
+        }
         return result
       }
     }

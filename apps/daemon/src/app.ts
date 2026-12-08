@@ -438,15 +438,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     if (!conv) throw new HttpError(404, 'missing', 'no such conversation')
     const principal = c.get('principal')
     if (!hasScope(principal.scopes, 'admin') && conv.source === 'watchdog') throw new HttpError(404, 'missing', 'no such conversation')
-    const stoppedTickets: string[] = []
-    for (const t of rt.engine.tickets({ threadId: rt.engine.threadOf(id), open: true })) {
-      rt.engine.stopTask(t.id, 'person', '主人在界面上停止')
-      stoppedTickets.push(t.id)
-    }
-    const routerWasActive = rt.agents.isRunning(ROUTER_SESSION) || rt.agents.pending(ROUTER_SESSION).length > 0
-    const dropped = rt.agents.discardPending(ROUTER_SESSION)
-    if (routerWasActive || dropped > 0) rt.agents.cancel(ROUTER_SESSION)
-    const cancelledRouter = routerWasActive || dropped > 0
+    const { stoppedTickets, cancelledRouter } = rt.engine.stopConversation(id, '主人在界面上停止')
     return c.json({ ok: true, stoppedTickets, cancelledRouter })
   })
   api.get('/conversations/:id/messages', c => {

@@ -11,7 +11,7 @@
 import { newId, schema, type Store } from '@nuonuo/db'
 import { describeError, type ModelHub, type RoleId } from '@nuonuo/models'
 import { generateText, stepCountIs, streamText, type ModelMessage, type ToolSet } from 'ai'
-import { and, asc, eq, gt, isNull, sql } from 'drizzle-orm'
+import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm'
 import { Blobs } from './blobs'
 import type { Bus, SessionState, StreamPart } from './bus'
 import { Jobs, type JobResult } from './jobs'
@@ -45,6 +45,8 @@ export interface AgentDefinition {
   /** System prompt, rebuilt for every step so settings and live state are current. */
   system(session: SessionRecord): string
   tools(ctx: TurnContext): ToolSet
+  /** Optional selector picking which pending inbox items enter the next step (unselected items remain pending). */
+  selectBatch?(items: InboxItem[], session: SessionRecord): InboxItem[]
   /** Renders drained inbox items as the text of one user message. */
   formatInbox(items: InboxItem[], session: SessionRecord): string | Promise<string>
   /** Workers queue behind `maxWorkers`; the router never waits for a slot. */
@@ -171,7 +173,28 @@ export class AgentRuntime {
       .where(and(eq(schema.sessionInbox.sessionId, sessionId), isNull(schema.sessionInbox.takenAt))).run().changes
   }
 
+  /** Drops only pending inbox items matching `predicate`, leaving other queued items untouched. */
+  discardPendingWhere(sessionId: string, predicate: (item: InboxItem) => boolean): number {
+    const ids = this.pending(sessionId).filter(predicate).map(item => item.id)
+    if (!ids.length) return 0
+    return this.store.db.update(schema.sessionInbox).set({ takenAt: -1 })
+      .where(and(eq(schema.sessionInbox.sessionId, sessionId), isNull(schema.sessionInbox.takenAt), inArray(schema.sessionInbox.id, ids))).run().changes
+  }
+
   isRunning(sessionId: string): boolean { return this.running.has(sessionId) }
+
+  /**
+   * Preempts an active turn mid-step without discarding its pending inbox items.
+   * Once the aborted turn exits its `finally` block, the runtime immediately wakes the session
+   * for a fresh turn that consumes pending inputs alongside any `<interrupted_calls>` markers.
+   */
+  interrupt(sessionId: string): boolean {
+    const ctrl = this.running.get(sessionId)
+    if (!ctrl) return false
+    this.jobs.stopAll(sessionId)
+    ctrl.abort(new Error('interrupted by owner amendment'))
+    return true
+  }
 
   /** Aborts the session's current turn, if any; background jobs are stopped too. */
   cancel(sessionId: string): void {
@@ -180,15 +203,18 @@ export class AgentRuntime {
     this.jobs.stopAll(sessionId)
   }
 
+  private hasWakingPending(sessionId: string): boolean {
+    return this.store.db.select({ n: sql<number>`count(*)` }).from(schema.sessionInbox)
+      .where(and(eq(schema.sessionInbox.sessionId, sessionId), isNull(schema.sessionInbox.takenAt), eq(schema.sessionInbox.wake, true))).get()!.n > 0
+  }
+
   wake(sessionId: string, human = false): void {
     if (this.stopped || this.running.has(sessionId) || this.queue.some(q => q.sessionId === sessionId)) return
     const session = this.session(sessionId)
     if (!session) return
     const def = this.defs.get(session.role)
     if (!def) return
-    const hasWakingInput = this.store.db.select({ n: sql<number>`count(*)` }).from(schema.sessionInbox)
-      .where(and(eq(schema.sessionInbox.sessionId, sessionId), isNull(schema.sessionInbox.takenAt), eq(schema.sessionInbox.wake, true))).get()!.n > 0
-    if (!hasWakingInput) return
+    if (!this.hasWakingPending(sessionId)) return
     if (def.pool === 'router' || this.workerTurns < this.options.maxWorkers || (human && this.workerTurns < this.options.maxWorkers + 1)) {
       void this.runTurn(session, def)
     } else {
@@ -301,15 +327,17 @@ export class AgentRuntime {
         if (controller.signal.aborted) break
         const items = this.pending(session.id)
         if (items.length) {
+          const picked = def.selectBatch ? def.selectBatch(items, session) : items
+          const selected = picked.length ? picked : items
           // Rendered first, then taken and written to the history in one transaction: an input is either still in the
           // inbox or in the history, never lost between them (a crash, or a render that throws, leaves it queued).
           const interrupted = steps === 0 ? this.interruptedCalls(session.id) : []
-          const body = await def.formatInbox(items, session)
+          const body = await def.formatInbox(selected, session)
           // The current time rides on the new input, not the system prompt: a clock in the system prompt changes the
           // prompt prefix on every step and defeats the provider's prompt cache.
           const content = `${body}${interrupted.length ? `\n\n${renderInterrupted(interrupted)}` : ''}\n<now>${new Date().toString()}</now>`
           this.store.atomic(() => {
-            this.markTaken(session.id, items.at(-1)!.id)
+            this.markTakenIds(session.id, selected.map(i => i.id))
             this.appendEvent(session.id, 'message', { role: 'user', content })
           })
           this.emit(session, { type: 'session.message' })
@@ -327,11 +355,10 @@ export class AgentRuntime {
             this.appendEvent(session.id, 'message', { role: 'assistant', content: [{ type: 'text', text: closing }] })
             this.emit(session, { type: 'session.message' })
           }
-          if (this.pending(session.id).length > 0 && !controller.signal.aborted) continue
           break
         }
         if (step.finishReason === 'tool-calls' && !controller.signal.aborted) continue
-        if (this.pending(session.id).length > 0 && !controller.signal.aborted) continue
+        if (this.hasWakingPending(session.id) && !controller.signal.aborted) continue
         break
       }
       const cancelled = controller.signal.aborted
@@ -357,7 +384,8 @@ export class AgentRuntime {
       // waits, longer each time, so an input that keeps failing (a render that throws) cannot spin.
       const failures = failed ? (this.failures.get(session.id) ?? 0) + 1 : 0
       if (failures) this.failures.set(session.id, failures); else this.failures.delete(session.id)
-      if (!this.stopped && !failed) this.wake(session.id)
+      const hasHuman = !this.stopped && !failed && this.pending(session.id).some(i => i.human)
+      if (!this.stopped && !failed) this.wake(session.id, hasHuman)
       else if (!this.stopped) setTimeout(() => this.wake(session.id), Math.min(5_000 * 2 ** (failures - 1), 300_000)).unref?.()
       if (this.running.size === 0 && this.queue.length === 0) for (const resolve of this.idleWaiters.splice(0)) resolve()
     }
@@ -392,7 +420,7 @@ export class AgentRuntime {
       idle = setTimeout(() => { timedOut = true; stepAbort.abort(new StepTimeoutError(this.options.stepIdleMs)) }, this.options.stepIdleMs)
     }
     const ctx: TurnContext = { session, signal, runtime: this }
-    const tools = this.trackTools(session.id, def.tools(ctx), {
+    const tools = this.trackTools(session.id, def.tools(ctx), stepAbort.signal, {
       start: () => { toolsRunning++; toolsStarted++; clearTimeout(idle) },
       end: () => { toolsRunning--; arm() },
     })
@@ -413,7 +441,7 @@ export class AgentRuntime {
    * only when the step finishes, so after a crash these markers are the only record that a call (a command, a post)
    * already happened; the next input says so, and the agent checks instead of doing it twice.
    */
-  private trackTools(sessionId: string, tools: ToolSet, hooks: { start: () => void; end: () => void }): ToolSet {
+  private trackTools(sessionId: string, tools: ToolSet, signal: AbortSignal, hooks: { start: () => void; end: () => void }): ToolSet {
     const out: ToolSet = {}
     for (const [name, t] of Object.entries(tools)) {
       const run = t.execute
@@ -424,7 +452,9 @@ export class AgentRuntime {
           hooks.start()
           try { return await run(input, options) } finally {
             hooks.end()
-            this.appendEvent(sessionId, 'marker', { type: 'tool-end', start: marker })
+            if (!signal.aborted) {
+              this.appendEvent(sessionId, 'marker', { type: 'tool-end', start: marker })
+            }
           }
         },
       } as typeof t
@@ -464,6 +494,7 @@ export class AgentRuntime {
       if (part.type === 'text-delta') text += part.text
       if (part.type === 'error') streamError = part.error
     }
+    if (signal.aborted) throw signal.reason ?? new Error('aborted')
     if (streamError) throw streamError
     const messages = await result.responseMessages
     this.store.atomic(() => { for (const m of messages) this.appendEvent(session.id, 'message', m) })
@@ -494,10 +525,11 @@ export class AgentRuntime {
     return true
   }
 
-  /** Marks the session's inbox items up to `lastId` as taken (items discarded meanwhile stay discarded). */
-  private markTaken(sessionId: string, lastId: number): void {
+  /** Marks only the selected inbox item IDs as taken (unselected items remain pending for subsequent turns). */
+  private markTakenIds(sessionId: string, ids: number[]): void {
+    if (!ids.length) return
     this.store.db.update(schema.sessionInbox).set({ takenAt: Date.now() })
-      .where(and(eq(schema.sessionInbox.sessionId, sessionId), isNull(schema.sessionInbox.takenAt), sql`${schema.sessionInbox.id} <= ${lastId}`)).run()
+      .where(and(eq(schema.sessionInbox.sessionId, sessionId), isNull(schema.sessionInbox.takenAt), inArray(schema.sessionInbox.id, ids))).run()
   }
 
   /** When the session last recorded anything (a message or a marker); undefined for a new session. */

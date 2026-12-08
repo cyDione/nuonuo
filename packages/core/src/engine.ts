@@ -148,11 +148,25 @@ type Row = typeof schema.tickets.$inferSelect
 export class Engine {
   private now: () => number
   private lastStamp = 0
+  /** Conversations currently being processed by the active Router turn, for surgical per-conversation stop. */
+  private activeRouterConversations = new Set<string>()
   /** Strictly increasing timestamps for timeline rows, so an ack, its task card and a fast reply never tie. */
   private stamp(): number { this.lastStamp = Math.max(this.now(), this.lastStamp + 1); return this.lastStamp }
 
   constructor(private store: Store, private runtime: AgentRuntime, private bus: Bus, private opts: EngineOptions) {
     this.now = opts.now ?? Date.now
+  }
+
+  addActiveRouterConversations(ids: Iterable<string>): void {
+    for (const id of ids) if (id) this.activeRouterConversations.add(id)
+  }
+
+  clearActiveRouterConversations(): void {
+    this.activeRouterConversations.clear()
+  }
+
+  isRouterServingConversation(conversationId: string): boolean {
+    return this.activeRouterConversations.has(conversationId)
   }
 
   /** The assistant's tapback on the owner's message (👌 😂 ❤️ …), shown on the bubble's corner. */
@@ -240,6 +254,54 @@ export class Engine {
     if (!t || !t.human) return false
     if (t.source === 'webchat' || t.source === 'cron') return t.actor === 'owner'
     return Boolean(this.opts.sources?.isChannel?.(t.source)) && this.allowed(t.source, t.actor)
+  }
+
+  /** Whether a trigger is a live foreground owner chat message (excludes scheduled `cron` routines). */
+  isForegroundOwnerChat(triggerId: string): boolean {
+    const t = this.store.db.select().from(schema.triggers).where(eq(schema.triggers.id, triggerId)).get()
+    if (!t || !t.human || t.source === 'cron') return false
+    if (t.source === 'webchat') return t.actor === 'owner'
+    return Boolean(this.opts.sources?.isChannel?.(t.source)) && this.allowed(t.source, t.actor)
+  }
+
+  /** Resolves which conversation a Router inbox payload belongs to, without creating mirror rows. */
+  inboxItemConversation(payload: unknown): string | undefined {
+    if (!payload || typeof payload !== 'object') return undefined
+    const p = payload as Record<string, unknown>
+    if (typeof p.conversationId === 'string' && p.conversationId) return p.conversationId
+    if (typeof p.triggerId === 'string' && p.triggerId) {
+      const trig = this.store.db.select({ threadId: schema.triggers.threadId }).from(schema.triggers).where(eq(schema.triggers.id, p.triggerId)).get()
+      if (trig) return this.conversationOfThread(trig.threadId)
+    }
+    if (typeof p.ticketId === 'string' && p.ticketId) {
+      const ticket = this.store.db.select().from(schema.tickets).where(eq(schema.tickets.id, p.ticketId)).get()
+      if (ticket) {
+        if ((ticket.mandate as { strength?: string } | null)?.strength === 'proactive') return this.mainConversation()
+        return this.conversationOfThread(ticket.threadId)
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Surgically stops a single conversation: stops its open tasks, drops only its queued Router inbox items,
+   * and interrupts the active Router turn only if that turn is currently serving this conversation.
+   */
+  stopConversation(conversationId: string, reason = '主人停止了对话'): { stoppedTickets: string[]; cancelledRouter: boolean } {
+    const stoppedTickets: string[] = []
+    for (const t of this.tickets({ threadId: this.threadOf(conversationId), open: true })) {
+      this.stopTask(t.id, 'person', reason)
+      stoppedTickets.push(t.id)
+    }
+    const dropped = this.runtime.discardPendingWhere(
+      ROUTER_SESSION,
+      item => this.inboxItemConversation(item.payload) === conversationId,
+    )
+    let interrupted = false
+    if (this.runtime.isRunning(ROUTER_SESSION) && this.activeRouterConversations.has(conversationId)) {
+      interrupted = this.runtime.interrupt(ROUTER_SESSION)
+    }
+    return { stoppedTickets, cancelledRouter: interrupted || dropped > 0 }
   }
 
   /** The web, routines, the watchdog and chat apps (Telegram, Feishu, Discord…): short replies, the owner's own words. */
@@ -623,6 +685,25 @@ export class Engine {
     return id
   }
 
+  /** Updates an already-emitted assistant reply with the full bubble list after streaming Voice finishes Bubble #2/#3. */
+  updateReplyBubbles(messageId: string, bubbles: string[]): void {
+    const cleaned = cleanSpokenBubbles(bubbles)
+    if (!cleaned.length) return
+    const row = this.store.db.select().from(schema.messages).where(eq(schema.messages.id, messageId)).get()
+    if (!row || row.role !== 'assistant') return
+    const content = cleaned.join('\n')
+    const oldMeta = (row.meta ?? {}) as Record<string, unknown>
+    const nextMeta: Record<string, unknown> = { ...oldMeta }
+    if (cleaned.length > 1) nextMeta.bubbles = cleaned
+    else delete nextMeta.bubbles
+    const at = this.stamp()
+    this.store.atomic(() => {
+      this.store.db.update(schema.messages).set({ content, meta: nextMeta }).where(eq(schema.messages.id, messageId)).run()
+      this.store.db.update(schema.conversations).set({ updatedAt: at }).where(eq(schema.conversations.id, row.conversationId)).run()
+    })
+    this.bus.emit({ type: 'message.updated', conversationId: row.conversationId, messageId })
+  }
+
   /**
    * Atomically resolves an interactive Surface once (`pending` -> `submitted`), freezes its snapshot across all
    * clients over SSE, and routes the structured values straight to the waiting Worker (if bound to a ticket) or Router.
@@ -911,11 +992,15 @@ export class Engine {
   }
 
   /** Routes a message to a task it explicitly refers to; an ended task resumes unless the owner stopped it. */
-  attach(input: { ticketId: string; triggerId: string; note?: string }): void {
+  attach(input: { ticketId: string; triggerId: string; note?: string; interrupt?: boolean }): void {
     const ticket = this.ticket(input.ticketId)
     if (ticket.ended?.by === 'person') throw new DomainError('conflict', '这个任务已被主人停止，不能再附加；请用 start_task 开新任务')
     const trigger = this.store.db.select().from(schema.triggers).where(eq(schema.triggers.id, input.triggerId)).get()
     if (!trigger) throw new DomainError('missing', `没有 ${input.triggerId}`)
+    const wasRunning = !ticket.ended && this.runtime.isRunning(ticket.sessionId)
+    const runningSubs = input.interrupt && !ticket.ended
+      ? this.runtime.children(ticket.sessionId).filter(sub => this.runtime.isRunning(sub))
+      : []
     this.store.atomic(() => {
       if (trigger.threadId !== ticket.threadId) {
         this.store.db.insert(schema.subscriptions).values({ ticketId: ticket.id, threadId: trigger.threadId, kind: 'attached', createdAt: this.now() }).onConflictDoNothing().run()
@@ -923,6 +1008,10 @@ export class Engine {
       this.deliver(ticket, input.triggerId, trigger.human, input.note)
       this.setDisposition(input.triggerId, { attachedTo: ticket.id })
     })
+    if (input.interrupt && !ticket.ended) {
+      for (const sub of runningSubs) this.runtime.interrupt(sub)
+      if (wasRunning) this.runtime.interrupt(ticket.sessionId)
+    }
     this.changed(ticket.id)
   }
 

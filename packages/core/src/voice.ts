@@ -5,7 +5,7 @@
  */
 import { kvGet, schema, type Store } from '@nuonuo/db'
 import type { ModelHub } from '@nuonuo/models'
-import { generateText, type ModelMessage } from 'ai'
+import { generateText, streamText, type ModelMessage } from 'ai'
 import { desc, eq } from 'drizzle-orm'
 import { cleanSpokenBubbles } from './engine'
 import { persona } from './persona'
@@ -56,6 +56,7 @@ export interface VoiceRenderInput {
   detailed?: boolean | undefined
   toneOverride?: Partial<VoiceTone> | undefined
   timeoutMs?: number | undefined
+  onFirstBubble?: ((firstBubble: string) => void | Promise<void>) | undefined
 }
 
 export const VOICE_DEFAULT_TEMPERATURE = 0.88
@@ -1346,16 +1347,66 @@ export class VoiceRenderer {
 
     const { textWithoutCode, codeBlocks } = extractCodeBlocks(draftJoined)
     const anchors = extractTechnicalAnchors(textWithoutCode, userText)
-    const { historyMessages, recentAssistantTexts } = this.recentHistoryMessages(input.conversationId, userText)
-    const usedOpeners = extractRecentOpeners(recentAssistantTexts)
-    const fewShotMessages = buildVoiceFewShotMessages(snapshot.tone, recentAssistantTexts, 5)
-    const system = buildVoiceSystemPrompt(this.store, snapshot)
     const budget = computeBubbleBudget({
       userText,
       draftTextWithoutCode: textWithoutCode,
       anchorsCount: anchors.length,
       codeBlocksCount: codeBlocks.length,
     })
+
+    // 1-Hop Fast Bypass: when tone is neutral natural (no active stance/grudge), voice inherits/shares the exact
+    // same model as router, and router already provided 1..3 clean short spoken bubbles, return them in 0ms.
+    const resolvedRouter = hub.resolve('router')
+    const voicePrimary = resolvedVoice.config.chain[0]
+    const routerPrimary = resolvedRouter?.config.chain[0]
+    const sameModelAsRouter = Boolean(
+      voicePrimary &&
+      routerPrimary &&
+      voicePrimary.providerId === routerPrimary.providerId &&
+      voicePrimary.model === routerPrimary.model,
+    )
+    if (
+      sameModelAsRouter &&
+      snapshot.toneId === 'natural' &&
+      !snapshot.stance &&
+      snapshot.grudge < 0.15 &&
+      codeBlocks.length === 0 &&
+      input.draftBubbles &&
+      input.draftBubbles.length >= 1 &&
+      input.draftBubbles.length <= 3
+    ) {
+      const directClean = cleanSpokenBubbles(input.draftBubbles)
+      const allValidShort =
+        directClean.length >= 1 &&
+        directClean.length <= Math.min(3, budget.maxSpokenBubbles) &&
+        directClean.every(
+          b =>
+            Array.from(b).length <= 24 &&
+            !b.includes('\n') &&
+            !b.includes('```') &&
+            !LIST_PREFIX_RE.test(b) &&
+            !/^\s*#{1,6}\s/.test(b) &&
+            !FORBIDDEN_SLANG_RE.test(b) &&
+            !STANDBY_TAIL_BUBBLE_RE.test(b) &&
+            !QUOTE_DISSECT_BUBBLE_RE.test(b) &&
+            b.match(EMOJI_STRIP_RE) === null &&
+            b.match(STAGE_PAREN_ANY_RE) === null &&
+            b.match(STAGE_ASTERISK_ANY_RE) === null,
+        )
+      if (allValidShort) {
+        return {
+          bubbles: directClean,
+          text: directClean.join('\n'),
+          bypassed: true,
+          latencyMs: Date.now() - started,
+        }
+      }
+    }
+
+    const { historyMessages, recentAssistantTexts } = this.recentHistoryMessages(input.conversationId, userText)
+    const usedOpeners = extractRecentOpeners(recentAssistantTexts)
+    const fewShotMessages = buildVoiceFewShotMessages(snapshot.tone, recentAssistantTexts, 5)
+    const system = buildVoiceSystemPrompt(this.store, snapshot)
 
     const framedHistory: ModelMessage[] = historyMessages.length
       ? [
@@ -1389,31 +1440,43 @@ export class VoiceRenderer {
     const maxOutputTokens = resolvedVoice.config.maxOutputTokens ?? 320
     const timeoutMs = input.timeoutMs ?? VOICE_DEFAULT_TIMEOUT_MS
 
-    try {
-      const result = await generateText({
-        model: hub.model('voice', { intent: 'voice', ref: input.conversationId }),
-        system,
-        messages,
-        temperature,
-        maxOutputTokens,
-        maxRetries: 0,
-        abortSignal: AbortSignal.timeout(timeoutMs),
-      })
-
-      const rawOut = String(result.text ?? '').trim()
+    let emittedFirst: string | undefined
+    const finalize = (rawOut: string): { bubbles: string[]; text: string; bypassed: boolean; latencyMs: number } => {
       // Guard against empty mock outputs or generic autoTitle mock outputs ('问候') in unit tests
       if (!rawOut || (rawOut === '问候' && !draftJoined.includes('问候'))) {
+        if (emittedFirst) {
+          return { bubbles: [emittedFirst], text: emittedFirst, bypassed: false, latencyMs: Date.now() - started }
+        }
         return { bubbles: fallbackBubbles, text: fallbackBubbles.join('\n'), bypassed: true, latencyMs: Date.now() - started }
       }
 
-      const bubbles = sanitizeVoiceBubbles(rawOut, fallbackBubbles, codeBlocks, anchors, budget.maxSpokenBubbles)
+      let bubbles = sanitizeVoiceBubbles(rawOut, fallbackBubbles, codeBlocks, anchors, budget.maxSpokenBubbles)
+      if (emittedFirst) {
+        const tail = bubbles[0] === emittedFirst
+          ? bubbles.slice(1)
+          : bubbles.filter(b => b !== emittedFirst).slice(0, Math.max(0, budget.maxSpokenBubbles - 1))
+        bubbles = [emittedFirst, ...tail]
+        if (anchors.length > 0) {
+          const joinedLower = bubbles.join('\n').toLowerCase()
+          const missing = anchors.filter(a => !joinedLower.includes(a.toLowerCase()))
+          if (missing.length > 0) {
+            if (bubbles.length >= 2) {
+              bubbles[bubbles.length - 1] = `${bubbles[bubbles.length - 1]}（${missing.join(' / ')}）`
+            } else {
+              bubbles.push(missing.join(' / '))
+            }
+          }
+        }
+      }
       return {
         bubbles,
         text: bubbles.join('\n'),
         bypassed: false,
         latencyMs: Date.now() - started,
       }
-    } catch {
+    }
+
+    const safeFallbackResult = () => {
       const safeFallback = cleanSpokenBubbles(fallbackBubbles.map(b => (b.startsWith('```') ? b : cleanSlangAndHygiene(b) || b)))
       return {
         bubbles: safeFallback,
@@ -1421,6 +1484,87 @@ export class VoiceRenderer {
         bypassed: true,
         latencyMs: Date.now() - started,
       }
+    }
+
+    if (input.onFirstBubble && codeBlocks.length === 0 && budget.maxSpokenBubbles >= 2) {
+      try {
+        const streamResult = streamText({
+          model: hub.model('voice', { intent: 'voice', ref: input.conversationId }),
+          system,
+          messages,
+          temperature,
+          maxOutputTokens,
+          maxRetries: 0,
+          abortSignal: AbortSignal.timeout(timeoutMs),
+          onError: () => {},
+        })
+        let rawStreamed = ''
+        let streamError: unknown
+        for await (const part of streamResult.fullStream) {
+          if (part.type === 'error') {
+            streamError = part.error
+            break
+          }
+          if (part.type !== 'text-delta') continue
+          rawStreamed += part.text
+          if (!emittedFirst) {
+            const normalized = stripProtocolTokens(rawStreamed).replace(THINK_BLOCK_RE, '')
+            if (!/<(?:think|thinking|reasoning)>|<\|channel>thought/i.test(normalized)) {
+              const nl = normalized.indexOf('\n')
+              if (nl >= 0) {
+                const firstLine = normalized.slice(0, nl).trim()
+                if (firstLine && firstLine !== '[' && !firstLine.startsWith('```')) {
+                  const firstSanitized = sanitizeVoiceBubbles(firstLine, [], [], [], 1)
+                  const candidate = firstSanitized[0]
+                  if (
+                    firstSanitized.length === 1 &&
+                    candidate &&
+                    candidate.length >= 2 &&
+                    !QUOTE_DISSECT_BUBBLE_RE.test(candidate) &&
+                    !(candidate === '问候' && !draftJoined.includes('问候'))
+                  ) {
+                    emittedFirst = candidate
+                    await input.onFirstBubble(emittedFirst)
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (streamError) throw streamError
+        return finalize(rawStreamed.trim())
+      } catch (err) {
+        if (emittedFirst) {
+          return {
+            bubbles: [emittedFirst],
+            text: emittedFirst,
+            bypassed: false,
+            latencyMs: Date.now() - started,
+          }
+        }
+        const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
+        if (isTimeout || Date.now() - started >= timeoutMs - 200) {
+          return safeFallbackResult()
+        }
+        // Fall through to generateText when streaming failed before Bubble #1 (e.g. non-streaming provider or mock model).
+      }
+    }
+
+    try {
+      const remainingTimeout = Math.max(1_000, timeoutMs - (Date.now() - started))
+      const result = await generateText({
+        model: hub.model('voice', { intent: 'voice', ref: input.conversationId }),
+        system,
+        messages,
+        temperature,
+        maxOutputTokens,
+        maxRetries: 0,
+        abortSignal: AbortSignal.timeout(remainingTimeout),
+      })
+
+      return finalize(String(result.text ?? '').trim())
+    } catch {
+      return safeFallbackResult()
     }
   }
 }

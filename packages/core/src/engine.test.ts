@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { registerAgents } from './agents'
+import { registerAgents, routerContextOf } from './agents'
 import { cleanSpokenBubbles, Engine, ROUTER_SESSION } from './engine'
 
 let store: Store
@@ -360,5 +360,310 @@ describe('PR 1: chain of recall (blob pointers + ticket edges) and concurrent de
     const attachedNames = assistantMsgs.flatMap(m => ((m.meta as any).attachments ?? []).map((a: any) => a.name)).sort()
     expect(attachedNames).toEqual(['a.txt', 'b.txt'])
     expect(engine.undeliveredTickets(cnvId)).toEqual([])
+  })
+})
+
+describe('PR 3: foreground priority dequeue, surgical stop, 1-step short-circuit, and AI mid-step steering', () => {
+  it('prioritizes foreground owner chat ahead of queued background reports/proactive/cron items and preserves trust=user', async () => {
+    store = openStore(':memory:')
+    const home = mkdtempSync(join(tmpdir(), 'sa-pr3-prio-'))
+    const observedBatches: { text: string; trust: string }[] = []
+    const model = new MockLanguageModelV4({
+      doStream: async o => {
+        const last = lastUserText(o)
+        observedBatches.push({ text: last, trust: routerContextOf(engine).trust })
+        const [cnv] = ids(last, 'conversation_id')
+        const [trg] = ids(last, 'trigger_id')
+        if (last.includes('<proactive')) {
+          return streamOf({ calls: [{ name: 'ignore', input: { trigger_ids: [trg], reason: 'not urgent' } }] })
+        }
+        if (last.includes('<report')) {
+          const [tkt] = ids(last, 'ticket_id')
+          return streamOf({ calls: [{ name: 'reply', input: { conversation_id: cnv, ticket_id: tkt, text: '后台报告已收妥' } }] })
+        }
+        return streamOf({ calls: [{ name: 'reply', input: { conversation_id: cnv, bubbles: ['在呢', '马上回你'] } }] })
+      },
+      doGenerate: async o => generateOf({ text: systemText(o) }),
+    })
+    const hub = new ModelHub(store, new MemorySecrets(), { language: () => model, embedding: () => { throw new Error('x') } })
+    hub.saveRole('router', { chain: [{ providerId: hub.createProvider({ kind: 'openai', name: 'm', apiKey: 'k' }).id, model: 'm' }] })
+    const bus = new Bus()
+    runtime = new AgentRuntime(store, hub, bus)
+    const engine = new Engine(store, runtime, bus, { home })
+    registerAgents(store, runtime, engine)
+
+    const mainCnv = engine.mainConversation()
+    engine.ensureThread(mainCnv)
+    const now = Date.now()
+    const extTrg = newId('trg')
+    const cronTrg = newId('trg')
+    store.db.insert(schema.threads).values({ id: 'github:o/r#99', source: 'github', ref: 'github:o/r#99', createdAt: now }).run()
+    store.db.insert(schema.triggers).values([
+      { id: extTrg, threadId: 'github:o/r#99', source: 'github', actor: 'alice', human: true, text: 'PR comment', at: now },
+      { id: cronTrg, threadId: `webchat:${mainCnv}`, source: 'cron', actor: 'owner', human: true, text: '每日简报', at: now + 1 },
+    ]).run()
+
+    // Queue background items first, then foreground owner message in one atomic commit before wake runs
+    store.atomic(() => {
+      runtime.push(ROUTER_SESSION, { type: 'proactive', triggerId: extTrg, reason: 'check' }, { wake: true })
+      runtime.push(ROUTER_SESSION, { type: 'trigger', triggerId: cronTrg }, { wake: true })
+      engine.receiveMessage(mainCnv, '紧急问一下你在吗')
+    })
+    await settle()
+
+    expect(observedBatches).toHaveLength(2)
+    // Batch 1: ONLY the foreground owner message, with trust strictly 'user' (not poisoned by proactive/cron!)
+    expect(observedBatches[0]!.text).toContain('紧急问一下你在吗')
+    expect(observedBatches[0]!.text).not.toContain('<proactive')
+    expect(observedBatches[0]!.text).not.toContain('每日简报')
+    expect(observedBatches[0]!.trust).toBe('user')
+
+    // Batch 2: the unselected background items ran right after
+    expect(observedBatches[1]!.text).toContain('<proactive')
+    expect(observedBatches[1]!.text).toContain('每日简报')
+    expect(observedBatches[1]!.trust).toBe('external')
+  })
+
+  it('stopConversation surgically stops side chat B without dropping main chat A pending or running work', async () => {
+    store = openStore(':memory:')
+    const home = mkdtempSync(join(tmpdir(), 'sa-pr3-stop-'))
+    let releaseSide!: () => void
+    const sideGate = new Promise<void>(r => { releaseSide = r })
+    let sideStarted!: () => void
+    const sideStartedP = new Promise<void>(r => { sideStarted = r })
+
+    const model = new MockLanguageModelV4({
+      doStream: async o => {
+        const last = lastUserText(o)
+        const [cnv] = ids(last, 'conversation_id')
+        if (last.includes('侧聊B的请求')) {
+          sideStarted()
+          await new Promise<void>((resolve, reject) => {
+            void sideGate.then(resolve)
+            o.abortSignal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+          return streamOf({ calls: [{ name: 'reply', input: { conversation_id: cnv, text: '侧聊B不该发出' } }] })
+        }
+        return streamOf({ calls: [{ name: 'reply', input: { conversation_id: cnv, text: '主聊A正常收到回复' } }] })
+      },
+      doGenerate: async o => generateOf({ text: systemText(o) }),
+    })
+    const hub = new ModelHub(store, new MemorySecrets(), { language: () => model, embedding: () => { throw new Error('x') } })
+    hub.saveRole('router', { chain: [{ providerId: hub.createProvider({ kind: 'openai', name: 'm', apiKey: 'k' }).id, model: 'm' }] })
+    const bus = new Bus()
+    runtime = new AgentRuntime(store, hub, bus)
+    const engine = new Engine(store, runtime, bus, { home })
+    registerAgents(store, runtime, engine)
+
+    const mainA = engine.mainConversation()
+    const sideB = engine.openConversation('侧聊B')
+
+    // Start Side B in Router, then queue Main A while Side B is running
+    engine.receiveMessage(sideB, '侧聊B的请求')
+    await sideStartedP
+    engine.receiveMessage(mainA, '主聊A的请求')
+    expect(runtime.pending(ROUTER_SESSION)).toHaveLength(1)
+
+    // Stop Side B -> interrupts Side B's active turn, does NOT drop Main A's queued trigger!
+    const stopped = engine.stopConversation(sideB, '停止侧聊B')
+    expect(stopped.cancelledRouter).toBe(true)
+    releaseSide()
+    await settle()
+
+    // Main A still got answered; Side B got NO assistant reply!
+    expect(messages(mainA).filter(m => m.role === 'assistant').map(m => m.content)).toEqual(['主聊A正常收到回复'])
+    expect(messages(sideB).filter(m => m.role === 'assistant')).toEqual([])
+  })
+
+  it('completes start_task(with ack), start_silent_task, and ignore in 1 single Router LLM call instead of 2', async () => {
+    store = openStore(':memory:')
+    const home = mkdtempSync(join(tmpdir(), 'sa-pr3-1step-'))
+    let routerCalls = 0
+    const model = new MockLanguageModelV4({
+      doStream: async o => {
+        const sys = systemText(o)
+        const last = lastUserText(o)
+        if (!sys.includes("You are the owner's personal assistant")) {
+          if (lastRole(o) === 'tool') return streamOf({ text: 'worker done' })
+          // Worker simply reports dropped so it doesn't wake router again
+          return streamOf({ calls: [{ name: 'report', input: { status: 'dropped', summary: 'noop' } }] })
+        }
+        routerCalls++
+        const [cnv] = ids(last, 'conversation_id')
+        const [trg] = ids(last, 'trigger_id')
+        if (last.includes('<proactive')) {
+          if (last.includes('ignore-me')) {
+            return streamOf({ calls: [{ name: 'ignore', input: { trigger_ids: [trg], reason: 'chatter' } }] })
+          }
+          return streamOf({ calls: [{ name: 'start_silent_task', input: { trigger_id: trg, title: '静默排查' } }] })
+        }
+        return streamOf({ calls: [{ name: 'start_task', input: { conversation_id: cnv, trigger_ids: [trg], title: '查日志', ack: '好，我来查。' } }] })
+      },
+      doGenerate: async o => generateOf({ text: systemText(o) }),
+    })
+    const hub = new ModelHub(store, new MemorySecrets(), { language: () => model, embedding: () => { throw new Error('x') } })
+    hub.saveRole('router', { chain: [{ providerId: hub.createProvider({ kind: 'openai', name: 'm', apiKey: 'k' }).id, model: 'm' }] })
+    const bus = new Bus()
+    runtime = new AgentRuntime(store, hub, bus)
+    const engine = new Engine(store, runtime, bus, { home })
+    registerAgents(store, runtime, engine)
+
+    const cnv = engine.mainConversation()
+    // 1. start_task with ack -> 1 Router LLM call
+    engine.receiveMessage(cnv, '帮我查下日志')
+    await settle()
+    expect(routerCalls).toBe(1)
+    expect(messages(cnv).filter(m => m.role === 'assistant').map(m => m.content)).toEqual(['好，我来查。'])
+
+    // 2. start_silent_task on <proactive> -> 1 Router LLM call (total 2)
+    const now = Date.now()
+    store.db.insert(schema.threads).values({ id: 'github:o/r#1', source: 'github', ref: 'github:o/r#1', createdAt: now }).run()
+    const p1 = newId('trg')
+    const p2 = newId('trg')
+    store.db.insert(schema.triggers).values([
+      { id: p1, threadId: 'github:o/r#1', source: 'github', actor: 'bob', human: true, text: 'bug report', at: now, disposition: { proactive: { act: true, reason: 'bug' } } },
+      { id: p2, threadId: 'github:o/r#1', source: 'github', actor: 'bob', human: true, text: 'ignore-me', at: now + 1, disposition: { proactive: { act: true, reason: 'chatter' } } },
+    ]).run()
+    store.atomic(() => runtime.push(ROUTER_SESSION, { type: 'proactive', triggerId: p1, reason: 'bug' }, { wake: true }))
+    await settle()
+    expect(routerCalls).toBe(2)
+
+    // 3. ignore on <proactive> -> 1 Router LLM call (total 3)
+    store.atomic(() => runtime.push(ROUTER_SESSION, { type: 'proactive', triggerId: p2, reason: 'chatter' }, { wake: true }))
+    await settle()
+    expect(routerCalls).toBe(3)
+  })
+
+  it('AI-driven attach({ interrupt: true }) aborts in-flight Worker tool mid-step, keeps ticket open, and restarts with <owner_message> + <interrupted_calls>', async () => {
+    store = openStore(':memory:')
+    const home = mkdtempSync(join(tmpdir(), 'sa-pr3-steer-'))
+    const workerPrompts: string[] = []
+    let routerCalls = 0
+    let workerTurn = 0
+    let shellStarted!: () => void
+    const shellStartedP = new Promise<void>(r => { shellStarted = r })
+
+    const model = new MockLanguageModelV4({
+      doStream: async o => {
+        const sys = systemText(o)
+        const last = lastUserText(o)
+        if (sys.includes("You are the owner's personal assistant")) {
+          routerCalls++
+          const [cnv] = ids(last, 'conversation_id')
+          const [trg] = ids(last, 'trigger_id')
+          if (last.includes('先别删旧文件')) {
+            const [tkt] = ids(last, 'ticket_id')
+            const openId = tkt ?? engine.tickets({ open: true })[0]!.id
+            return streamOf({
+              calls: [
+                { name: 'attach', input: { ticket_id: openId, trigger_id: trg, interrupt: true, note: '不要删旧文件，改用备份' } },
+                { name: 'reply', input: { conversation_id: cnv, bubbles: ['好，已经先停住改用备份方案了'] } },
+              ],
+            })
+          }
+          if (last.includes('<report')) {
+            const [tkt] = ids(last, 'ticket_id')
+            return streamOf({ calls: [{ name: 'reply', input: { conversation_id: cnv, ticket_id: tkt, text: '已按新方案保留旧文件并完成备份。' } }] })
+          }
+          return streamOf({ calls: [{ name: 'start_task', input: { conversation_id: cnv, trigger_ids: [trg], title: '整理旧文件', ack: '好，我来处理。' } }] })
+        }
+        // Worker
+        if (lastRole(o) === 'tool') return streamOf({ text: 'worker done' })
+        workerPrompts.push(last)
+        workerTurn++
+        if (workerTurn === 1) {
+          shellStarted()
+          return streamOf({ calls: [{ name: 'shell', input: { command: 'sleep 10' } }] })
+        }
+        return streamOf({ calls: [{ name: 'report', input: { status: 'ready', summary: '已保留旧文件并改用备份方案' } }] })
+      },
+      doGenerate: async o => generateOf({ text: systemText(o) }),
+    })
+
+    const hub = new ModelHub(store, new MemorySecrets(), { language: () => model, embedding: () => { throw new Error('x') } })
+    hub.saveRole('router', { chain: [{ providerId: hub.createProvider({ kind: 'openai', name: 'm', apiKey: 'k' }).id, model: 'm' }] })
+    const bus = new Bus()
+    runtime = new AgentRuntime(store, hub, bus)
+    const engine = new Engine(store, runtime, bus, { home })
+    // Long foreground window so `sleep 10` stays in-flight inside step 1 until interrupted!
+    kvSet(store, 'settings:execution', { foregroundSeconds: 30 })
+    registerAgents(store, runtime, engine)
+
+    const cnv = engine.mainConversation()
+    engine.receiveMessage(cnv, '帮我清理一下旧文件')
+    await shellStartedP
+    // Wait briefly for shell tool to actually start its child process
+    await new Promise(r => setTimeout(r, 120))
+    const [ticket] = engine.tickets()
+    expect(ticket).toBeDefined()
+    expect(ticket!.ended).toBeNull()
+    expect(runtime.isRunning(ticket!.sessionId)).toBe(true)
+
+    const started = Date.now()
+    // Owner speaks naturally in main chat -> Router calls attach({ interrupt: true }) + reply in 1 step!
+    engine.receiveMessage(cnv, '先别删旧文件，改用备份方案')
+    await settle()
+
+    // Completed far faster than the 10s sleep command!
+    expect(Date.now() - started).toBeLessThan(4_000)
+    // Router took 3 single-step turns: start_task(ack) -> attach+reply -> report reply
+    expect(routerCalls).toBe(3)
+    // Worker ran 2 turns: initial interrupted turn + resumed turn with owner amendment & <interrupted_calls>
+    expect(workerPrompts).toHaveLength(2)
+    expect(workerPrompts[1]).toContain('先别删旧文件，改用备份方案')
+    expect(workerPrompts[1]).toContain('<interrupted_calls>')
+    expect(workerPrompts[1]).toContain('sleep 10')
+    // Ticket finished cleanly as completed (NOT stopped) and left no orphan jobs!
+    const done = engine.ticket(ticket!.id)
+    expect(done.ended?.outcome).toBe('completed')
+    expect(runtime.jobs.running(ticket!.sessionId)).toEqual([])
+  })
+
+  it('attach({ interrupt: true }) on an idle worker wakes it cleanly without self-aborting its new turn', async () => {
+    store = openStore(':memory:')
+    const home = mkdtempSync(join(tmpdir(), 'sa-pr3-idle-steer-'))
+    const workerSeen: string[] = []
+    const model = new MockLanguageModelV4({
+      doStream: async o => {
+        const sys = systemText(o)
+        const last = lastUserText(o)
+        if (sys.includes("You are the owner's personal assistant")) {
+          if (lastRole(o) === 'tool') return streamOf({ text: 'done' })
+          const [cnv] = ids(last, 'conversation_id')
+          const [tkt] = ids(last, 'ticket_id')
+          return streamOf({ calls: [{ name: 'reply', input: { conversation_id: cnv, ...(tkt ? { ticket_id: tkt } : {}), text: '收到' } }] })
+        }
+        if (!sys.includes('You are a helper')) return streamOf({ text: '收到' })
+        if (lastRole(o) === 'tool') return streamOf({ text: 'worker done' })
+        workerSeen.push(last)
+        if (last.includes('补充要求')) {
+          return streamOf({ calls: [{ name: 'report', input: { status: 'ready', summary: '按补充要求完成了' } }] })
+        }
+        return streamOf({ calls: [{ name: 'report', input: { status: 'waiting', summary: '等待补充', human_action: { question: '要哪种格式？' } } }] })
+      },
+      doGenerate: async o => generateOf({ text: systemText(o) }),
+    })
+    const hub = new ModelHub(store, new MemorySecrets(), { language: () => model, embedding: () => { throw new Error('x') } })
+    hub.saveRole('router', { chain: [{ providerId: hub.createProvider({ kind: 'openai', name: 'm', apiKey: 'k' }).id, model: 'm' }] })
+    const bus = new Bus()
+    runtime = new AgentRuntime(store, hub, bus)
+    const engine = new Engine(store, runtime, bus, { home })
+    registerAgents(store, runtime, engine)
+
+    const cnv = engine.mainConversation()
+    const t1 = engine.receiveMessage(cnv, '先开始做方案')
+    const ticket = engine.startTask({ conversationId: cnv, triggerIds: [t1.triggerId], title: '做方案' })
+    await settle()
+    expect(runtime.isRunning(ticket.sessionId)).toBe(false)
+
+    // Worker is IDLE; calling attach({ interrupt: true }) must NOT abort the freshly woken turn!
+    const t2 = engine.receiveMessage(cnv, '补充要求：用 Markdown 格式')
+    engine.attach({ ticketId: ticket.id, triggerId: t2.triggerId, interrupt: true })
+    await settle()
+
+    expect(workerSeen).toHaveLength(2)
+    expect(workerSeen[1]).toContain('补充要求：用 Markdown 格式')
+    expect(workerSeen[1]).not.toContain('<interrupted_calls>')
+    expect(engine.ticket(ticket.id).ended?.outcome).toBe('completed')
   })
 })
