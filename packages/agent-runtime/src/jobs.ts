@@ -35,7 +35,7 @@ export class Jobs {
   }
 
   async run(opts: { sessionId: string; command: string; cwd: string; env: Record<string, string>; foregroundMs: number; timeoutMs: number;
-    signal?: AbortSignal }): Promise<JobResult> {
+    signal?: AbortSignal; promotable?: boolean }): Promise<JobResult> {
     const id = newId('job')
     const started = Date.now()
     this.store.db.insert(schema.jobs).values({ id, sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd, status: 'running', startedAt: started }).run()
@@ -66,8 +66,17 @@ export class Jobs {
     this.live.set(id, live)
     const onAbort = () => this.killTree(child)
     opts.signal?.addEventListener('abort', onAbort, { once: true })
-    // The foreground wait ends early when `promote` is called (a person wrote to the session).
-    const raced = await Promise.race([live.done, new Promise<null>(r => { live.release = () => r(null); setTimeout(() => r(null), opts.foregroundMs) })])
+    // The foreground wait ends early when `promote` is called (a person wrote to the session), unless `promotable === false`.
+    let fgTimer: NodeJS.Timeout | undefined
+    const raced = await Promise.race([
+      live.done,
+      new Promise<null>(r => {
+        if (opts.promotable !== false) live.release = () => r(null)
+        fgTimer = setTimeout(() => r(null), opts.foregroundMs)
+        fgTimer.unref?.()
+      }),
+    ])
+    clearTimeout(fgTimer)
     live.release = undefined
     opts.signal?.removeEventListener('abort', onAbort)
     if (raced) return raced

@@ -8,7 +8,7 @@
  */
 import type { Tool, ToolSet } from 'ai'
 import { APP_NAMES, type LocalAccess, type LocalApp } from './access'
-import type { GateDecision, Reviewer } from './review'
+import type { DynamicApprovalExecutor, GateDecision, Reviewer } from './review'
 import type { Ticket } from './model'
 
 export interface ToolPolicy {
@@ -72,9 +72,15 @@ export class ToolGate {
     return this.reviewer.gateShell(ticket, sessionId, command, cwd, remote)
   }
 
+  /** Registers a startup-time dynamic executor for approved actions on the underlying reviewer. */
+  registerDynamicExecutor(resolve: DynamicApprovalExecutor): void {
+    this.reviewer?.registerDynamicExecutor(resolve)
+  }
+
   /**
    * Applies the policies to a set of tools: hidden ones are left out, gated writes ask or block before they run.
-   * An approved call runs later through the executor registered under its toolId (`source:<name>` or `plugin:<name>`).
+   * Approved calls run through the dynamic executor registered at startup (`gatedToolsExtension`) in the approved
+   * ticket's own context, rather than mutating a global closure map during `wrap()`.
    */
   wrap(tools: ToolSet, policyOf: (name: string) => ToolPolicy | undefined, ticket: Ticket, sessionId: string, describe: (name: string, args: unknown, policy: ToolPolicy) => string = defaultDisplay): ToolSet {
     const out: ToolSet = {}
@@ -84,7 +90,6 @@ export class ToolGate {
       if (!policy || policy.effect === 'read' || !t.execute) { out[name] = t; continue }
       const run = t.execute.bind(t)
       const toolId = policy.thirdParty && !policy.app ? `plugin:${name}` : `source:${name}`
-      this.reviewer?.registerExecutor(toolId, async input => String(await run(input.args as never, { toolCallId: 'approved', messages: [] } as never)))
       out[name] = {
         ...t,
         execute: async (args: unknown, options: unknown) => {

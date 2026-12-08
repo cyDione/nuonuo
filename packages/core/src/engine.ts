@@ -262,9 +262,9 @@ export class Engine {
 
   stage(ticket: Ticket): TicketStage {
     if (ticket.ended) return 'ended'
-    const approvals = this.store.db.select({ id: schema.approvals.id }).from(schema.approvals)
-      .where(and(eq(schema.approvals.ticketId, ticket.id), eq(schema.approvals.status, 'pending'))).get()
-    if (approvals) return 'person/approve'
+    const activeApprovals = this.store.db.select({ status: schema.approvals.status }).from(schema.approvals)
+      .where(and(eq(schema.approvals.ticketId, ticket.id), inArray(schema.approvals.status, ['pending', 'approved', 'executing']))).all()
+    if (activeApprovals.some(a => a.status === 'pending')) return 'person/approve'
     if (ticket.attention) return 'person/answer'
     const report = ticket.latestReport
     if (report && (report.status === 'blocked' || report.status === 'failed') && !this.humanInputSince(ticket.sessionId, report.at)) {
@@ -273,7 +273,9 @@ export class Engine {
     const session = this.runtime.session(ticket.sessionId)
     if (session?.state === 'error' && !this.humanInputSince(ticket.sessionId, ticket.updatedAt)) return 'person/failed'
     if (session?.state === 'running') return 'working'
+    if (activeApprovals.some(a => a.status === 'executing') || this.runtime.jobs.running(ticket.sessionId).length > 0) return 'working'
     if (session?.state === 'queued') return 'queued'
+    if (activeApprovals.some(a => a.status === 'approved')) return 'queued'
     if (this.runtime.pending(ticket.sessionId).length > 0) return 'queued'
     return 'idle'
   }
@@ -281,12 +283,16 @@ export class Engine {
   /** What `recall` and the cards show for a ticket. */
   describeTicket(ticket: Ticket): string {
     const reports = this.store.db.select().from(schema.reports).where(eq(schema.reports.ticketId, ticket.id)).orderBy(desc(schema.reports.at)).limit(5).all()
+    const subagents = this.runtime.children(ticket.sessionId)
+    const arts = this.artifacts({ ticketId: ticket.id, limit: 20 })
     return [
-      `<task id="${ticket.id}" title="${ticket.title}" stage="${this.stage(ticket)}" conversation="${this.conversationOfThread(ticket.threadId) ?? ''}" thread="${ticket.threadId}" dir="${ticket.directory}">`,
+      `<task id="${ticket.id}" title="${ticket.title}" stage="${this.stage(ticket)}" session="${ticket.sessionId}" conversation="${this.conversationOfThread(ticket.threadId) ?? ''}" thread="${ticket.threadId}" dir="${ticket.directory}">`,
       ticket.note ? `note: ${ticket.note}` : '',
       ticket.attention ? `waiting for owner: ${ticket.attention.question}` : '',
       ticket.ended ? `ended: ${ticket.ended.outcome} by ${ticket.ended.by}${ticket.ended.reason ? ` (${ticket.ended.reason})` : ''}` : '',
       `origin triggers: ${ticket.origin.triggerIds.join(', ')}`,
+      subagents.length ? `subagents: ${subagents.join(', ')}` : '',
+      arts.length ? `artifacts: ${arts.map(a => `${a.id} (${a.name})`).join(', ')}` : '',
       ...reports.map(r => `report ${new Date(r.at).toISOString()} ${r.status}: ${clip(r.summary, 600)}`),
       '</task>',
     ].filter(Boolean).join('\n')
@@ -741,16 +747,34 @@ export class Engine {
     return this.mirrorConversation(ticket.threadId, { title: meta.title ?? ticket.title, ...(meta.url ? { url: meta.url } : {}), meta: thread?.meta as Record<string, unknown> ?? {} })
   }
 
+  private isDeliverable(t: Ticket): boolean {
+    return Boolean(
+      t.latestReport && (
+        t.latestReport.status === 'ready' ||
+        (['blocked', 'failed'].includes(t.latestReport.status) && t.latestReport.files?.length)
+      ),
+    )
+  }
+
+  /** Recently finished (or file-producing) tasks in a conversation whose latest report has not yet been delivered. */
+  undeliveredTickets(conversationId: string): Ticket[] {
+    const threadId = this.threadOf(conversationId)
+    return this.subscribers(threadId).filter(
+      t => this.isDeliverable(t)
+        && this.now() - t.latestReport!.at < 10 * 60_000
+        && kvGet<number>(this.store, `ticket:delivered:${t.id}`) !== t.latestReport!.at,
+    )
+  }
+
   /**
    * The finished result an agent message carries, once: the task's last `ready` report and its files. Without an explicit
    * task, a message in the conversation picks up the one task that finished there in the last minutes and was not delivered.
    */
   private takeDelivery(threadId: string, ticketId?: string): Delivery | undefined {
     // A finished result, or partial work (blocked / failed) that already produced files.
-    const deliverable = (t: Ticket) => Boolean(t.latestReport && (t.latestReport.status === 'ready' || (['blocked', 'failed'].includes(t.latestReport.status) && t.latestReport.files?.length)))
     const candidates = ticketId ? [this.ticket(ticketId)]
-      : this.subscribers(threadId).filter(t => deliverable(t) && this.now() - t.latestReport!.at < 10 * 60_000)
-    const fresh = candidates.filter(t => deliverable(t) && kvGet<number>(this.store, `ticket:delivered:${t.id}`) !== t.latestReport!.at)
+      : this.subscribers(threadId).filter(t => this.isDeliverable(t) && this.now() - t.latestReport!.at < 10 * 60_000)
+    const fresh = candidates.filter(t => this.isDeliverable(t) && kvGet<number>(this.store, `ticket:delivered:${t.id}`) !== t.latestReport!.at)
     if (fresh.length !== 1) return undefined
     const t = fresh[0]!
     const report = t.latestReport!
@@ -1142,6 +1166,8 @@ export class Engine {
     })
     this.store.db.update(schema.approvals).set({ status: 'expired', decidedAt: ended.at, decidedBy: 'system' })
       .where(and(eq(schema.approvals.ticketId, ticket.id), eq(schema.approvals.status, 'pending'))).run()
+    this.store.db.update(schema.approvals).set({ status: 'expired' })
+      .where(and(eq(schema.approvals.ticketId, ticket.id), eq(schema.approvals.status, 'approved'))).run()
     this.store.db.update(schema.tickets).set({ ended: ended as any, attention: null, updatedAt: ended.at }).where(eq(schema.tickets.id, ticket.id)).run()
     this.store.db.update(schema.assignments).set({ status: 'ended', endedAt: ended.at, endReason: ended.outcome })
       .where(and(eq(schema.assignments.ticketId, ticket.id), eq(schema.assignments.status, 'running'))).run()

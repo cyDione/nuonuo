@@ -2,7 +2,7 @@
 import { fsTools, recallTool, type FsAccess, shellTools, today, webTools, workerEnv, type AgentDefinition, type AgentRuntime, type BrowserManager, type InboxItem, type McpManager, type TurnContext } from '@nuonuo/agent-runtime'
 import { schema, type Store } from '@nuonuo/db'
 import { tool, type ToolSet } from 'ai'
-import { asc, desc, eq, inArray } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray } from 'drizzle-orm'
 import { z } from 'zod'
 import { cleanSpokenBubbles, clip, DomainError, Engine, ROUTER_SESSION } from './engine'
 import { sourceOfThread, STAGE_LABEL, type Mandate, type Ticket } from './model'
@@ -170,15 +170,21 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
   runtime.registerResolver('ses', (ref, page = 1) => {
     const session = runtime.session(ref)
     if (!session) return undefined
+    const clipKeepingBlobs = (raw: string, n: number) => {
+      const clipped = clip(raw, n)
+      if (raw.length <= n) return clipped
+      const missing = [...new Set(raw.match(/blob_[A-Za-z0-9_-]+/g) ?? [])].filter(id => !clipped.includes(id))
+      return missing.length ? `${clipped} [blobs: ${missing.join(', ')}]` : clipped
+    }
     const lines: string[] = []
     for (const e of runtime.events(ref)) {
       if (e.kind !== 'message') continue
       const m = e.payload
-      if (typeof m.content === 'string') { lines.push(`${m.role}: ${clip(m.content, 600)}`); continue }
+      if (typeof m.content === 'string') { lines.push(`${m.role}: ${clipKeepingBlobs(m.content, 600)}`); continue }
       for (const p of m.content as any[]) {
-        if (p.type === 'text' && p.text) lines.push(`${m.role}: ${clip(p.text, 600)}`)
+        if (p.type === 'text' && p.text) lines.push(`${m.role}: ${clipKeepingBlobs(p.text, 600)}`)
         else if (p.type === 'tool-call') lines.push(`→ ${p.toolName} ${clip(JSON.stringify(p.input), 240)}`)
-        else if (p.type === 'tool-result') lines.push(`  ↳ ${clip(JSON.stringify(p.output?.value ?? p.output), 300)}`)
+        else if (p.type === 'tool-result') lines.push(`  ↳ ${clipKeepingBlobs(JSON.stringify(p.output?.value ?? p.output) ?? '', 300)}`)
       }
     }
     const per = 60
@@ -295,6 +301,16 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           if (!bodyText && !files?.length) return { ok: false, error: 'Provide non-empty bubbles, text, or files' }
           const conversationId = conversation_id ?? (ticket_id ? engine.conversationOfTicket(ticket_id) : undefined)
           if (!conversationId) return { ok: false, error: 'conversation_id is required without ticket_id' }
+          if (!ticket_id && !files?.length) {
+            const undelivered = engine.undeliveredTickets(conversationId)
+            if (undelivered.length >= 2) {
+              const ids = undelivered.map(t => t.id)
+              return {
+                ok: false,
+                error: `There are multiple finished tasks with undelivered results (${ids.join(', ')}); call reply separately for each with its explicit ticket_id so the right files attach.`,
+              }
+            }
+          }
           const source = reply_to || ticket_id ? engine.replySource(reply_to, ticket_id) : conversationSource(conversationId)
           const isChat = engine.isChatSource(source)
           const length = chatLength(bodyText)
@@ -705,6 +721,10 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     formatInbox: items => items.map(({ payload: p }) => {
       if (p.type === 'subtask') return `<subtask>\n${p.job}${p.context ? `\n\ncontext:\n${p.context}` : ''}\n</subtask>`
       if (p.type === 'job') return `<job_finished job_id="${p.jobId}" status="${p.status}"${p.exitCode !== undefined ? ` exit_code="${p.exitCode}"` : ''}>\n${p.output ?? ''}\n</job_finished>`
+      if (p.type === 'approval-result') return `<approval_result approval_id="${p.approvalId}">${p.error ? `批准后执行失败：${p.error}` : `批准后已执行 ${p.command}，结果：\n${p.output}`}</approval_result>`
+      if (p.type === 'approval') return p.status === 'approved'
+        ? `<approval approval_id="${p.approvalId}" status="approved">主人批准了：${p.command}${p.note ? `（备注：${p.note}）` : ''}。已开始执行，结果会作为新消息送达。</approval>`
+        : `<approval approval_id="${p.approvalId}" status="denied">主人拒绝了：${p.command}${p.note ? `（理由：${p.note}）` : ''}。不要再尝试这条命令或它的变体；调整方案，或用 finish 说明。</approval>`
       if (p.type === 'recovery') return '<recovery>服务重启打断了你。检查工作目录里已有的结果，继续，然后 finish。</recovery>'
       return `<event>${JSON.stringify(p)}</event>`
     }).join('\n\n'),
@@ -736,6 +756,10 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       if (result !== undefined) return toParent(session, 'done', result)
       // Still waiting on a background command: it will wake the subagent again.
       if (info.runningJobs > 0) return
+      // Still waiting on an owner approval (pending / approved / executing): stay suspended until woken with the result.
+      const activeApproval = store.db.select({ id: schema.approvals.id }).from(schema.approvals)
+        .where(and(eq(schema.approvals.sessionId, session.id), inArray(schema.approvals.status, ['pending', 'approved', 'executing']))).get()
+      if (activeApproval) return
       toParent(session, info.stepLimit ? 'failed' : 'done', info.lastText || '（子任务结束，没有给出结果）')
     },
     onTurnError: (session, error) => {
@@ -788,8 +812,31 @@ export function combineExtensions(...exts: AgentExtensions[]): AgentExtensions {
   }
 }
 
-/** Puts the worker tools of these extensions (sources, plugins) through the permission gate, by the policies they declare. */
-export function gatedToolsExtension(ext: AgentExtensions, gate: ToolGate): AgentExtensions {
+/**
+ * Puts the worker tools of these extensions (sources, plugins) through the permission gate, by the policies they declare.
+ * When `engine` and `runtime` are provided, registers a startup-time dynamic executor for `source:<name>` and
+ * `plugin:<name>` that resolves the raw tool freshly in the approved ticket's own context (surviving daemon restarts
+ * and hot-loaded plugins without cross-ticket closure sharing).
+ */
+export function gatedToolsExtension(ext: AgentExtensions, gate: ToolGate, engine?: Engine, runtime?: AgentRuntime): AgentExtensions {
+  if (engine && runtime) {
+    gate.registerDynamicExecutor((toolId, input, ctx) => {
+      const prefix = toolId.startsWith('plugin:') ? 'plugin:' : toolId.startsWith('source:') ? 'source:' : ''
+      if (!prefix) return undefined
+      const name = toolId.slice(prefix.length)
+      if (!name) return undefined
+      const ticket = engine.ticket(ctx.ticketId)
+      const session = runtime.session(ctx.sessionId)
+      if (!session) return undefined
+      const rawTools = ext.workerTools?.(ticket, { session, signal: new AbortController().signal, runtime }) ?? {}
+      const target = rawTools[name]
+      if (!target?.execute) return undefined
+      return (async () => {
+        const res = await target.execute!(input.args as never, { toolCallId: 'approved', messages: [] } as never)
+        return typeof res === 'string' ? res : res === undefined ? '' : typeof res === 'object' ? JSON.stringify(res) : String(res)
+      })()
+    })
+  }
   return { ...ext, workerTools: (ticket, ctx) => gate.wrap(ext.workerTools?.(ticket, ctx) ?? {}, name => ext.toolPolicy?.(name), ticket, ctx.session.id) }
 }
 
@@ -903,7 +950,11 @@ export function mcpExtension(mcp: McpManager, engine: Engine, reviewer?: Reviewe
       const servers = mcp.status().filter(s => s.state === 'connected' && s.tools.length)
       return servers.length ? `## MCP tools available to workers\n${servers.map(s => `- ${s.name}: ${s.tools.map(t => t.name).join(', ')}`).join('\n')}\nA request that needs one of these tools (or names the server) is a task: start_task.` : ''
     },
-    routerTools: () => mcp.tools('router'),
+    routerTools: () => mcp.tools('router', async (server, tool, args) => {
+      const reason = `主对话代理不能直接执行需审核的外部写入工具 ${server.name}.${tool}，请通过 start_task 派发给后台任务处理。`
+      reviewer?.audit({ actor: 'rule', action: 'review', tool: 'mcp', input: `${server.name}.${tool} ${JSON.stringify(args)}`, risk: 'external', decision: 'block', reason })
+      return { action: 'block', reason }
+    }),
     workerTools: (ticket, ctx) => mcp.tools('worker', reviewer
       ? (server, tool, args) => {
         const call = { toolId: 'mcp', display: `${server.name}.${tool} ${JSON.stringify(args)}`, input: { server: server.name, tool, args } }

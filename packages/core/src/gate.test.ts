@@ -1,7 +1,15 @@
-import { openStore, type Store } from '@nuonuo/db'
+import { AgentRuntime, Bus } from '@nuonuo/agent-runtime'
+import { newId, openStore, schema, type Store } from '@nuonuo/db'
+import { MemorySecrets, ModelHub } from '@nuonuo/models'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { LocalAccess } from './access'
+import { gatedToolsExtension } from './agents'
+import { Engine, ROUTER_SESSION } from './engine'
 import { ToolGate, type ToolPolicy } from './gate'
+import { Reviewer } from './review'
 
 let store: Store
 let access: LocalAccess
@@ -14,10 +22,11 @@ const reviewer = {
   gateTool: async (_t: any, _s: string, tool: string, display: string) => { reviewed.push({ tool, display }); return review },
   audit: () => {},
   registerExecutor: (tool: string, run: any) => executors.set(tool, run),
+  registerDynamicExecutor: () => {},
 } as any
 const ticket = { id: 'tkt_1', directory: '/tmp' } as any
 
-beforeEach(() => { store = openStore(':memory:'); access = new LocalAccess(store); asked.length = 0; reviewed.length = 0 })
+beforeEach(() => { store = openStore(':memory:'); access = new LocalAccess(store); asked.length = 0; reviewed.length = 0; executors.clear() })
 afterEach(() => store.close())
 
 describe('ToolGate', () => {
@@ -36,7 +45,7 @@ describe('ToolGate', () => {
   }) as any
   const wrap = () => new ToolGate(access, reviewer).wrap(tools(), n => policies[n], ticket, 'ses') as any
 
-  it('puts a source tool that reaches an app under that app\'s level', async () => {
+  it('puts a source tool that reaches an app under that app\'s level without mutating global executors', async () => {
     access.save({ apps: { calendar: 'off' } as any })
     expect(Object.keys(wrap())).not.toContain('gcal_events')
     access.save({ apps: { calendar: 'read' } as any })
@@ -46,9 +55,62 @@ describe('ToolGate', () => {
     expect(await wrap().gcal_add.execute({ title: 'x' }, {})).toContain('需要主人批准')
     expect(asked.at(-1)).toMatchObject({ tool: 'source:gcal_add', display: '日历：gcal_add {"title":"x"}', input: { label: '改日历' } })
     expect(added).toEqual([])
-    expect(await executors.get('source:gcal_add')!(asked.at(-1).input)).toBe('added')
+    // ToolGate.wrap() must never lazily overwrite a global executor map (resolved dynamically by gatedToolsExtension).
+    expect(executors.size).toBe(0)
     access.save({ apps: { calendar: 'auto' } as any })
     expect(await wrap().gcal_add.execute({ title: 'y' }, {})).toBe('added')
+  })
+
+  it('resolves source:* and plugin:* approvals in each ticket\'s own context with zero cross-ticket closure overwrite', async () => {
+    const bus = new Bus()
+    const hub = new ModelHub(store, new MemorySecrets())
+    const runtime = new AgentRuntime(store, hub, bus)
+    runtime.createSession('router', 'router', { id: ROUTER_SESSION })
+    const engine = new Engine(store, runtime, bus, { home: mkdtempSync(join(tmpdir(), 'sa-gate-')) })
+    const realReviewer = new Reviewer(store, hub, engine, runtime, bus)
+    const gate = new ToolGate(access, realReviewer)
+
+    const executed: { ticketId: string; dir: string; args: unknown }[] = []
+    const rawExt = {
+      toolPolicy: (name: string): ToolPolicy | undefined => (name === 'calc_save' ? { effect: 'write', thirdParty: true } : undefined),
+      workerTools: (t: any) => ({
+        calc_save: {
+          execute: async (args: unknown) => {
+            executed.push({ ticketId: t.id, dir: t.directory, args })
+            return `saved:${t.id}`
+          },
+        } as any,
+      }),
+    }
+    const ext = gatedToolsExtension(rawExt, gate, engine, runtime)
+
+    const cnv = newId('cnv')
+    store.db.insert(schema.conversations).values({ id: cnv, title: 't', createdAt: Date.now(), updatedAt: Date.now() }).run()
+    const t1 = engine.startTask({ triggerIds: [engine.receiveMessage(cnv, '任务A').triggerId], title: 'A' })
+    const t2 = engine.startTask({ triggerIds: [engine.receiveMessage(cnv, '任务B').triggerId], title: 'B' })
+
+    // Wrap for Ticket A first, then Ticket B (previously Ticket B overwrote Ticket A's closure!).
+    const toolsA = ext.workerTools!(t1, { session: runtime.session(t1.sessionId)!, signal: new AbortController().signal, runtime }) as any
+    const toolsB = ext.workerTools!(t2, { session: runtime.session(t2.sessionId)!, signal: new AbortController().signal, runtime }) as any
+
+    const noteA = await toolsA.calc_save.execute({ v: 'from-A' }, {})
+    const noteB = await toolsB.calc_save.execute({ v: 'from-B' }, {})
+    expect(noteA).toContain('需要主人批准')
+    expect(noteB).toContain('需要主人批准')
+
+    const apvA = realReviewer.pending(t1.id)[0]!
+    const apvB = realReviewer.pending(t2.id)[0]!
+    expect(apvA.tool).toBe('plugin:calc_save')
+    expect(apvB.tool).toBe('plugin:calc_save')
+
+    // Approve Ticket A and run directly through executeApproved — must run in Ticket A's directory, NOT Ticket B's!
+    realReviewer.enqueueApproval = () => {}
+    realReviewer.decide(apvA.id, true)
+    await realReviewer.executeApproved(apvA.id)
+
+    expect(executed).toEqual([{ ticketId: t1.id, dir: t1.directory, args: { v: 'from-A' } }])
+    expect(realReviewer.get(apvA.id)?.status).toBe('executed')
+    await runtime.shutdown()
   })
 
   it('hides a source\'s writes at 只能看 and blocks a call that slipped through', async () => {

@@ -36,6 +36,6 @@ export class Blobs {
     const id = this.save(kind, text)
     const head = text.slice(0, Math.floor(limit * 0.6))
     const tail = text.slice(-Math.floor(limit * 0.25))
-    return `${head}\n\n…[已截断：共 ${text.length} 字符，完整内容见 ${id}，用 recall("${id}", page) 分页读取]…\n\n${tail}`
+    return `[spilled full=${text.length} chars -> ${id}]\n${head}\n\n…[已截断：共 ${text.length} 字符，完整内容见 ${id}，用 recall("${id}", page) 分页读取]…\n\n${tail}`
   }
 }

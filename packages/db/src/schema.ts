@@ -223,7 +223,7 @@ export const approvals = sqliteTable('approvals', {
   input: json<Record<string, unknown>>('input').notNull(),
   risk: text('risk').notNull(),
   reason: text('reason').notNull(),
-  status: text('status', { enum: ['pending', 'approved', 'denied', 'expired'] }).notNull().default('pending'),
+  status: text('status', { enum: ['pending', 'approved', 'executing', 'executed', 'interrupted', 'denied', 'expired'] }).notNull().default('pending'),
   decidedBy: text('decided_by'),
   note: text('note'),
   createdAt: integer('created_at').notNull(),

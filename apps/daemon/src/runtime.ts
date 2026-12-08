@@ -3,7 +3,7 @@ import { ChannelApprovals } from './channel-approvals'
 import { pruneChats, pruneRuntime } from './data'
 import { appSink, channelSink, Notices } from './notices'
 import { AgentRuntime, BrowserManager, Bus, findBrowser, McpManager, workerEnv, type McpServerConfig } from '@nuonuo/agent-runtime'
-import { Skills, skillsExtension, accessExtension, LocalAccess, LocalApps, localAppsExtension, calendarExtension, gatedToolsExtension, shellGateExtension, ToolGate, browserExtension, combineExtensions, Distiller, Feed, feedExtension, Goals, goalsExtension, Ideas, ideasContext, isHeatedText, personaPrompt, Engine, Instructions, instructionsExtension, mcpExtension, Memory, memoryExtension, proactiveExtension, proactiveTool, registerAgents, Reviewer, sandboxApplies, sandboxExtension, expandHome, Screener, StructuredCallError, Watchdog } from '@nuonuo/core'
+import { Skills, skillsExtension, accessExtension, LocalAccess, LocalApps, localAppsExtension, calendarExtension, gatedToolsExtension, shellGateExtension, ToolGate, browserExtension, combineExtensions, Distiller, Feed, feedExtension, Goals, goalsExtension, Ideas, ideasContext, isHeatedText, personaPrompt, Engine, Instructions, instructionsExtension, mcpExtension, Memory, memoryExtension, proactiveExtension, proactiveTool, registerAgents, Reviewer, sandboxApplies, sandboxCommand, sandboxExtension, expandHome, Screener, StructuredCallError, Watchdog } from '@nuonuo/core'
 import { Effects, kvGet, kvSet, openStore, type Store } from '@nuonuo/db'
 import { BUILT_IN_PLUGINS, hadHeatedTurn, MOOD_PLUGIN_ID, recordMoodStop } from '@nuonuo/plugins'
 import { computerExtension, Computers, githubKind, PluginManager, Routines, routinesKind, runApproved, SourceRegistry } from '@nuonuo/sources'
@@ -146,6 +146,19 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
       const hidden = [...s.locked, ...s.never].map(p => expandHome(p)).filter(p => existsSync(p) && mounts.some(m => p.startsWith(m.path + sep)))
       return { mounts, hidden }
     }
+    let pluginsReady: Promise<void> | undefined
+    reviewer.wrapShell = (ticket, command, _cwd) => {
+      const exec = engine.execution()
+      const timeoutMs = exec.timeoutMinutes * 60_000
+      if (!sandboxApplies(exec.sandbox, ticket)) return { command, timeoutMs }
+      const { mounts, hidden } = sandboxFolders()
+      return { command: sandboxCommand(exec.sandbox, ticket, command, undefined, undefined, mounts, hidden), timeoutMs }
+    }
+    reviewer.enqueueApproval = approvalId => effects.enqueue('approval.execute', approvalId, { approvalId })
+    effects.handle<{ approvalId: string }>('approval.execute', async ({ approvalId }) => {
+      await pluginsReady?.catch(() => {})
+      await reviewer.executeApproved(approvalId)
+    }, { concurrency: 4 })
     const conversationTitle = (id: string) => store.sqlite.prepare('SELECT title FROM conversations WHERE id = ?').get(id) as { title: string } | undefined
     const memory = new Memory(store, config.home, { embedder: () => hub.embeddingModel(), label: scope => (scope.startsWith('cnv_') ? conversationTitle(scope)?.title : undefined) })
     memory.importLegacy()
@@ -186,7 +199,7 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     const computers = new Computers(() => plugins.computers())
     reviewer.registerExecutor('computer', input => runApproved(computers, input))
     registerAgents(store, agents, engine, combineExtensions(
-      gatedToolsExtension(combineExtensions(sources.agentExtensions(), plugins.agentExtensions()), gate),
+      gatedToolsExtension(combineExtensions(sources.agentExtensions(), plugins.agentExtensions()), gate, engine, agents),
       memoryExtension(memory, engine, {
         heated: triggerId => {
           const trg = store.sqlite.prepare('SELECT at, text FROM triggers WHERE id = ?').get(triggerId) as { at: number; text: string } | undefined
@@ -248,8 +261,17 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
       config, store, secrets, access, uploadsDir, skills, ...(note ? { secretsNote: note } : {}), hub, effects, bus, agents, engine, sources, routines, reviewer, memory, distiller, instructions, goals, feed, ideas, notices, screener, watchdog, browser, plugins, computers, mcp, auth, passkeys, startedAt: Date.now(),
       startAgents() {
         engine.mainConversation()
-        agents.recover(session => engine.recoveryNote(session.id, session.role))
-        void plugins.loadEnabled().finally(() => sources.startAll())
+        pluginsReady = plugins.loadEnabled().finally(() => sources.startAll())
+        const interruptedSessions = reviewer.recover()
+        agents.recover(
+          session => engine.recoveryNote(session.id, session.role),
+          sid => {
+            if (interruptedSessions.has(sid)) return false
+            const s = agents.session(sid)
+            if (!s?.ticketId) return true
+            try { return !engine.ticket(s.ticketId).ended } catch { return false }
+          },
+        )
         void mcp.sync()
         // Healing the main agent needs no model; the watchdog agent's judgement does.
         watchdogTimer = setInterval(() => { try { const healed = watchdog.healRouter() ?? null; if (hub.resolve('watchdog')) watchdog.tick(healed) } catch (e) { console.error('[watchdog]', e) } }, 60_000)

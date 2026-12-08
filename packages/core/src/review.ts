@@ -113,6 +113,16 @@ export type GateDecision =
   | { action: 'escalate'; approvalId: string; reason: string }
 
 export type Approval = typeof schema.approvals.$inferSelect
+export type ApprovalStatus = Approval['status']
+
+export interface ApprovalExecutionContext {
+  ticketId: string
+  sessionId: string
+  cwd: string
+}
+
+export type ApprovalExecutor = (input: Record<string, unknown>, ctx: ApprovalExecutionContext) => Promise<string>
+export type DynamicApprovalExecutor = (toolId: string, input: Record<string, unknown>, ctx: ApprovalExecutionContext) => Promise<string> | undefined
 
 /** The structured confirmation card an approval shows in the chat: what exactly will happen, in the owner's terms. */
 export const ApprovalCardSchema = z.object({
@@ -297,8 +307,8 @@ export class Reviewer {
   }
 
   /**
-   * The owner's answer to an approval. Approving runs the command in the background in the task's working directory; its
-   * result reaches the worker as a finished job. Denying tells the worker why. Either way the worker wakes.
+   * The owner's answer to an approval. Approving records `'approved'` and enqueues durable execution in the same
+   * transaction; denying tells the worker why and wakes it immediately.
    * `scope: 'task'` (Muse's "allow for this task") also allows the same kind of action for the rest of this task;
    * `scope: 'always'` (「以后这类直接做」) allows it from now on, until revoked in 权限. Neither ever covers destructive
    * actions or spending, which are asked every time.
@@ -311,38 +321,209 @@ export class Reviewer {
     const at = this.now()
     const command = String(approval.input.command)
     let grantId: string | undefined
-    if (approve && scope !== 'once' && canGrant(approval)) {
-      const key = grantKey(approval.tool, command, approval.input)
-      const label = grantLabel(approval.tool, command, approval.input)
-      if (scope === 'always') {
-        this.store.db.insert(schema.standingGrants).values({ id: newId('grt'), tool: approval.tool, key, label, createdAt: at })
-          .onConflictDoUpdate({ target: [schema.standingGrants.tool, schema.standingGrants.key], set: { revokedAt: null, createdAt: at } }).run()
-        grantId = this.granted(ticket.id, approval.tool, key)?.id
-      } else {
-        this.store.db.insert(schema.grants).values({ id: newId('grt'), ticketId: ticket.id, tool: approval.tool, key, label, createdAt: at })
-          .onConflictDoUpdate({ target: [schema.grants.ticketId, schema.grants.tool, schema.grants.key], set: { revokedAt: null, createdAt: at } }).run()
-      }
-    }
+    let runInline = false
     this.store.atomic(() => {
-      this.store.db.update(schema.approvals).set({ status: approve ? 'approved' : 'denied', decidedBy: 'owner', decidedAt: at, note: note ?? null })
-        .where(eq(schema.approvals.id, id)).run()
+      const updated = this.store.db.update(schema.approvals)
+        .set({ status: approve ? 'approved' : 'denied', decidedBy: 'owner', decidedAt: at, note: note ?? null })
+        .where(and(eq(schema.approvals.id, id), eq(schema.approvals.status, 'pending'))).run()
+      if (updated.changes === 0) throw new Error('这个审批已经处理过了')
+      if (approve && scope !== 'once' && canGrant(approval)) {
+        const key = grantKey(approval.tool, command, approval.input)
+        const label = grantLabel(approval.tool, command, approval.input)
+        if (scope === 'always') {
+          this.store.db.insert(schema.standingGrants).values({ id: newId('grt'), tool: approval.tool, key, label, createdAt: at })
+            .onConflictDoUpdate({ target: [schema.standingGrants.tool, schema.standingGrants.key], set: { revokedAt: null, createdAt: at } }).run()
+          grantId = this.granted(ticket.id, approval.tool, key)?.id
+        } else {
+          this.store.db.insert(schema.grants).values({ id: newId('grt'), ticketId: ticket.id, tool: approval.tool, key, label, createdAt: at })
+            .onConflictDoUpdate({ target: [schema.grants.ticketId, schema.grants.tool, schema.grants.key], set: { revokedAt: null, createdAt: at } }).run()
+        }
+      }
       this.audit({ ticketId: ticket.id, actor: 'owner', action: 'approval', tool: approval.tool, input: command, risk: approval.risk, decision: approve ? 'allow' : 'block', reason: note ?? null })
       this.runtime.push(approval.sessionId, { type: 'approval', approvalId: id, status: approve ? 'approved' : 'denied', command, note }, { human: true, wake: !approve })
+      if (approve && !ticket.ended) {
+        if (this.enqueueApproval) this.enqueueApproval(id)
+        else runInline = true
+      }
     })
-    if (approve && !ticket.ended && approval.tool === 'shell') {
-      void this.runtime.jobs.run({ sessionId: approval.sessionId, command, cwd: String(approval.input.cwd ?? ticket.directory),
-        env: approval.input.env as Record<string, string>, foregroundMs: 0, timeoutMs: 30 * 60_000 })
-    } else if (approve && !ticket.ended) {
-      const run = this.executors.get(approval.tool)
-      void (async () => {
-        let result: { output?: string; error?: string }
-        try { result = run ? { output: await run(approval.input) } : { error: `没有 ${approval.tool} 的执行器` } } catch (error) { result = { error: error instanceof Error ? error.message : String(error) } }
-        this.store.atomic(() => this.runtime.push(approval.sessionId, { type: 'approval-result', approvalId: id, command, ...result }))
-      })()
-    }
+    const saved = this.get(id)!
     this.engine.changed(ticket.id)
     this.bus.emit({ type: 'approval.updated', approvalId: id, ticketId: ticket.id })
-    return { ...this.get(id)!, ...(grantId ? { grantId } : {}) }
+    if (runInline) queueMicrotask(() => { void this.executeApproved(id) })
+    return { ...saved, ...(grantId ? { grantId } : {}) }
+  }
+
+  /**
+   * Executes one approved action at most once.
+   * Uses an atomic `'approved' -> 'executing'` CAS lock so concurrent runs or Effects retries can never execute the
+   * same approval twice; catches all failures into tool-error messages instead of throwing (preventing retry replay).
+   */
+  async executeApproved(id: string): Promise<void> {
+    const claimed = this.store.sqlite.prepare(
+      `UPDATE approvals SET status = 'executing' WHERE id = ? AND status = 'approved'`,
+    ).run(id).changes
+    if (claimed === 0) return
+
+    const approval = this.get(id)
+    if (!approval) return
+
+    const ticket = this.safeTicket(approval.ticketId)
+    if (!ticket || ticket.ended) {
+      this.store.db.update(schema.approvals).set({ status: 'expired' }).where(eq(schema.approvals.id, id)).run()
+      if (ticket) {
+        this.engine.changed(ticket.id)
+        this.bus.emit({ type: 'approval.updated', approvalId: id, ticketId: ticket.id })
+      }
+      return
+    }
+
+    this.engine.changed(ticket.id)
+    this.bus.emit({ type: 'approval.updated', approvalId: id, ticketId: ticket.id })
+
+    const command = String(approval.input.command ?? '')
+    const ctx: ApprovalExecutionContext = {
+      ticketId: ticket.id,
+      sessionId: approval.sessionId,
+      cwd: String(approval.input.cwd ?? ticket.directory),
+    }
+
+    if (approval.tool === 'shell') {
+      const wrapped = this.wrapShell
+        ? this.wrapShell(ticket, command, ctx.cwd)
+        : { command, timeoutMs: this.engine.execution().timeoutMinutes * 60_000 }
+      // Wait past timeoutMs + SIGKILL grace so jobs.run() always resolves with the final JobResult instead of
+      // promoting to background (which would flip status to 'executed' early or cause a double wake).
+      const foregroundMs = Math.min(wrapped.timeoutMs + 10_000, 2_147_483_647)
+      const env = (approval.input.env as Record<string, string> | undefined) ?? this.envFor?.(ticket) ?? {}
+      try {
+        const jobRes = await this.runtime.jobs.run({
+          sessionId: approval.sessionId,
+          command: wrapped.command,
+          cwd: ctx.cwd,
+          env,
+          foregroundMs,
+          timeoutMs: wrapped.timeoutMs,
+          promotable: false,
+        })
+        this.store.atomic(() => {
+          this.store.db.update(schema.approvals).set({ status: 'executed' })
+            .where(and(eq(schema.approvals.id, id), eq(schema.approvals.status, 'executing'))).run()
+          const fresh = this.safeTicket(ticket.id)
+          if (fresh && !fresh.ended && jobRes.status !== 'running') {
+            this.runtime.push(approval.sessionId, {
+              type: 'job',
+              jobId: jobRes.jobId,
+              command,
+              status: jobRes.status,
+              exitCode: jobRes.exitCode,
+              output: this.runtime.blobs.spill('shell-output', jobRes.output),
+              durationMs: jobRes.durationMs,
+            }, { wake: true })
+          }
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        this.store.atomic(() => {
+          this.store.db.update(schema.approvals).set({ status: 'executed' })
+            .where(and(eq(schema.approvals.id, id), eq(schema.approvals.status, 'executing'))).run()
+          const fresh = this.safeTicket(ticket.id)
+          if (fresh && !fresh.ended) {
+            this.runtime.push(approval.sessionId, {
+              type: 'approval-result',
+              approvalId: id,
+              command,
+              error: message,
+            }, { wake: true })
+          }
+        })
+      }
+      this.engine.changed(ticket.id)
+      this.bus.emit({ type: 'approval.updated', approvalId: id, ticketId: ticket.id })
+      return
+    }
+
+    let result: { output?: string; error?: string }
+    try {
+      const exact = this.executors.get(approval.tool)
+      if (exact) {
+        result = { output: await exact(approval.input, ctx) }
+      } else {
+        let ran: Promise<string> | undefined
+        for (const resolver of this.dynamicExecutors) {
+          ran = resolver(approval.tool, approval.input, ctx)
+          if (ran !== undefined) break
+        }
+        result = ran !== undefined
+          ? { output: await ran }
+          : { error: `没有 ${approval.tool} 的执行器` }
+      }
+    } catch (error) {
+      result = { error: error instanceof Error ? error.message : String(error) }
+    }
+
+    this.store.atomic(() => {
+      this.store.db.update(schema.approvals).set({ status: 'executed' })
+        .where(and(eq(schema.approvals.id, id), eq(schema.approvals.status, 'executing'))).run()
+      const fresh = this.safeTicket(ticket.id)
+      if (fresh && !fresh.ended) {
+        this.runtime.push(approval.sessionId, {
+          type: 'approval-result',
+          approvalId: id,
+          command,
+          ...result,
+        }, { wake: true })
+      }
+    })
+    this.engine.changed(ticket.id)
+    this.bus.emit({ type: 'approval.updated', approvalId: id, ticketId: ticket.id })
+  }
+
+  /**
+   * Startup crash recovery: approvals left in `'executing'` when the host stopped are NEVER auto-replayed.
+   * Marks them `'interrupted'`, audits the interruption, and wakes active sessions to inspect actual state first.
+   * Returns the set of notified session IDs so runtime job recovery does not send a duplicate notification.
+   */
+  recover(): Set<string> {
+    const stuck = this.store.db.select().from(schema.approvals).where(eq(schema.approvals.status, 'executing')).all()
+    const affected = new Set<string>()
+    if (!stuck.length) return affected
+    this.store.atomic(() => {
+      for (const row of stuck) {
+        const updated = this.store.db.update(schema.approvals).set({ status: 'interrupted' })
+          .where(and(eq(schema.approvals.id, row.id), eq(schema.approvals.status, 'executing'))).run()
+        if (updated.changes === 0) continue
+        const command = String(row.input.command ?? '')
+        this.audit({
+          ticketId: row.ticketId,
+          actor: 'system',
+          action: 'approval',
+          tool: row.tool,
+          input: command,
+          risk: row.risk,
+          decision: 'interrupted',
+          reason: '宿主进程重启导致已批准操作执行中断（未自动重跑）',
+        })
+        const ticket = this.safeTicket(row.ticketId)
+        if (ticket && !ticket.ended) {
+          affected.add(row.sessionId)
+          this.runtime.push(row.sessionId, {
+            type: 'approval-result',
+            approvalId: row.id,
+            command,
+            error: '[系统提示] 已批准的操作在执行中途因宿主进程重启而中断，为安全起见未自动重跑，请先自行检查刚才那一步的实际现场状态，搞清楚后再向主人自然汇报（若确实未完成且仍需执行，请重新发起批准申请）。',
+          }, { wake: true })
+        }
+        this.store.afterCommit(() => {
+          this.engine.changed(row.ticketId)
+          this.bus.emit({ type: 'approval.updated', approvalId: row.id, ticketId: row.ticketId })
+        })
+      }
+    })
+    return affected
+  }
+
+  private safeTicket(id: string): Ticket | undefined {
+    try { return this.engine.ticket(id) } catch { return undefined }
   }
 
   audit(entry: { ticketId?: string | null; actor: string; action: string; tool?: string | null; input?: string | null; risk?: string | null; decision: string; reason?: string | null }): void {
@@ -360,6 +541,10 @@ export class Reviewer {
   access?: LocalAccess
   /** Whether a task's shell runs in the Docker sandbox (which sees only its directory and the allowed folders). */
   sandboxed?: (ticket: Ticket) => boolean
+  /** Wraps an approved shell command with the same Docker sandbox and timeout limits as worker execution. */
+  wrapShell?: (ticket: Ticket, command: string, cwd: string) => { command: string; timeoutMs: number }
+  /** Durable outbox enqueue hook called inside `decide()`'s atomic transaction when an approval is granted. */
+  enqueueApproval?: (approvalId: string) => void
 
   private escalate(ticket: Ticket, sessionId: string, command: string, cwd: string, risk: Risk, reason: string): GateDecision {
     return this.escalateAction(ticket, sessionId, 'shell', command, { command, cwd, env: this.envFor?.(ticket) ?? {} }, risk, reason)
@@ -402,11 +587,17 @@ export class Reviewer {
     } catch { /* the plain card is enough */ }
   }
 
-  private executors = new Map<string, (input: Record<string, unknown>) => Promise<string>>()
+  private executors = new Map<string, ApprovalExecutor>()
+  private dynamicExecutors: DynamicApprovalExecutor[] = []
 
   /** How an approved action of a non-shell tool (an MCP call) is carried out. */
-  registerExecutor(tool: string, run: (input: Record<string, unknown>) => Promise<string>): void {
+  registerExecutor(tool: string, run: ApprovalExecutor): void {
     this.executors.set(tool, run)
+  }
+
+  /** Registers a dynamic executor resolved at approval time using the approved ticket/session context. */
+  registerDynamicExecutor(resolve: DynamicApprovalExecutor): void {
+    this.dynamicExecutors.push(resolve)
   }
 
   /**

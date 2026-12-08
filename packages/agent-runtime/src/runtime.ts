@@ -213,16 +213,21 @@ export class AgentRuntime {
   }
 
   /** At startup: sessions that were mid-turn get a recovery note; killed jobs are reported to their sessions. */
-  recover(note: (session: SessionRecord) => unknown): void {
+  recover(note: (session: SessionRecord) => unknown, shouldWake: (sessionId: string) => boolean = () => true): void {
     const killed = this.jobs.recover()
-    const interrupted = this.store.db.select().from(schema.sessions).where(sql`${schema.sessions.state} IN ('running','queued')`).all()
+    const interrupted = this.store.db.select().from(schema.sessions)
+      .where(sql`${schema.sessions.state} IN ('running','queued')`).all()
+      .filter(row => !this.running.has(row.id))
     this.store.atomic(() => {
       for (const row of interrupted) {
         this.store.db.update(schema.sessions).set({ state: 'idle' }).where(eq(schema.sessions.id, row.id)).run()
         const session = this.session(row.id)!
         this.push(row.id, note(session))
       }
-      for (const job of killed) this.push(job.sessionId, { type: 'job', jobId: job.id, command: job.command, status: 'killed', output: '服务重启时被终止' }, { wake: false })
+      for (const job of killed) {
+        if (!shouldWake(job.sessionId)) continue
+        this.push(job.sessionId, { type: 'job', jobId: job.id, command: job.command, status: 'killed', output: '服务重启时被终止' }, { wake: true })
+      }
     })
     // Wake whatever has input waiting (including inputs queued before the restart).
     const waiting = this.store.db.selectDistinct({ id: schema.sessionInbox.sessionId }).from(schema.sessionInbox)

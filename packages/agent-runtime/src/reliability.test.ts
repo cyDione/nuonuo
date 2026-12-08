@@ -120,4 +120,66 @@ describe('jobs a crash left behind', () => {
     expect(child.signalCode).toBe('SIGKILL')
     expect(shellFor('ls', 'linux')).toEqual(['bash', ['-lc', 'ls']])
   })
+
+  it('wakes active sessions whose orphaned jobs were killed on recover, and respects shouldWake filter', async () => {
+    const seen: string[] = []
+    setup(opts => { seen.push(lastUserText(opts)); return { text: 'checked after job kill' } })
+    runtime.register(def({
+      formatInbox: items => items.map(i => (i.payload.type === 'job' ? `JOB:${i.payload.jobId}:${i.payload.status}` : String(i.payload.text ?? ''))).join('\n'),
+    }))
+    const activeSid = runtime.createSession('test', 'router')
+    const skippedSid = runtime.createSession('test', 'router')
+    store.db.insert(schema.jobs).values({ id: 'job_active', sessionId: activeSid, command: 'sleep 10', cwd: '/', status: 'running', startedAt: Date.now() }).run()
+    store.db.insert(schema.jobs).values({ id: 'job_skipped', sessionId: skippedSid, command: 'sleep 10', cwd: '/', status: 'running', startedAt: Date.now() }).run()
+
+    runtime.recover(() => ({ text: 'recovered' }), sid => sid !== skippedSid)
+    await settle()
+
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toContain('JOB:job_active:killed')
+    expect(runtime.pending(skippedSid)).toHaveLength(0)
+    expect(runtime.history(skippedSid)).toHaveLength(0)
+  })
+
+  it('does not release a job early on promote() when promotable is false', async () => {
+    const { Jobs } = await import('./jobs')
+    store = openStore(':memory:')
+    let bgCalled = 0
+    const jobs = new Jobs(store, () => { bgCalled++ })
+    const running = jobs.run({
+      sessionId: 'ses_apv',
+      command: 'sleep 0.25 && echo full-done',
+      cwd: '/tmp',
+      env: {},
+      foregroundMs: 5_000,
+      timeoutMs: 5_000,
+      promotable: false,
+    })
+    await new Promise(r => setTimeout(r, 40))
+    expect(jobs.promote('ses_apv')).toBe(0)
+    const res = await running
+    expect(res.status).toBe('exited')
+    expect(res.exitCode).toBe(0)
+    expect(res.output).toContain('full-done')
+    expect(bgCalled).toBe(0)
+  })
+})
+
+describe('Blobs.spill first-line pointer', () => {
+  it('prepends the blob id on line 1 within 300 chars and pages the full 20,000-char payload', () => {
+    setup(() => ({ text: 'ok' }))
+    const huge = `${'A'.repeat(10_000)}${'B'.repeat(10_000)}`
+    const spilled = runtime.blobs.spill('shell-output', huge)
+    const firstLine = spilled.split('\n')[0] ?? ''
+    const match = firstLine.match(/blob_[A-Za-z0-9_-]+/)
+    expect(firstLine).toMatch(/^\[spilled full=20000 chars -> blob_[A-Za-z0-9_-]+\]$/)
+    expect(firstLine.length).toBeLessThan(100)
+    expect(match).toBeTruthy()
+    const page1 = runtime.recall(match![0], 1)
+    const page2 = runtime.recall(match![0], 2)
+    expect(page1).toContain('第 1/2 页')
+    expect(page1).toContain('A'.repeat(100))
+    expect(page2).toContain('第 2/2 页')
+    expect(page2).toContain('B'.repeat(100))
+  })
 })

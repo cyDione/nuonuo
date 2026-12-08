@@ -3,7 +3,7 @@ import { generateOf, lastUserText, streamOf, systemText, type Scripted } from '@
 import { kvSet, newId, openStore, schema, type Store } from '@nuonuo/db'
 import { MemorySecrets, ModelHub } from '@nuonuo/models'
 import { MockLanguageModelV4 } from 'ai/test'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -102,7 +102,8 @@ describe('router + workers', () => {
     engine.receiveMessage(cnv, '慢任务：跑一个长命令')
     await settle()
     const [ticket] = engine.tickets()
-    expect(engine.stage(ticket!)).toBe('idle')
+    // Background job `sleep 5` is still running, so stage stays 'working' instead of flashing 'idle'.
+    expect(engine.stage(ticket!)).toBe('working')
     const routed = engine.receiveMessage(cnv, '另外把输出也存一下')
     expect(routed.deliveredTo).toEqual([ticket!.id])
     // The follow-up waits quietly in the router's inbox; it does not wake the router.
@@ -241,5 +242,123 @@ describe('multi-bubble spoken replies & cleanSpokenBubbles sanitizer', () => {
     const row = messages(cnv).find(m => m.id === msgId)!
     expect(row.content).toBe('搞定了\n测试也全过了')
     expect((row.meta as any).bubbles).toEqual(['搞定了', '测试也全过了'])
+  })
+})
+
+describe('PR 1: chain of recall (blob pointers + ticket edges) and concurrent delivery guard', () => {
+  it('preserves blob_* pointers in recall(ses_...) for both new and legacy 20,000-char spilled outputs and exposes session/subagents/artifacts on recall(tkt_...)', async () => {
+    const { engine, conversation } = await setup()
+    const cnv = conversation()
+    const { triggerId } = engine.receiveMessage(cnv, '生成报告')
+    const ticket = engine.startTask({ conversationId: cnv, triggerIds: [triggerId], title: '长输出调研' })
+    await settle()
+
+    // Create a deliverable artifact and a child subagent on this ticket.
+    writeFileSync(join(ticket.directory, 'report.md'), '# 调研报告\n')
+    engine.report(ticket.id, { status: 'ready', summary: '已完成调研', files: ['report.md'] })
+    const subId = runtime.createSession('subagent', 'subagent', { ticketId: ticket.id, meta: { parent: ticket.sessionId, job: '子查证' } })
+    const [art] = engine.artifacts({ ticketId: ticket.id })
+    expect(art).toBeDefined()
+
+    // 1. recall('tkt_...') must expose session, subagents, and artifacts forward edges.
+    const tktRecall = runtime.recall(ticket.id)
+    expect(tktRecall).toContain(`session="${ticket.sessionId}"`)
+    expect(tktRecall).toContain(`subagents: ${subId}`)
+    expect(tktRecall).toContain(`artifacts: ${art!.id} (report.md)`)
+
+    // 2. 20,000-char tool output spilled via Blobs.spill keeps blob_* in recall('ses_...') 300-char clip.
+    const bigText = `${'X'.repeat(10_000)}MIDDLE_MARKER${'Y'.repeat(10_000)}`
+    const spilledNew = runtime.blobs.spill('shell-output', bigText)
+    const newBlobId = spilledNew.match(/blob_[A-Za-z0-9_-]+/)![0]!
+    // Also simulate a legacy spilled output where blob_* only appears after 7,200 chars.
+    const legacyBlobId = runtime.blobs.save('shell-output', 'LEGACY_FULL_PAYLOAD')
+    const spilledLegacy = `${'Z'.repeat(7_200)}\n\n…[已截断：完整内容见 ${legacyBlobId}]…`
+
+    runtime.appendEvent(ticket.sessionId, 'message', {
+      role: 'tool',
+      content: [
+        { type: 'tool-result', toolCallId: 'c1', toolName: 'shell', output: { type: 'text', value: spilledNew } },
+        { type: 'tool-result', toolCallId: 'c2', toolName: 'shell', output: { type: 'text', value: spilledLegacy } },
+      ],
+    })
+
+    const sesRecall = runtime.recall(ticket.sessionId)
+    expect(sesRecall).toContain(newBlobId)
+    expect(sesRecall).toContain(`[blobs: ${legacyBlobId}]`)
+    expect(runtime.recall(newBlobId, 1)).toContain('X'.repeat(50))
+    expect(runtime.recall(newBlobId, 2)).toContain('MIDDLE_MARKER')
+    expect(runtime.recall(legacyBlobId, 1)).toContain('LEGACY_FULL_PAYLOAD')
+  })
+
+  it('rejects ambiguous reply() without ticket_id when >= 2 finished tasks have undelivered results, then delivers each cleanly with explicit ticket_id', async () => {
+    store = openStore(':memory:')
+    const home = mkdtempSync(join(tmpdir(), 'sa-multi-deliv-'))
+    const toolResults: any[] = []
+    let phase = 0
+    const play = (opts: any): Scripted => {
+      const sys = systemText(opts)
+      const lastRole = opts.prompt.at(-1)?.role as string
+      if (!sys.includes("You are the owner's personal assistant")) return { text: 'worker idle' }
+      if (lastRole === 'tool') {
+        const res = opts.prompt.at(-1).content
+        toolResults.push(res)
+        const text = JSON.stringify(res)
+        if (text.includes('multiple finished tasks with undelivered results')) {
+          // Router recovers by calling reply separately with explicit ticket_ids!
+          const tktIds = [...text.matchAll(/tkt_[a-z0-9]+/g)].map(m => m[0]!)
+          return {
+            calls: tktIds.map((id, i) => ({ name: 'reply', input: { conversation_id: cnvId, ticket_id: id, text: `这是第 ${i + 1} 份结果` } })),
+          }
+        }
+        return { text: 'done' }
+      }
+      if (phase++ === 0) {
+        // First attempt: Router forgets ticket_id while 2 tasks have undelivered results.
+        return { calls: [{ name: 'reply', input: { conversation_id: cnvId, text: '两个都做好啦' } }] }
+      }
+      return { text: 'done' }
+    }
+    const model = new MockLanguageModelV4({ doStream: async o => streamOf(play(o)), doGenerate: async o => generateOf(play(o)) })
+    const hub = new ModelHub(store, new MemorySecrets(), { language: () => model, embedding: () => { throw new Error('x') } })
+    hub.saveRole('router', { chain: [{ providerId: hub.createProvider({ kind: 'openai', name: 'm', apiKey: 'k' }).id, model: 'm' }] })
+    const bus = new Bus()
+    runtime = new AgentRuntime(store, hub, bus)
+    const engine = new Engine(store, runtime, bus, { home })
+    registerAgents(store, runtime, engine)
+
+    const cnvId = newId('cnv')
+    store.db.insert(schema.conversations).values({ id: cnvId, title: '并发交付', createdAt: Date.now(), updatedAt: Date.now() }).run()
+    const trg1 = newId('trg')
+    const trg2 = newId('trg')
+    const now = Date.now()
+    engine.ensureThread(cnvId)
+    store.db.insert(schema.triggers).values([
+      { id: trg1, threadId: `webchat:${cnvId}`, source: 'webchat', actor: 'owner', human: true, text: '做A', at: now },
+      { id: trg2, threadId: `webchat:${cnvId}`, source: 'webchat', actor: 'owner', human: true, text: '做B', at: now + 1 },
+    ]).run()
+    const t1 = engine.startTask({ conversationId: cnvId, triggerIds: [trg1], title: '任务A' })
+    const t2 = engine.startTask({ conversationId: cnvId, triggerIds: [trg2], title: '任务B' })
+    await settle()
+
+    writeFileSync(join(t1.directory, 'a.txt'), 'AAA')
+    writeFileSync(join(t2.directory, 'b.txt'), 'BBB')
+    store.atomic(() => {
+      engine.report(t1.id, { status: 'ready', summary: 'A完成', files: ['a.txt'] })
+      engine.report(t2.id, { status: 'ready', summary: 'B完成', files: ['b.txt'] })
+    })
+    expect(engine.undeliveredTickets(cnvId).map(t => t.id).sort()).toEqual([t1.id, t2.id].sort())
+    await settle()
+
+    // First ambiguous reply was rejected with explicit error naming both ticket IDs.
+    expect(JSON.stringify(toolResults[0])).toContain('multiple finished tasks with undelivered results')
+    expect(JSON.stringify(toolResults[0])).toContain(t1.id)
+    expect(JSON.stringify(toolResults[0])).toContain(t2.id)
+
+    // Subsequent explicit replies attached each task's own file without dropping anything!
+    const assistantMsgs = messages(cnvId).filter(m => m.role === 'assistant')
+    expect(assistantMsgs).toHaveLength(2)
+    const attachedNames = assistantMsgs.flatMap(m => ((m.meta as any).attachments ?? []).map((a: any) => a.name)).sort()
+    expect(attachedNames).toEqual(['a.txt', 'b.txt'])
+    expect(engine.undeliveredTickets(cnvId)).toEqual([])
   })
 })
