@@ -69,20 +69,47 @@ export function Mascot({ color, size = 28, mood = 'idle', className, track }: { 
   useEffect(() => {
     if (!track || matchMedia('(prefers-reduced-motion: reduce)').matches) return
     let frame = 0
+    let box: DOMRect | null = null
+    let boxAt = 0
+    let dirty = true
+    let lastX = 0
+    let lastY = 0
+    const measure = () => {
+      const el = root.current
+      if (!el) return
+      box = el.getBoundingClientRect()
+      boxAt = performance.now()
+      dirty = false
+    }
+    measure()
+    const markDirty = () => { dirty = true }
     const onMove = (e: PointerEvent) => {
+      if (document.hidden || document.documentElement.classList.contains('blurred')) return
+      lastX = e.clientX
+      lastY = e.clientY
       if (frame) return
       frame = requestAnimationFrame(() => {
         frame = 0
-        const box = root.current?.getBoundingClientRect()
+        if (document.hidden || document.documentElement.classList.contains('blurred')) return
+        if ((!box || box.width === 0 || dirty) && performance.now() - boxAt >= 500) {
+          measure()
+        }
         if (!box || !eyes.current) return
-        const dx = e.clientX - (box.left + box.width / 2), dy = e.clientY - (box.top + box.height * 0.52)
+        const dx = lastX - (box.left + box.width / 2), dy = lastY - (box.top + box.height * 0.52)
         const d = Math.hypot(dx, dy) || 1
         const k = Math.min(1, d / 280)
         eyes.current.style.transform = `translate(${(dx / d) * 3.2 * k}px, ${(dy / d) * 2.2 * k}px)`
       })
     }
-    addEventListener('pointermove', onMove)
-    return () => { removeEventListener('pointermove', onMove); cancelAnimationFrame(frame) }
+    addEventListener('pointermove', onMove, { passive: true })
+    addEventListener('resize', markDirty, { passive: true })
+    addEventListener('scroll', markDirty, { capture: true, passive: true })
+    return () => {
+      removeEventListener('pointermove', onMove)
+      removeEventListener('resize', markDirty)
+      removeEventListener('scroll', markDirty, { capture: true })
+      cancelAnimationFrame(frame)
+    }
   }, [track])
 
   const m = shown

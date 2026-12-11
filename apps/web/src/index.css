@@ -288,15 +288,15 @@ select.appearance-none::picker-icon {
 @keyframes sheet-up { from { transform: translateY(100%) } }
 
 /* ── v4 desktop shell (Figma "v4 · 桌面端") ─────────────────────────────── */
-/* Scrollbars: a thin pill that shows while scrolling or when the pointer is over the scroll area. */
+/* Scrollbars: a thin pill that shows while scrolling or when hovering the thumb directly (avoids universal hover style recalc). */
 * { scrollbar-width: thin; scrollbar-color: transparent transparent; }
-*:hover, .is-scrolling { scrollbar-color: var(--thumb) transparent; }
+.is-scrolling { scrollbar-color: var(--thumb) transparent; }
 ::-webkit-scrollbar { width: 12px; height: 12px; background: transparent; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-thumb { border: 4px solid transparent; border-radius: 99px; background-clip: padding-box; background-color: transparent; min-height: 40px; transition: background-color 300ms; }
-:hover::-webkit-scrollbar-thumb, .is-scrolling::-webkit-scrollbar-thumb { background-color: var(--thumb); }
+.is-scrolling::-webkit-scrollbar-thumb { background-color: var(--thumb); }
 ::-webkit-scrollbar-thumb:hover { border-width: 3px; background-color: var(--thumb-hover); }
-@supports not selector(::-webkit-scrollbar) { *:hover, .is-scrolling { scrollbar-color: var(--thumb) transparent; } }
+@supports not selector(::-webkit-scrollbar) { .is-scrolling { scrollbar-color: var(--thumb) transparent; } }
 
 /* The window: on the desktop app the page is the whole window, title bar included. */
 .drag { -webkit-app-region: drag; app-region: drag; }
@@ -362,10 +362,9 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
   opacity: 0.8; animation: flow 18s ease-in-out infinite alternate; }
 .flow[data-tone="lilac"]::before { animation-delay: -9s; }
 .flow[data-tone="teal"]::before { animation-delay: -4s; animation-duration: 22s; }
-.flow::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: 0.32; mix-blend-mode: overlay; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .6 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
-.flow.tilt::after { opacity: 0.32; transition: none; }
-.flow.tilt[data-hover]::after { opacity: 0.5; background: radial-gradient(240px circle at var(--mx, 50%) var(--my, 50%), rgb(255 255 255 / 0.5), transparent 70%), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .6 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
-html.blurred .flow::before { animation-play-state: paused; }
+.flow::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: 0.24; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Crect x='2' y='3' width='1' height='1' fill='%23fff' fill-opacity='.35'/%3E%3Crect x='9' y='1' width='1' height='1' fill='%23fff' fill-opacity='.22'/%3E%3Crect x='17' y='5' width='1' height='1' fill='%23fff' fill-opacity='.3'/%3E%3Crect x='22' y='2' width='1' height='1' fill='%23000' fill-opacity='.14'/%3E%3Crect x='5' y='10' width='1' height='1' fill='%23000' fill-opacity='.16'/%3E%3Crect x='13' y='8' width='1' height='1' fill='%23fff' fill-opacity='.28'/%3E%3Crect x='20' y='12' width='1' height='1' fill='%23fff' fill-opacity='.24'/%3E%3Crect x='1' y='16' width='1' height='1' fill='%23fff' fill-opacity='.2'/%3E%3Crect x='8' y='18' width='1' height='1' fill='%23fff' fill-opacity='.34'/%3E%3Crect x='15' y='15' width='1' height='1' fill='%23000' fill-opacity='.14'/%3E%3Crect x='23' y='19' width='1' height='1' fill='%23fff' fill-opacity='.26'/%3E%3Crect x='4' y='22' width='1' height='1' fill='%23fff' fill-opacity='.25'/%3E%3Crect x='12' y='21' width='1' height='1' fill='%23000' fill-opacity='.12'/%3E%3Crect x='18' y='23' width='1' height='1' fill='%23fff' fill-opacity='.3'/%3E%3C/svg%3E"); }
+.flow.tilt::after { opacity: 0.24; transition: none; }
+.flow.tilt[data-hover]::after { opacity: 0.42; background: radial-gradient(240px circle at var(--mx, 50%) var(--my, 50%), rgb(255 255 255 / 0.26), transparent 70%), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Crect x='2' y='3' width='1' height='1' fill='%23fff' fill-opacity='.35'/%3E%3Crect x='9' y='1' width='1' height='1' fill='%23fff' fill-opacity='.22'/%3E%3Crect x='17' y='5' width='1' height='1' fill='%23fff' fill-opacity='.3'/%3E%3Crect x='22' y='2' width='1' height='1' fill='%23000' fill-opacity='.14'/%3E%3Crect x='5' y='10' width='1' height='1' fill='%23000' fill-opacity='.16'/%3E%3Crect x='13' y='8' width='1' height='1' fill='%23fff' fill-opacity='.28'/%3E%3Crect x='20' y='12' width='1' height='1' fill='%23fff' fill-opacity='.24'/%3E%3Crect x='1' y='16' width='1' height='1' fill='%23fff' fill-opacity='.2'/%3E%3Crect x='8' y='18' width='1' height='1' fill='%23fff' fill-opacity='.34'/%3E%3Crect x='15' y='15' width='1' height='1' fill='%23000' fill-opacity='.14'/%3E%3Crect x='23' y='19' width='1' height='1' fill='%23fff' fill-opacity='.26'/%3E%3Crect x='4' y='22' width='1' height='1' fill='%23fff' fill-opacity='.25'/%3E%3Crect x='12' y='21' width='1' height='1' fill='%23000' fill-opacity='.12'/%3E%3Crect x='18' y='23' width='1' height='1' fill='%23fff' fill-opacity='.3'/%3E%3C/svg%3E"); }
 @keyframes flow { 0% { transform: translate(0, 0) rotate(0deg) } 50% { transform: translate(7%, -5%) rotate(14deg) scale(1.06) } 100% { transform: translate(-6%, 5%) rotate(-10deg) scale(1.1) } }
 
 /*
@@ -377,10 +376,18 @@ html.blurred .flow::before { animation-play-state: paused; }
 .liquid::before, .liquid::after { content: ""; position: absolute; z-index: -1; pointer-events: none; border-radius: 50%; }
 .liquid::before { width: 90%; height: 110%; left: -25%; top: -45%; background: radial-gradient(closest-side, color-mix(in oklab, var(--l1) 62%, white), transparent); opacity: 0.85; animation: liquid-a 17s ease-in-out infinite alternate; }
 .liquid::after { width: 85%; height: 110%; right: -20%; bottom: -50%; background: radial-gradient(closest-side, color-mix(in oklab, var(--l2) 85%, black), transparent); opacity: 0.8; animation: liquid-b 21s ease-in-out infinite alternate; }
-.liquid { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"), linear-gradient(135deg, var(--l1), var(--l2)); }
+.liquid { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Crect x='2' y='3' width='1' height='1' fill='%23fff' fill-opacity='.12'/%3E%3Crect x='9' y='1' width='1' height='1' fill='%23fff' fill-opacity='.08'/%3E%3Crect x='17' y='5' width='1' height='1' fill='%23fff' fill-opacity='.11'/%3E%3Crect x='5' y='10' width='1' height='1' fill='%23000' fill-opacity='.06'/%3E%3Crect x='13' y='8' width='1' height='1' fill='%23fff' fill-opacity='.1'/%3E%3Crect x='20' y='12' width='1' height='1' fill='%23fff' fill-opacity='.09'/%3E%3Crect x='8' y='18' width='1' height='1' fill='%23fff' fill-opacity='.12'/%3E%3Crect x='15' y='15' width='1' height='1' fill='%23000' fill-opacity='.06'/%3E%3Crect x='23' y='19' width='1' height='1' fill='%23fff' fill-opacity='.09'/%3E%3Crect x='4' y='22' width='1' height='1' fill='%23fff' fill-opacity='.1'/%3E%3Crect x='18' y='23' width='1' height='1' fill='%23fff' fill-opacity='.1'/%3E%3C/svg%3E"), linear-gradient(135deg, var(--l1), var(--l2)); }
 @keyframes liquid-a { 0% { transform: translate(0, 0) scale(1) } 50% { transform: translate(38%, 22%) scale(1.15) } 100% { transform: translate(12%, 48%) scale(0.95) } }
 @keyframes liquid-b { 0% { transform: translate(0, 0) scale(1) } 50% { transform: translate(-36%, -30%) scale(1.1) } 100% { transform: translate(-10%, -52%) scale(1.2) } }
-html.blurred .liquid::before, html.blurred .liquid::after { animation-play-state: paused; }
+html.blurred .flow::before,
+html.blurred .liquid::before,
+html.blurred .liquid::after,
+html.blurred .mascot *,
+html.blurred .ping-soft,
+html.blurred .glow,
+html.blurred .glow-corner,
+html.blurred .wave-bar,
+html.blurred .progress::after { animation-play-state: paused !important; }
 
 /* A Markdown document read in a sheet (灵魂, 记忆). */
 .prose-doc { font-size: 14px; line-height: 1.7; word-break: break-word; text-wrap: pretty; }

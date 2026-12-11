@@ -6,9 +6,8 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlarmClock, ArrowUp, CornerDownLeft, Inbox, MessageCircle, type LucideIcon } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import { api, type Conversation, type Message, type Routine } from './api'
+import { MemoMarkdown } from './chat-perf'
 import { Avatar, usePersona } from './persona'
 import { MOD } from './prefs'
 import { desktop } from './shell'
@@ -81,8 +80,8 @@ export function QuickAsk() {
           className={cx('press no-drag flex size-9 shrink-0 items-center justify-center rounded-full transition-colors', text.trim() ? 'bg-accent text-accent-fg' : 'bg-sunken text-faint')}><ArrowUp size={17} /></button>
       </div>
       {sentAt ? <div className="anim-rise max-h-[50vh] overflow-y-auto border-t border-line px-5 py-4 text-[14px]">
-        {bubbles.length > 1 ? <div className="space-y-1.5">{bubbles.map((b, i) => <div key={i} className="prose-chat selectable"><ReactMarkdown remarkPlugins={[remarkGfm]}>{b}</ReactMarkdown></div>)}</div>
-          : answer ? <div className="prose-chat selectable"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer}</ReactMarkdown></div>
+        {bubbles.length > 1 ? <div className="space-y-1.5">{bubbles.map((b, i) => <MemoMarkdown key={i} content={b} className="prose-chat selectable" />)}</div>
+          : answer ? <MemoMarkdown content={answer} className="prose-chat selectable" />
           : <span className="flex items-center gap-2 text-faint">{tx('已交给{0}，它在想…', persona.name)}</span>}
       </div> : picks.length > 0 && <div className="border-t border-line px-2 pt-2 pb-1.5">
         <div className="px-2.5 pb-1 text-[11px] font-medium text-faint">{tx('接着聊')}</div>

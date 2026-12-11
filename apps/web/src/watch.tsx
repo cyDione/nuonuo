@@ -15,7 +15,12 @@ const host = (url: string) => { try { return new URL(url).host } catch { return 
 const minutes = (from: number) => Math.max(1, Math.round((Date.now() - from) / 60_000))
 
 export function BrowserWatch({ t }: { t: Ticket }) {
-  const state = useQuery({ queryKey: ['browser', t.id], queryFn: () => api.get<{ state: { url: string; title: string; handoff: boolean } | null; steps: BrowserStep[] }>(`/browser/${t.id}/state`), refetchInterval: 4_000 })
+  const state = useQuery({
+    queryKey: ['browser', t.id],
+    queryFn: () => api.get<{ state: { url: string; title: string; handoff: boolean } | null; steps: BrowserStep[] }>(`/browser/${t.id}/state`),
+    refetchInterval: t.stage === 'working' ? 4_000 : false,
+    refetchIntervalInBackground: false,
+  })
   const stop = useMutation({ mutationFn: () => api.post(`/tickets/${t.id}/stop`) })
   const [looking, setLooking] = useState(false)
   const [big, setBig] = useState<number | null>(null)

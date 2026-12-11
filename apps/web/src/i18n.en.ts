@@ -1555,4 +1555,6 @@ export const EN: Record<string, string> = {
   "处理中…": "Submitting…",
   "提交失败：{0}": "Could not submit: {0}",
   "可多选": "Select multiple",
+  "查看更早的 {0} 条消息": "Load {0} earlier messages",
+  "展开全部（还有 {0} 条）": "Show all ({0} earlier)",
 }

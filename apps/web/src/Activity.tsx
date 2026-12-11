@@ -12,6 +12,7 @@ import { api, type ActivityEvent, type FeedIcon, type FeedItem } from './api'
 import { openTask } from './live'
 import { Avatar, usePersona } from './persona'
 import { SourceIcon, SourceName } from './icons'
+import { useFeed } from './queries'
 import { cx } from './ui'
 import { go } from './route'
 import { locale, tx } from './i18n'
@@ -24,7 +25,7 @@ function dayLabel(at: number) {
   return days === 0 ? tx('今天') : days === 1 ? tx('昨天') : tx('{0} 月 {1} 日', d.getMonth() + 1, d.getDate())
 }
 
-export const useFeed = () => useQuery({ queryKey: ['feed'], queryFn: () => api.get<{ items: FeedItem[]; unseen: number }>('/feed') })
+export { useFeed } from './queries'
 
 /** One row of the page: a change it posted, or something it noticed on its own and is asking about. */
 type Entry = { at: number; key: string; item?: FeedItem; noticed?: ActivityEvent }

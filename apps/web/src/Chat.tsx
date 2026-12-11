@@ -9,11 +9,10 @@ import { MotionGrid, MotionGridCells } from '@animate-ui/react/primitives/motion
 import { Particles, ParticlesEffect } from '@animate-ui/react/primitives/effects/particles'
 import { SplittingText } from '@animate-ui/react/primitives/texts/splitting'
 import { AlarmClock, AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Check, ChevronDown, ChevronLeft, Copy, ExternalLink, FileText, Layers, Mic, Paperclip, Pencil, Plane, Plus, Reply, RotateCcw, Scale, Square, Tag, Undo2, Upload as UploadIcon, type LucideIcon } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { getPrefs, usePrefs } from './prefs'
-import { api, ApiError, upload, type Artifact, type Conversation, type Message, type NuonuoSurface, type RolesResponse } from './api'
+import { api, ApiError, upload, type Artifact, type Conversation, type Message, type NuonuoSurface, type RolesResponse, type Upload } from './api'
+import { filterVisibleMessages, INITIAL_VISIBLE_MESSAGES, LOAD_MORE_STEP, MemoMarkdown, sliceMessageWindow } from './chat-perf'
 import { ChatCard, Compacted, FindBar, OpenChip, PendingFiles, QuoteBar, QuoteInBubble, SentFiles, type Pending } from './chatparts'
 import { SurfaceView } from './surface'
 import { getLiveState, pendingReplyPollInterval, useLive } from './live'
@@ -32,6 +31,11 @@ let pendingSend: { id: string; content: string } | undefined
 let pendingPrefill: string | undefined
 /** ⌘K's 「在当前对话里找」 opens the find bar of whichever conversation is on screen. */
 export const FIND_EVENT = 'sa-find'
+
+export interface ComposerHandle {
+  setDraft(value: string, focus?: boolean): void
+  focus(): void
+}
 
 export function prefillComposer(text: string) { pendingPrefill = text; dispatchEvent(new Event('sa-prefill')) }
 
@@ -63,7 +67,6 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
   const title = current?.title ?? thread.data?.conversation.title
   const routerBusy = useLive(s => s.routerState === 'running')
   const [error, setError] = useState<string | null>(null)
-  const [text, setText] = useState('')
   const [learned, setLearned] = useState<Learned[]>([])
   const [files, setFiles] = useState<Pending[]>([])
   const [quote, setQuote] = useState<Message | null>(null)
@@ -71,50 +74,44 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
   const [finding, setFinding] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [note, setNote] = useState<string | null>(null)
-  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const [windowState, setWindowState] = useState<{ id: string | undefined; limit: number }>({ id, limit: INITIAL_VISIBLE_MESSAGES })
+  const visibleLimit = windowState.id === id ? windowState.limit : INITIAL_VISIBLE_MESSAGES
+  const composerRef = useRef<ComposerHandle>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null)
   // Only messages that arrive while the page is open animate in; history appears at once.
   const [mountedAt] = useState(() => Date.now() - 1500)
   const noRouter = roles.data && !roles.data.resolved.router
   const onboarding = useOnboarding()
 
   // Edited messages give way to the corrected one; answers asked again give way to the new answer.
-  const rawMessages = (thread.data?.messages ?? []).filter(m => (m.role === 'user' && !m.meta.edited) || (m.role === 'assistant' && !m.meta.superseded) || (m.role === 'system' && m.meta.kind === 'compacted'))
-  const seenCallIds = new Set<string>()
-  const messages = rawMessages.filter((m, idx) => {
-    if (m.role === 'assistant' && m.meta?.callId) {
-      if (seenCallIds.has(m.meta.callId)) return false
-      seenCallIds.add(m.meta.callId)
-    }
-    const prev = idx > 0 ? rawMessages[idx - 1] : undefined
-    const prevFiles = prev?.attachments?.length ?? prev?.meta?.attachments?.length ?? 0
-    const curFiles = m.attachments?.length ?? m.meta?.attachments?.length ?? 0
-    if (
-      prev &&
-      prev.role === 'assistant' &&
-      m.role === 'assistant' &&
-      prev.content.trim() === m.content.trim() &&
-      curFiles === 0 &&
-      prevFiles === 0 &&
-      (!m.ticketId || !prev.ticketId || prev.ticketId === m.ticketId) &&
-      Math.abs(m.createdAt - prev.createdAt) < 60_000
-    ) {
-      return false
-    }
-    return true
-  })
-  const said = messages.filter(m => m.role !== 'system')
-  const all = (tickets.data?.tickets ?? []).filter(t => t.conversationId === id)
-  const mine = all.filter(t => t.stage !== 'ended')
-  const asks = mine.filter(needsOwner)
-  const renderedSurfaceIds = new Set(
-    messages
-      .map(m => (m.surface ?? (m.meta?.surface as NuonuoSurface | undefined))?.surfaceId)
-      .filter((s): s is string => Boolean(s)),
+  const messages = useMemo(() => filterVisibleMessages(thread.data?.messages ?? []), [thread.data?.messages])
+  const msgWindow = useMemo(() => sliceMessageWindow(messages, visibleLimit, finding), [messages, visibleLimit, finding])
+  const hiddenCountRef = useRef(0)
+  hiddenCountRef.current = msgWindow.hiddenCount
+  const said = useMemo(() => messages.filter(m => m.role !== 'system'), [messages])
+  const { all, asks, working, ended } = useMemo(() => {
+    const all = (tickets.data?.tickets ?? []).filter(t => t.conversationId === id)
+    const mine = all.filter(t => t.stage !== 'ended')
+    const asks = mine.filter(needsOwner)
+    const working = mine.filter(t => t.stage === 'working' || t.stage === 'queued')
+    const ended = all.filter(t => t.stage === 'ended').sort((a, b) => (b.ended?.at ?? 0) - (a.ended?.at ?? 0))[0]
+    return { all, asks, working, ended }
+  }, [tickets.data?.tickets, id])
+  const renderedSurfaceIds = useMemo(
+    () =>
+      new Set(
+        messages
+          .map(m => (m.surface ?? (m.meta?.surface as NuonuoSurface | undefined))?.surfaceId)
+          .filter((s): s is string => Boolean(s)),
+      ),
+    [messages],
   )
-  const working = mine.filter(t => t.stage === 'working' || t.stage === 'queued')
   const last = said.at(-1)
-  const awaitingDelivery = all.some(t => t.ended && Date.now() - t.ended.at < 60_000 && !messages.some(m => (m.ticketId === t.id && m.meta?.result) || m.meta?.result?.ticketId === t.id))
+  const awaitingDelivery = useMemo(
+    () => all.some(t => t.ended && Date.now() - t.ended.at < 60_000 && !messages.some(m => (m.ticketId === t.id && m.meta?.result) || m.meta?.result?.ticketId === t.id)),
+    [all, messages],
+  )
   workingRef.current = working.length > 0
   awaitingDeliveryRef.current = awaitingDelivery
   const thinking = routerBusy && (last?.role === 'user' || awaitingDelivery)
@@ -125,9 +122,40 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
   const atBottom = useRef(true)
   const [behind, setBehind] = useState(false)
   const toBottom = (smooth?: boolean) => { atBottom.current = true; const el = scrollRef.current; if (el) el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' }); setBehind(false) }
-  useLayoutEffect(() => { if (atBottom.current || last?.role === 'user') toBottom(); else setBehind(true) }, [messages.length, last?.id, last?.content.length, busy, asks.length])
-  useEffect(() => { atBottom.current = true; toBottom() }, [id])
+  const toBottomRef = useRef(toBottom)
+  toBottomRef.current = toBottom
+  useLayoutEffect(() => {
+    if (prependAnchorRef.current) return
+    if (atBottom.current || last?.role === 'user') toBottom()
+    else setBehind(true)
+  }, [messages.length, last?.id, last?.content.length, busy, asks.length])
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current
+    if (!anchor) return
+    prependAnchorRef.current = null
+    const el = scrollRef.current
+    if (!el) return
+    const delta = el.scrollHeight - anchor.scrollHeight
+    if (delta > 0) {
+      el.scrollTop = anchor.scrollTop + delta
+      atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+    }
+  }, [msgWindow.startIndex])
+  useEffect(() => { prependAnchorRef.current = null; atBottom.current = true; toBottom() }, [id])
   const onScroll = () => { const el = scrollRef.current; if (!el) return; atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; if (atBottom.current) setBehind(false) }
+
+  const capturePrependAnchor = () => {
+    const el = scrollRef.current
+    if (el) prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
+  }
+  const loadEarlier = () => {
+    capturePrependAnchor()
+    setWindowState({ id, limit: visibleLimit + LOAD_MORE_STEP })
+  }
+  const expandAllMessages = () => {
+    capturePrependAnchor()
+    setWindowState({ id, limit: Number.POSITIVE_INFINITY })
+  }
 
   async function send(content: string, replyTo?: string) {
     setError(null)
@@ -173,7 +201,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
       if (file.size > 50 * 1024 * 1024) { setFiles(v => v.map(f => f.key === key ? { ...f, error: tx('超过 50MB') } : f)); continue }
       upload(file, id).then(u => setFiles(v => v.map(f => f.key === key ? { ...f, upload: u } : f)), e => setFiles(v => v.map(f => f.key === key ? { ...f, error: (e as Error).message } : f)))
     }
-    requestAnimationFrame(() => inputRef.current?.focus())
+    requestAnimationFrame(() => composerRef.current?.focus())
   }
   function removeFile(key: string) {
     const f = files.find(x => x.key === key)
@@ -186,6 +214,8 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     setError(null)
     try { await api.post(path, body); await refresh() } catch (e) { setError((e as Error).message) }
   }
+  const actRef = useRef(act)
+  actRef.current = act
   async function compact() {
     if (!id) return
     setError(null)
@@ -195,17 +225,48 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
       await refresh()
     } catch (e) { setError((e as Error).message) }
   }
-  const startEdit = (m: Message) => setEditing(m.id)
   const recalled = useRef(new Map<string, string>())
+
+  const onMessageAction = useCallback((action: MessageAction, m: Message) => {
+    if (action === 'quote') {
+      setQuote(m)
+      composerRef.current?.focus()
+    } else if (action === 'edit') {
+      setEditing(m.id)
+    } else if (action === 'recall') {
+      recalled.current.set(m.id, m.content)
+      void actRef.current(`/messages/${m.id}/recall`)
+    } else if (action === 'regenerate') {
+      void actRef.current(`/messages/${m.id}/regenerate`)
+    } else if (action === 'reedit') {
+      const t = recalled.current.get(m.id)
+      if (t) composerRef.current?.setDraft(t, true)
+    }
+  }, [])
+  const onCancelEdit = useCallback(() => setEditing(null), [])
+  const onSaveEdit = useCallback((m: Message, content: string) => {
+    setEditing(null)
+    void actRef.current(`/messages/${m.id}/edit`, { content })
+  }, [])
+  const onBubbleStep = useCallback(() => {
+    if (atBottom.current) toBottomRef.current(true)
+  }, [])
 
   // ⌘F finds in this conversation. Keyboard-opened, so it appears without animation.
   useEffect(() => {
     if (!id) return
-    const onKey = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') { e.preventDefault(); setFinding(true) } }
-    const onFind = () => setFinding(true)
+    const openFind = () => {
+      if (hiddenCountRef.current > 0) {
+        const el = scrollRef.current
+        if (el) prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
+        setWindowState({ id, limit: Number.POSITIVE_INFINITY })
+      }
+      setFinding(true)
+    }
+    const onKey = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') { e.preventDefault(); openFind() } }
     addEventListener('keydown', onKey)
-    addEventListener(FIND_EVENT, onFind)
-    return () => { removeEventListener('keydown', onKey); removeEventListener(FIND_EVENT, onFind) }
+    addEventListener(FIND_EVENT, openFind)
+    return () => { removeEventListener('keydown', onKey); removeEventListener(FIND_EVENT, openFind) }
   }, [id])
 
   // Seen: mark the conversation read while it is on screen.
@@ -220,8 +281,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
       if (pendingPrefill == null) return
       const t = pendingPrefill
       pendingPrefill = undefined
-      setText(t)
-      requestAnimationFrame(() => { const el = inputRef.current; if (el) { el.focus(); el.setSelectionRange(t.length, t.length) } })
+      composerRef.current?.setDraft(t, true)
     }
     take()
     addEventListener('sa-prefill', take)
@@ -233,10 +293,9 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
   }, [id])
 
   const empty = !id || (thread.isSuccess && said.length === 0)
-  const ended = all.filter(t => t.stage === 'ended').sort((a, b) => (b.ended?.at ?? 0) - (a.ended?.at ?? 0))[0]
   const sideStatus = asks.length ? tx('等你点头') : working.length ? tx('在做') : ended?.ended ? tx('{0}.{1} 做完', new Date(ended.ended.at).getMonth() + 1, new Date(ended.ended.at).getDate()) : ''
-  const artifacts = useQuery({ queryKey: ['artifacts'], queryFn: () => api.get<{ artifacts: Artifact[] }>('/artifacts'), enabled: Boolean(id) && !main }).data?.artifacts ?? []
-  const made = artifacts.filter(a => a.conversationId === id).length
+  const artifactsQuery = useQuery({ queryKey: ['artifacts'], queryFn: () => api.get<{ artifacts: Artifact[] }>('/artifacts'), enabled: Boolean(id) && !main })
+  const made = useMemo(() => (artifactsQuery.data?.artifacts ?? []).filter(a => a.conversationId === id).length, [artifactsQuery.data?.artifacts, id])
   const external = current && current.source !== 'webchat'
 
   const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes('Files')
@@ -285,30 +344,49 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
       <a className="press shrink-0 rounded-full bg-ink px-3 py-1.5 text-xs font-medium text-ink-fg" href="#/settings/providers">{tx('去设置')}</a>
     </div></div>}
     <div className="relative min-h-0 flex-1">
-    {finding && <FindBar root={scrollRef} deps={messages.length} onClose={() => setFinding(false)} />}
+    {finding && <FindBar root={scrollRef} deps={msgWindow.visible.length} onClose={() => setFinding(false)} />}
     <div ref={scrollRef} data-chat-scroll onScroll={onScroll} className="h-full overflow-y-auto">
       {main && empty && onboarding.step ? <Onboarding step={onboarding.step} next={onboarding.next} /> : empty ? <Welcome onSend={t => void send(t)} disabled={Boolean(noRouter)} main={Boolean(main)} /> :
         <div className="mx-auto max-w-[700px] px-4 pt-4 pb-4 md:px-8">
-          {messages.map((m, i) => m.role === 'system' ? <Compacted key={m.id} m={m} /> : <div key={m.id} className={cx(i > 0 && (messages[i - 1]!.role === m.role ? 'mt-1.5' : 'mt-4'))}>
-            <When m={m} prev={messages[i - 1]} name={persona.name} />
-            {editing === m.id ? <EditBox m={m} onCancel={() => setEditing(null)} onSave={content => { setEditing(null); void act(`/messages/${m.id}/edit`, { content }) }} />
-              : <Item m={m} fresh={m.createdAt > mountedAt} name={persona.name}
-              onBubbleStep={() => { if (atBottom.current) toBottom(true) }}
-              tapback={m.role !== 'user' || m.meta.source && m.meta.source !== 'webchat' ? undefined : m.meta.tapback}
-              actions={{
-                quote: () => { setQuote(m); inputRef.current?.focus() },
-                edit: () => startEdit(m),
-                recall: () => { recalled.current.set(m.id, m.content); void act(`/messages/${m.id}/recall`) },
-                regenerate: () => void act(`/messages/${m.id}/regenerate`),
-                reedit: () => { const t = recalled.current.get(m.id); if (t) { setText(t); inputRef.current?.focus() } },
-                canReedit: recalled.current.has(m.id),
-              }} />}
-          </div>)}
+          {msgWindow.hiddenCount > 0 && <div className="mb-3 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={loadEarlier}
+              className="press flex h-8 items-center gap-1.5 rounded-full border border-[var(--ceramic-border)] bg-card/90 px-3.5 text-xs font-medium text-muted shadow-2xs transition-colors hover:bg-card hover:text-fg"
+            >
+              {tx('查看更早的 {0} 条消息', Math.min(msgWindow.hiddenCount, LOAD_MORE_STEP))}
+            </button>
+            {msgWindow.hiddenCount > LOAD_MORE_STEP && <button
+              type="button"
+              onClick={expandAllMessages}
+              className="press flex h-8 items-center rounded-full border border-line/80 bg-panel/80 px-3 text-xs text-faint transition-colors hover:border-faint hover:text-fg"
+            >
+              {tx('展开全部（还有 {0} 条）', msgWindow.hiddenCount)}
+            </button>}
+          </div>}
+          {msgWindow.visible.map((m, i) => {
+            const absIdx = msgWindow.startIndex + i
+            const prev = absIdx > 0 ? messages[absIdx - 1] : undefined
+            return <MessageRow
+              key={m.id}
+              m={m}
+              prevCreatedAt={prev?.createdAt}
+              prevRole={prev?.role}
+              name={persona.name}
+              isEditing={editing === m.id}
+              fresh={m.createdAt > mountedAt}
+              canReedit={recalled.current.has(m.id)}
+              onAction={onMessageAction}
+              onCancelEdit={onCancelEdit}
+              onSaveEdit={onSaveEdit}
+              onBubbleStep={onBubbleStep}
+            />
+          })}
           {busy && <div className="mt-4"><Bubble fresh><Typing /></Bubble></div>}
           {learned.map(l => <div key={l.id} className="anim-rise mt-2"><LearnedNote l={l} name={persona.name} onUndone={() => setLearned(v => v.filter(x => x.id !== l.id))} /></div>)}
           {asks.map(t => {
             const hideSurface = Boolean(t.attention?.surface && renderedSurfaceIds.has(t.attention.surface.surfaceId))
-            return <div key={t.id} className="anim-rise mt-2 max-w-[460px]"><NeedsYou t={t} hideSurface={hideSurface} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => send(text, ticketId)} onEdit={v => { setText(v); requestAnimationFrame(() => { const el = inputRef.current; if (el) { el.focus(); el.setSelectionRange(v.length, v.length) } }) }} /></div>
+            return <div key={t.id} className="anim-rise mt-2 max-w-[460px]"><NeedsYou t={t} hideSurface={hideSurface} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => send(text, ticketId)} onEdit={v => composerRef.current?.setDraft(v, true)} /></div>
           })}
         </div>}
     </div>
@@ -316,7 +394,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     </div>
     {error && <div className="mx-auto w-full max-w-3xl px-4 md:px-6"><div className="anim-rise rounded-2xl bg-danger/10 px-4 py-2.5 text-sm text-danger">{error}</div></div>}
     {note && <div className="mx-auto w-full max-w-3xl px-4 md:px-6"><div className="anim-rise rounded-2xl bg-sunken px-4 py-2.5 text-sm text-muted">{note}</div></div>}
-    <Composer text={text} setText={setText} inputRef={inputRef} onSend={value => send(value)} disabled={Boolean(noRouter)} placeholder={files.length ? tx('再说点什么…') : tx('跟{0}说…', persona.name)}
+    <Composer ref={composerRef} onSend={value => send(value)} disabled={Boolean(noRouter)} placeholder={files.length ? tx('再说点什么…') : tx('跟{0}说…', persona.name)}
       files={files} onFiles={addFiles} onRemoveFile={removeFile} onCompact={id && said.length ? () => void compact() : undefined}
       top={quote ? <QuoteBar m={quote} name={persona.name} onClear={() => setQuote(null)} /> : undefined} />
   </div>
@@ -332,13 +410,13 @@ function Typing() {
 }
 
 /** "今天 14:02" over a message that follows a pause; "· 糯糯先开口" when it spoke first. */
-function When({ m, prev, name }: { m: Message; prev?: Message; name: string }) {
-  if (prev && m.createdAt - prev.createdAt < 15 * 60_000) return null
+function When({ m, prevCreatedAt, name }: { m: Message; prevCreatedAt?: number | undefined; name: string }) {
+  if (prevCreatedAt !== undefined && m.createdAt - prevCreatedAt < 15 * 60_000) return null
   const d = new Date(m.createdAt), now = new Date()
   const time = d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
   const days = Math.round((new Date(now.toDateString()).getTime() - new Date(d.toDateString()).getTime()) / 86_400_000)
   const date = days === 0 ? tx('今天') : days === 1 ? tx('昨天') : d.getFullYear() === now.getFullYear() ? tx('{0} 月 {1} 日', d.getMonth() + 1, d.getDate()) : d.toLocaleDateString(locale)
-  const first = Boolean(prev) && m.role === 'assistant' && !m.meta.source
+  const first = prevCreatedAt !== undefined && m.role === 'assistant' && !m.meta.source
   return <div className="pt-2 pb-3 text-center text-[11px] text-faint tabular-nums">{date} {time}{first && tx(' · {0}先开口', name)}</div>
 }
 
@@ -378,7 +456,7 @@ function Bubble({ fresh, aside, children }: { fresh?: boolean; aside?: React.Rea
   </div>
 }
 
-type Actions = { quote(): void; edit(): void; recall(): void; regenerate(): void; reedit(): void; canReedit: boolean }
+type MessageAction = 'quote' | 'edit' | 'recall' | 'regenerate' | 'reedit'
 const RECALL_MS = 10 * 60_000
 /** Remembers multi-bubble assistant messages that have already appeared or finished their staggered typing sequence so re-renders never replay the animation. */
 const staggeredDoneIds = new Set<string>()
@@ -386,7 +464,110 @@ const isReducedMotion = () =>
   (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) ||
   getPrefs().reduceMotion
 
-function Item({ m, fresh, tapback, name, actions, onBubbleStep }: { m: Message; fresh: boolean; tapback?: string | undefined; name: string; actions: Actions; onBubbleStep?: (() => void) | undefined }) {
+function sameUploads(a?: Upload[], b?: Upload[]): boolean {
+  if (a === b) return true
+  const al = a?.length ?? 0
+  const bl = b?.length ?? 0
+  if (al !== bl) return false
+  for (let i = 0; i < al; i++) {
+    if (a![i]!.id !== b![i]!.id) return false
+  }
+  return true
+}
+
+function sameStringArray(a?: string[], b?: string[]): boolean {
+  if (a === b) return true
+  const al = a?.length ?? 0
+  const bl = b?.length ?? 0
+  if (al !== bl) return false
+  for (let i = 0; i < al; i++) {
+    if (a![i] !== b![i]) return false
+  }
+  return true
+}
+
+function sameMessageRender(a: Message, b: Message): boolean {
+  if (a === b) return true
+  if (a.id !== b.id || a.role !== b.role || a.content !== b.content || a.createdAt !== b.createdAt) return false
+  if (a.surface !== b.surface || a.meta?.surface !== b.meta?.surface) return false
+  if (!sameUploads(a.attachments, b.attachments)) return false
+  const am = a.meta ?? {}
+  const bm = b.meta ?? {}
+  if (am === bm) return true
+  return (
+    am.tapback === bm.tapback &&
+    am.recalled === bm.recalled &&
+    am.source === bm.source &&
+    am.actor === bm.actor &&
+    am.human === bm.human &&
+    am.url === bm.url &&
+    am.error === bm.error &&
+    am.via === bm.via &&
+    am.delivery === bm.delivery &&
+    am.deliveryError === bm.deliveryError &&
+    am.summary === bm.summary &&
+    am.count === bm.count &&
+    am.quote?.messageId === bm.quote?.messageId &&
+    am.quote?.text === bm.quote?.text &&
+    am.card?.type === bm.card?.type &&
+    am.card?.app === bm.card?.app &&
+    am.open?.route === bm.open?.route &&
+    am.open?.label === bm.open?.label &&
+    sameStringArray(am.bubbles, bm.bubbles) &&
+    sameUploads(am.attachments as Upload[] | undefined, bm.attachments as Upload[] | undefined)
+  )
+}
+
+interface MessageRowProps {
+  m: Message
+  prevCreatedAt?: number | undefined
+  prevRole?: Message['role'] | undefined
+  name: string
+  isEditing: boolean
+  fresh: boolean
+  canReedit: boolean
+  onAction(action: MessageAction, m: Message): void
+  onCancelEdit(): void
+  onSaveEdit(m: Message, content: string): void
+  onBubbleStep(): void
+}
+
+const MessageRow = memo(function MessageRow({
+  m,
+  prevCreatedAt,
+  prevRole,
+  name,
+  isEditing,
+  fresh,
+  canReedit,
+  onAction,
+  onCancelEdit,
+  onSaveEdit,
+  onBubbleStep,
+}: MessageRowProps) {
+  if (m.role === 'system') return <Compacted m={m} />
+  const tapback = m.role !== 'user' || (m.meta.source && m.meta.source !== 'webchat') ? undefined : m.meta.tapback
+  return <div className={cx(prevRole !== undefined && (prevRole === m.role ? 'mt-1.5' : 'mt-4'))}>
+    <When m={m} prevCreatedAt={prevCreatedAt} name={name} />
+    {isEditing
+      ? <EditBox m={m} onCancel={onCancelEdit} onSave={content => onSaveEdit(m, content)} />
+      : <Item m={m} fresh={fresh} name={name} tapback={tapback} canReedit={canReedit} onAction={onAction} onBubbleStep={onBubbleStep} />}
+  </div>
+}, (a, b) => (
+  a.prevCreatedAt === b.prevCreatedAt &&
+  a.prevRole === b.prevRole &&
+  a.name === b.name &&
+  a.isEditing === b.isEditing &&
+  a.fresh === b.fresh &&
+  a.canReedit === b.canReedit &&
+  a.onAction === b.onAction &&
+  a.onCancelEdit === b.onCancelEdit &&
+  a.onSaveEdit === b.onSaveEdit &&
+  a.onBubbleStep === b.onBubbleStep &&
+  sameMessageRender(a.m, b.m)
+))
+
+function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { m: Message; fresh: boolean; tapback?: string | undefined; name: string; canReedit: boolean; onAction(action: MessageAction, m: Message): void; onBubbleStep?: (() => void) | undefined }) {
   const bubbles = m.role === 'assistant' && Array.isArray(m.meta.bubbles)
     ? m.meta.bubbles.filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
     : []
@@ -436,16 +617,16 @@ function Item({ m, fresh, tapback, name, actions, onBubbleStep }: { m: Message; 
         <span className="text-faint tabular-nums">{new Date(m.createdAt).toLocaleString()}</span>
         {m.meta.url && <a href={m.meta.url} target="_blank" rel="noreferrer" className="text-accent" aria-label={tx('打开原文')}><ExternalLink size={12} /></a>}
       </div>
-      <div className="prose-chat text-sm"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown></div>
+      <MemoMarkdown content={m.content} className="prose-chat text-sm" />
     </div>
   </div>
-  if (m.role === 'user' && m.meta.recalled) return <div className="anim-fade py-1 text-center text-xs text-faint"> {tx('你撤回了一条消息')}{actions.canReedit && <> · <button onClick={actions.reedit} className="text-muted hover:text-fg">{tx('重新编辑')}</button></>}
+  if (m.role === 'user' && m.meta.recalled) return <div className="anim-fade py-1 text-center text-xs text-faint"> {tx('你撤回了一条消息')}{canReedit && <> · <button onClick={() => onAction('reedit', m)} className="text-muted hover:text-fg">{tx('重新编辑')}</button></>}
   </div>
   const msgFiles = m.attachments?.length ? m.attachments : (m.meta.attachments ?? [])
   if (m.role === 'user') return <div className={cx('msg flex flex-col items-end', fresh && 'anim-send')}>
     {msgFiles.length > 0 && <SentFiles files={msgFiles} align="end" />}
     {(m.content || m.meta.quote) && <div className="flex items-center justify-end gap-2 self-stretch">
-      <MsgActions m={m} actions={actions} />
+      <MsgActions m={m} onAction={onAction} />
       <div className="relative max-w-[85%]">
         <div className="selectable rounded-[22px] bg-ink px-4 py-2.5 text-[15px] whitespace-pre-wrap text-ink-fg shadow-xs">
           {m.meta.quote && <QuoteInBubble quote={m.meta.quote} name={name} />}{m.content}</div>
@@ -456,9 +637,9 @@ function Item({ m, fresh, tapback, name, actions, onBubbleStep }: { m: Message; 
   const surface = m.surface ?? (m.meta?.surface as NuonuoSurface | undefined)
   return <div className="msg space-y-1.5">
     {m.content.trim().length > 0 && (bubbles.length > 1 ? <div className="space-y-1.5">
-      {bubbles.slice(0, visibleCount).map((b, idx) => <Bubble key={idx} fresh={fresh} aside={visibleCount >= bubbles.length && idx === bubbles.length - 1 ? <MsgActions m={m} actions={actions} /> : undefined}><div className="prose-chat text-[15px]"><ReactMarkdown remarkPlugins={[remarkGfm]}>{b}</ReactMarkdown></div></Bubble>)}
+      {bubbles.slice(0, visibleCount).map((b, idx) => <Bubble key={idx} fresh={fresh} aside={visibleCount >= bubbles.length && idx === bubbles.length - 1 ? <MsgActions m={m} onAction={onAction} /> : undefined}><MemoMarkdown content={b} className="prose-chat text-[15px]" /></Bubble>)}
       {visibleCount < bubbles.length && <div className="mt-1.5"><Bubble><Typing /></Bubble></div>}
-    </div> : <Bubble fresh={fresh} aside={<MsgActions m={m} actions={actions} />}><div className="prose-chat text-[15px]"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown></div></Bubble>)}
+    </div> : <Bubble fresh={fresh} aside={<MsgActions m={m} onAction={onAction} />}><MemoMarkdown content={m.content} className="prose-chat text-[15px]" /></Bubble>)}
     {msgFiles.length > 0 && <div className={cx(fresh && 'anim-rise')}><SentFiles files={msgFiles} align="start" /></div>}
     {surface && <div className={cx(fresh && 'anim-rise')}><SurfaceView surface={surface} /></div>}
     {m.meta.card?.type === 'mac_permission' && <div className={cx(fresh && 'anim-rise')}><ChatCard card={m.meta.card} /></div>}
@@ -489,7 +670,7 @@ function Tapback({ emoji }: { emoji: string }) {
  * Beside a message on hover (Figma section 25, B): the owner's own can be edited or taken back for ten minutes; any
  * message can be answered (quoted) or copied; 糯糯's can be answered again.
  */
-function MsgActions({ m, actions }: { m: Message; actions: Actions }) {
+function MsgActions({ m, onAction }: { m: Message; onAction(action: MessageAction, m: Message): void }) {
   const [copied, setCopied] = useState(false)
   const copy = () => { void navigator.clipboard?.writeText(m.content).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200) }) }
   const mine = m.role === 'user' && (!m.meta.source || m.meta.source === 'webchat')
@@ -499,11 +680,11 @@ function MsgActions({ m, actions }: { m: Message; actions: Actions }) {
   const time = <span className="px-0.5 tabular-nums">{new Date(m.createdAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}</span>
   return <div className="msg-actions flex h-6 shrink-0 items-center gap-0.5 text-[11px] text-faint">
     {mine && time}
-    {recent && m.content && btn(tx('编辑'), <Pencil size={13} />, actions.edit)}
-    {btn(tx('回复这条'), <Reply size={13} />, actions.quote)}
+    {recent && m.content && btn(tx('编辑'), <Pencil size={13} />, () => onAction('edit', m))}
+    {btn(tx('回复这条'), <Reply size={13} />, () => onAction('quote', m))}
     {m.content && btn(tx('复制'), copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />, copy)}
-    {recent && btn(tx('撤回'), <Undo2 size={13} />, actions.recall)}
-    {m.role === 'assistant' && btn(tx('重新回答'), <RotateCcw size={13} />, actions.regenerate)}
+    {recent && btn(tx('撤回'), <Undo2 size={13} />, () => onAction('recall', m))}
+    {m.role === 'assistant' && btn(tx('重新回答'), <RotateCcw size={13} />, () => onAction('regenerate', m))}
     {!mine && time}
   </div>
 }
@@ -529,13 +710,66 @@ function EditBox({ m, onCancel, onSave }: { m: Message; onCancel(): void; onSave
   </div>
 }
 
+/** Conservative upper-bound single-line width estimate (px at 15px font) to skip unnecessary scrollHeight reads on short inputs. */
+function estimateSingleLinePx(value: string): number {
+  let width = 0
+  for (let i = 0; i < value.length; i++) {
+    width += value.charCodeAt(i) <= 0x7f ? 14 : 16
+  }
+  return width
+}
+
 /**
  * The input bar (Figma v6): one rounded line with + on the left and the mic on the right; once there is text, the mic
  * becomes the send button. Never blocks on a message in flight: the owner may type several in a row.
+ * Draft state lives inside Composer so keystrokes never re-render the parent message list.
  */
-function Composer({ text, setText, inputRef, onSend, disabled, placeholder, files, onFiles, onRemoveFile, onCompact, top }: { text: string; setText(v: string): void; inputRef: React.RefObject<HTMLTextAreaElement | null>; onSend(text: string): void; disabled: boolean; placeholder: string
-  files: Pending[]; onFiles(files: FileList | File[]): void; onRemoveFile(key: string): void; onCompact?: (() => void) | undefined; top?: React.ReactNode }) {
+function Composer({ ref, onSend, disabled, placeholder, files, onFiles, onRemoveFile, onCompact, top }: {
+  ref?: React.Ref<ComposerHandle>
+  onSend(text: string): void
+  disabled: boolean
+  placeholder: string
+  files: Pending[]
+  onFiles(files: FileList | File[]): void
+  onRemoveFile(key: string): void
+  onCompact?: (() => void) | undefined
+  top?: React.ReactNode
+}) {
   const prefs = usePrefs()
+  const [text, setText] = useState('')
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const widthRef = useRef(0)
+  const expandedRef = useRef(false)
+
+  useImperativeHandle(ref, () => ({
+    setDraft(value: string, focus = true) {
+      setText(value)
+      if (focus) {
+        requestAnimationFrame(() => {
+          const el = inputRef.current
+          if (el) {
+            el.focus()
+            el.setSelectionRange(value.length, value.length)
+          }
+        })
+      }
+    },
+    focus() {
+      inputRef.current?.focus()
+    },
+  }), [])
+
+  useEffect(() => {
+    const el = inputRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(entries => {
+      const entry = entries[0]
+      if (entry) widthRef.current = entry.contentRect.width
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
   // 设置 → 语音 → 说完自动发送: a pause of 1.5 s sends what was heard.
   const voice = useVoice(heard => setText(heard), heard => {
     if (!prefs.autoSend || !heard.trim() || disabled) return
@@ -544,8 +778,32 @@ function Composer({ text, setText, inputRef, onSend, disabled, placeholder, file
   useLayoutEffect(() => {
     const el = inputRef.current
     if (!el) return
+    if (!text) {
+      if (expandedRef.current || el.style.height) {
+        el.style.height = ''
+        expandedRef.current = false
+      }
+      return
+    }
+    const singleLineCandidate = !text.includes('\n')
+    const boxWidth = widthRef.current
+    if (singleLineCandidate && boxWidth > 32 && estimateSingleLinePx(text) < boxWidth - 24) {
+      if (expandedRef.current || el.style.height) {
+        el.style.height = ''
+        expandedRef.current = false
+      }
+      return
+    }
+    if (!boxWidth) widthRef.current = el.clientWidth
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+    const next = Math.min(el.scrollHeight, 200)
+    if (next <= 38) {
+      el.style.height = ''
+      expandedRef.current = false
+    } else {
+      el.style.height = `${next}px`
+      expandedRef.current = true
+    }
   }, [text])
   const sendable = files.some(f => f.upload) && files.every(f => f.upload || f.error)
   const submit = () => {

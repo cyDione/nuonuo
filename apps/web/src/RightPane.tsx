@@ -7,20 +7,23 @@
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Ban, Brain, CalendarDays, CheckCircle2, ChevronDown, ChevronRight, Cloud, CreditCard, FileText, Folder, GitBranch, Globe, Image, ListChecks, Loader2, Lock, Mail, Pencil, Plus, ScrollText, Send, ShieldCheck, SquareTerminal, Trash2, Upload, Users, X, XCircle } from 'lucide-react'
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { api, type AccessSettings, type AppLevel, type AuditEntry, type ExecutionSettings, type InstructionsState, type Level, type LocalApp, type Persona, type ReviewSettings, type Routine, type SourceInfo, type Ticket } from './api'
-import { BrowserPaneTab } from './browser'
 import { BrowserWatch } from './watch'
 import { SkillsSection } from './skills'
 import { MoodSection } from './mood'
 import { openActivity, openTask, useActivityOpen, useLive } from './live'
 import { Avatar, isImageAvatar, isMascot, Mascot, MASCOT, statusLine, usePersona } from './persona'
 import { go } from './route'
-import { LiquidButton, MemorySheet, pickHues, SoulSheet } from './soul'
+import { LiquidButton, pickHues } from './soul-button'
 import { endedText, needsOwner, STATE_TEXT, useTickets } from './tasks'
 import { cx, Seg } from './ui'
 import { usePresence } from './shell'
 import { locale, tx } from './i18n'
+
+const BrowserPaneTab = lazy(() => import('./browser').then(m => ({ default: m.BrowserPaneTab })))
+const SoulSheet = lazy(() => import('./soul').then(m => ({ default: m.SoulSheet })))
+const MemorySheet = lazy(() => import('./soul').then(m => ({ default: m.MemorySheet })))
 
 export type PaneTab = 'activity' | 'browser' | 'who' | 'permissions'
 let tab: PaneTab = 'activity'
@@ -104,7 +107,7 @@ export function RightPane({ onClose }: { onClose(): void }) {
     <div className="flex shrink-0 items-center gap-3 px-5 pt-4 pb-2.5">
       <div className="relative shrink-0">
         <div className={cx('flex size-[44px] items-center justify-center overflow-hidden rounded-full border border-line', isMascot(persona) ? 'bg-avatar-well' : 'bg-sunken')}>
-          {isMascot(persona) ? <Mascot color={persona.color} size={28} mood={mood} track />
+          {isMascot(persona) ? <Mascot color={persona.color} size={28} mood={mood} />
             : isImageAvatar(persona.avatar) ? <img src={persona.avatar} alt={persona.name} className="size-full rounded-full object-cover" />
             : <Avatar persona={persona} size={44} mood={mood} className="rounded-full!" />}
         </div>
@@ -143,7 +146,10 @@ export function RightPane({ onClose }: { onClose(): void }) {
     </div>
     <div className="px-5 pt-1.5 pb-1"><Seg label={tx('右侧栏')} value={activeTab} options={BROWSER_TABS} onChange={setPaneTab} className="bg-sunken/80 [&_button]:h-8 [&_button]:px-2 [&_button]:text-[12.5px]" /></div>
     <div key={activeTab} className={cx('anim-fade min-h-0 flex-1 px-5 pt-3.5', activeTab === 'activity' ? 'flex flex-col overflow-hidden pb-3.5' : 'overflow-y-auto pb-5')}>
-      {activeTab === 'activity' ? <ActivityTab /> : activeTab === 'browser' ? <BrowserPaneTab /> : activeTab === 'who' ? <WhoTab /> : <PermissionsTab />}
+      {activeTab === 'activity' ? <ActivityTab />
+        : activeTab === 'browser' ? <Suspense fallback={null}><BrowserPaneTab /></Suspense>
+        : activeTab === 'who' ? <WhoTab />
+        : <PermissionsTab />}
     </div>
   </div>
 }
@@ -176,19 +182,34 @@ function ActivityRowIcon({ t, isFailed }: { t: Ticket; isFailed: boolean }) {
   return <CheckCircle2 size={16} className="mt-0.5 shrink-0 text-ok" />
 }
 
+function RunningElapsedText({ createdAt, runningJobs }: { createdAt: number; runningJobs?: number | undefined }) {
+  const now = useNow(true)
+  const mmss = fmtElapsed(createdAt, now)
+  return <div className="mt-1.5 text-[11px] text-faint tabular-nums">
+    {tx('刚刚 · 已用时 {0}（点击查看实时输出）', mmss)}
+    {runningJobs ? tx(' · {0} 个后台命令', runningJobs) : ''}
+  </div>
+}
+
 function ActivityTab() {
-  const tickets = useTickets().data?.tickets ?? []
-  const routines = useQuery({ queryKey: ['routines'], queryFn: () => api.get<{ routines: Routine[] }>('/routines') }).data?.routines ?? []
+  const ticketsData = useTickets().data?.tickets
+  const routinesData = useQuery({ queryKey: ['routines'], queryFn: () => api.get<{ routines: Routine[] }>('/routines') }).data?.routines
   const [all, setAll] = useState(false)
-  const live = tickets.filter(t => t.stage !== 'ended')
-  const waiting = live.filter(needsOwner)
-  const going = live.filter(t => !needsOwner(t))
-  const now = useNow(going.length > 0)
-  const history = tickets
-    .filter(t => t.stage === 'ended')
-    .sort((a, b) => (b.ended?.at ?? b.updatedAt) - (a.ended?.at ?? a.updatedAt))
-  const shownHistory = all ? history : history.slice(0, 25)
-  const next = routines.filter(r => r.enabled && r.next).sort((a, b) => a.next! - b.next!).slice(0, 4)
+  const { live, waiting, going, history } = useMemo(() => {
+    const tickets = ticketsData ?? []
+    const live = tickets.filter(t => t.stage !== 'ended')
+    const waiting = live.filter(needsOwner)
+    const going = live.filter(t => !needsOwner(t))
+    const history = tickets
+      .filter(t => t.stage === 'ended')
+      .sort((a, b) => (b.ended?.at ?? b.updatedAt) - (a.ended?.at ?? a.updatedAt))
+    return { live, waiting, going, history }
+  }, [ticketsData])
+  const shownHistory = useMemo(() => (all ? history : history.slice(0, 25)), [all, history])
+  const next = useMemo(
+    () => (routinesData ?? []).filter(r => r.enabled && r.next).sort((a, b) => a.next! - b.next!).slice(0, 4),
+    [routinesData],
+  )
   const openWaiting = (t: Ticket) => { if (t.conversationId) go(`/c/${t.conversationId}`); else openTask(t.id) }
 
   if (!live.length && !next.length && !history.length) {
@@ -223,7 +244,6 @@ function ActivityTab() {
         {going.map(t => {
           const stepNum = Math.max(1, t.stepCount ?? 1)
           const stepText = t.currentStep?.label || t.latestReport?.summary?.replace(/[#*`>]/g, '').trim() || tx('正在准备执行步骤…')
-          const mmss = fmtElapsed(t.createdAt, now)
           return <div key={t.id} className="space-y-1.5">
             <button
               type="button"
@@ -240,10 +260,7 @@ function ActivityTab() {
                     </span>
                   </div>
                   <div className="mt-1 line-clamp-2 break-all text-[12px] leading-[17px] text-muted">{stepText}</div>
-                  <div className="mt-1.5 text-[11px] text-faint tabular-nums">
-                    {tx('刚刚 · 已用时 {0}（点击查看实时输出）', mmss)}
-                    {t.runningJobs ? tx(' · {0} 个后台命令', t.runningJobs) : ''}
-                  </div>
+                  <RunningElapsedText createdAt={t.createdAt} runningJobs={t.runningJobs} />
                 </div>
               </div>
               <div className="mt-2.5 h-[3px] w-full overflow-hidden rounded-full bg-pill-running">
@@ -343,8 +360,8 @@ function WhoTab() {
         <button onClick={() => decide.mutate({ id: m.id, action: 'reject' })} disabled={decide.isPending} className="shrink-0 text-xs text-muted hover:text-fg">{tx('不要')}</button>
       </div>)}</div>
     </section>}
-    {modal === 'soul' && <SoulSheet hues={hues.soul} onClose={() => setModal(null)} />}
-    {modal === 'memory' && <MemorySheet hues={hues.memory} count={active.length} onClose={() => setModal(null)} />}
+    {modal === 'soul' && <Suspense fallback={null}><SoulSheet hues={hues.soul} onClose={() => setModal(null)} /></Suspense>}
+    {modal === 'memory' && <Suspense fallback={null}><MemorySheet hues={hues.memory} count={active.length} onClose={() => setModal(null)} /></Suspense>}
   </div>
 }
 
@@ -455,7 +472,7 @@ function PermissionsTab() {
   const qc = useQueryClient()
   const review = useQuery({ queryKey: ['review'], queryFn: () => api.get<{ settings: ReviewSettings; defaults: ReviewSettings }>('/settings/review') }).data?.settings
   const execution = useQuery({ queryKey: ['execution'], queryFn: () => api.get<{ settings: ExecutionSettings }>('/settings/execution') }).data?.settings
-  const audit = useQuery({ queryKey: ['audit', 1000], queryFn: () => api.get<{ entries: AuditEntry[] }>('/audit?limit=1000') }).data?.entries ?? []
+  const auditData = useQuery({ queryKey: ['audit', 1000], queryFn: () => api.get<{ entries: AuditEntry[] }>('/audit?limit=1000'), staleTime: 30_000 }).data?.entries
   const grants = useQuery({ queryKey: ['grants'], queryFn: () => api.get<{ grants: Grant[] }>('/grants') }).data?.grants ?? []
   const revoke = useMutation({ mutationFn: (id: string) => api.del(`/grants/${id}`), onSuccess: () => qc.invalidateQueries({ queryKey: ['grants'] }) })
   const saveReview = useMutation({
@@ -469,10 +486,22 @@ function PermissionsTab() {
   })
   const [rules, setRules] = useState<string | null>(null)
   const [log, setLog] = useState(false)
-  const week = audit.filter(e => e.at > Date.now() - 7 * 86_400_000)
-  const self = week.filter(e => e.action === 'review' && e.decision === 'allow' && e.actor !== 'owner').length
-  const asked = week.filter(e => e.decision === 'escalate').length
-  const refused = week.filter(e => e.actor === 'owner' && e.action === 'approval' && e.decision === 'block').length
+  const { week, self, asked, refused } = useMemo(() => {
+    const entries = auditData ?? []
+    const cutoff = Date.now() - 7 * 86_400_000
+    const week: AuditEntry[] = []
+    let self = 0
+    let asked = 0
+    let refused = 0
+    for (const e of entries) {
+      if (e.at <= cutoff) continue
+      week.push(e)
+      if (e.action === 'review' && e.decision === 'allow' && e.actor !== 'owner') self++
+      if (e.decision === 'escalate') asked++
+      if (e.actor === 'owner' && e.action === 'approval' && e.decision === 'block') refused++
+    }
+    return { week, self, asked, refused }
+  }, [auditData])
   if (!review) return null
   const standing = grants.filter(g => g.standing)
   const forTask = grants.filter(g => !g.standing)

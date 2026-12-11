@@ -109,9 +109,10 @@ export function Pane({ side, className, children }: { side: PaneSide; className?
   const p = usePanes()
   const open = side === 'left' ? p.leftOpen : p.rightOpen
   const width = side === 'left' ? p.left : p.right
+  const { shown } = usePresence(open, 250)
   return <div className={cx('pane relative flex shrink-0', className)} data-open={open} data-pane={side}
     style={{ width: open ? width : 0, ['--pane-shift' as string]: side === 'left' ? '-12px' : '12px' }} aria-hidden={!open || undefined} {...(!open ? { inert: true } : {})}>
-    <div className="pane-inner flex h-full shrink-0" style={{ width }}>{children}</div>
+    <div className="pane-inner flex h-full shrink-0" style={{ width }}>{(open || shown) ? children : null}</div>
   </div>
 }
 
@@ -182,13 +183,20 @@ export function TopBar({ children, right, className }: { children?: React.ReactN
 // ── Scrollbars show while scrolling ─────────────────────────────────────────
 export function useScrollingClass() {
   useEffect(() => {
-    const timers = new WeakMap<Element, ReturnType<typeof setTimeout>>()
+    const states = new WeakMap<Element, { timer: ReturnType<typeof setTimeout>; lastAt: number }>()
     const onScroll = (e: Event) => {
       const el = e.target instanceof Element ? e.target : document.scrollingElement
       if (!el) return
-      el.classList.add('is-scrolling')
-      clearTimeout(timers.get(el))
-      timers.set(el, setTimeout(() => el.classList.remove('is-scrolling'), 1000))
+      const now = performance.now()
+      const prev = states.get(el)
+      if (prev && now - prev.lastAt < 200) return
+      if (!el.classList.contains('is-scrolling')) el.classList.add('is-scrolling')
+      if (prev) clearTimeout(prev.timer)
+      const timer = setTimeout(() => {
+        el.classList.remove('is-scrolling')
+        states.delete(el)
+      }, 1000)
+      states.set(el, { timer, lastAt: now })
     }
     addEventListener('scroll', onScroll, { capture: true, passive: true })
     return () => removeEventListener('scroll', onScroll, { capture: true })

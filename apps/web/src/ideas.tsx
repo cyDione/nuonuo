@@ -4,16 +4,17 @@
  * the cards changes. Each card can be put away with ×, and kinds you keep putting away come up less. 「去做」 opens a side
  * chat that starts with the card's offer. Cards come in one after another (fade and rise).
  */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, Loader2, Sparkles, X } from 'lucide-react'
 import { useEffect } from 'react'
 import { api, ApiError, type Idea, type IdeaBatch, type IdeaSettings } from './api'
 import { Avatar, usePersona } from './persona'
 import { go } from './route'
+import { useIdeas } from './queries'
 import { cx } from './ui'
 import { tx } from './i18n'
 
-export const useIdeas = () => useQuery({ queryKey: ['ideas'], queryFn: () => api.get<{ batch: IdeaBatch | null; settings: IdeaSettings }>('/ideas') })
+export { useIdeas } from './queries'
 
 const CADENCE: Record<IdeaSettings['cadence'], string> = { daily: tx('每天早上换一批'), weekly: tx('每周换一批'), off: tx('已经关了，不会自己换') }
 

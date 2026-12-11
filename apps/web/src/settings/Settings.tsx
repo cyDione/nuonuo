@@ -6,26 +6,27 @@
  * 安全和执行, 数据和隐私).
  */
 import { Activity, AlarmClock, Bell, ChevronLeft, Cpu, Info, Keyboard, KeyRound, Lock, Mic, Plug, Puzzle, Search, Server, Settings as Cog, ShieldCheck, Smile } from 'lucide-react'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { leaveSettings, type SettingsTab } from '../route'
 import { isMacDesktop } from '../shell'
 import { cx } from '../ui'
-import { AssistantPage } from './Assistant'
-import { Routines } from './Routines'
-import { Sources } from './Sources'
-import { Plugins } from './Plugins'
-import { Mcp } from './Mcp'
-import { Execution } from './Execution'
-import { Providers } from './Providers'
-import { Roles } from './Roles'
-import { Usage } from './Usage'
-import { General } from './General'
-import { Notifications } from './Notifications'
-import { Voice } from './Voice'
-import { Shortcuts } from './Shortcuts'
-import { DataPrivacy } from './DataPrivacy'
-import { System } from './System'
 import { tx } from '../i18n'
+
+const AssistantPage = lazy(() => import('./Assistant').then(m => ({ default: m.AssistantPage })))
+const Routines = lazy(() => import('./Routines').then(m => ({ default: m.Routines })))
+const Sources = lazy(() => import('./Sources').then(m => ({ default: m.Sources })))
+const Plugins = lazy(() => import('./Plugins').then(m => ({ default: m.Plugins })))
+const Mcp = lazy(() => import('./Mcp').then(m => ({ default: m.Mcp })))
+const Execution = lazy(() => import('./Execution').then(m => ({ default: m.Execution })))
+const Providers = lazy(() => import('./Providers').then(m => ({ default: m.Providers })))
+const Roles = lazy(() => import('./Roles').then(m => ({ default: m.Roles })))
+const Usage = lazy(() => import('./Usage').then(m => ({ default: m.Usage })))
+const General = lazy(() => import('./General').then(m => ({ default: m.General })))
+const Notifications = lazy(() => import('./Notifications').then(m => ({ default: m.Notifications })))
+const Voice = lazy(() => import('./Voice').then(m => ({ default: m.Voice })))
+const Shortcuts = lazy(() => import('./Shortcuts').then(m => ({ default: m.Shortcuts })))
+const DataPrivacy = lazy(() => import('./DataPrivacy').then(m => ({ default: m.DataPrivacy })))
+const System = lazy(() => import('./System').then(m => ({ default: m.System })))
 
 /** Each page, with the words on it that 搜索设置 should find. */
 type Tab = { id: SettingsTab; label: string; icon: ReactNode; words: string }
@@ -113,21 +114,23 @@ export function Settings({ tab, item }: { tab: SettingsTab; item?: string }) {
         </select>
       </div>
       <div className="mx-auto max-w-[720px] px-4 pt-8 pb-16 md:px-8 md:pt-[52px]">
-        {tab === 'persona' && <AssistantPage />}
-        {tab === 'routines' && <Routines />}
-        {tab === 'sources' && <Sources {...(item ? { item } : {})} />}
-        {tab === 'plugins' && <Plugins />}
-        {tab === 'mcp' && <Mcp {...(item ? { item } : {})} />}
-        {tab === 'execution' && <Execution />}
-        {tab === 'providers' && <Providers {...(item ? { item } : {})} />}
-        {tab === 'roles' && <Roles {...(item ? { item } : {})} />}
-        {tab === 'usage' && <Usage />}
-        {tab === 'general' && <General />}
-        {tab === 'notifications' && <Notifications />}
-        {tab === 'voice' && <Voice />}
-        {tab === 'shortcuts' && <Shortcuts />}
-        {tab === 'data' && <DataPrivacy />}
-        {tab === 'system' && <System />}
+        <Suspense fallback={null}>
+          {tab === 'persona' && <AssistantPage />}
+          {tab === 'routines' && <Routines />}
+          {tab === 'sources' && <Sources {...(item ? { item } : {})} />}
+          {tab === 'plugins' && <Plugins />}
+          {tab === 'mcp' && <Mcp {...(item ? { item } : {})} />}
+          {tab === 'execution' && <Execution />}
+          {tab === 'providers' && <Providers {...(item ? { item } : {})} />}
+          {tab === 'roles' && <Roles {...(item ? { item } : {})} />}
+          {tab === 'usage' && <Usage />}
+          {tab === 'general' && <General />}
+          {tab === 'notifications' && <Notifications />}
+          {tab === 'voice' && <Voice />}
+          {tab === 'shortcuts' && <Shortcuts />}
+          {tab === 'data' && <DataPrivacy />}
+          {tab === 'system' && <System />}
+        </Suspense>
       </div>
     </div>
   </div>

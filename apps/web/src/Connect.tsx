@@ -5,7 +5,7 @@
  * - On desktop, provides one-click Local Deploy (native install script or Docker) with live log streaming + auto-pair.
  */
 import { ArrowRight, CheckCircle2, Container, Fingerprint, KeyRound, Laptop, Lock, QrCode, RefreshCw, Server, ShieldAlert, Terminal, Trash2 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import {
   discoverServer,
   isHttpWebOrigin,
@@ -23,9 +23,10 @@ import {
 } from './connection'
 import { tx } from './i18n'
 import { BrandIcon } from './persona'
-import { QrScanner } from './QrScanner'
 import { desktop, type LocalDeployDetect } from './shell'
 import { cx } from './ui'
+
+const QrScanner = lazy(() => import('./QrScanner').then(m => ({ default: m.QrScanner })))
 
 type AuthTab = 'pair' | 'password' | 'passkey'
 
@@ -272,7 +273,7 @@ export function Connect() {
         </div>}
       </div>
     </div>
-    {showQr && <QrScanner onClose={() => setShowQr(false)} onDetected={raw => { setShowQr(false); if (!applyScannedOrPasted(raw)) setError(tx('二维码不是有效的 Nuonuo 配对码')) }} />}
+    {showQr && <Suspense fallback={null}><QrScanner onClose={() => setShowQr(false)} onDetected={raw => { setShowQr(false); if (!applyScannedOrPasted(raw)) setError(tx('二维码不是有效的 Nuonuo 配对码')) }} /></Suspense>}
   </div>
 }
 

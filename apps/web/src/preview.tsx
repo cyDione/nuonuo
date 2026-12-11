@@ -6,9 +6,8 @@ import { useQuery } from '@tanstack/react-query'
 import { ChevronRight, Download, ExternalLink, MessageCircle, X } from 'lucide-react'
 import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import { api, type Artifact, type Conversation } from './api'
+import { MemoMarkdown } from './chat-perf'
 import { AuthedImage, AuthedPdfFrame, openAuthedLink } from './AuthedMedia'
 import { authedFetch } from './connection'
 import { go } from './route'
@@ -61,7 +60,7 @@ export function ArtifactBody({ id, name }: { id: string; name: string }) {
   if (kind === 'none') return <p className="py-10 text-center text-sm text-muted">{tx('这种文件没法在这里预览，可以下载后打开。')}</p>
   if (text.error) return <p className="py-10 text-center text-sm text-danger">{(text.error as Error).message}</p>
   if (!text.data) return <p className="py-10 text-center text-sm text-faint">{tx('读取中…')}</p>
-  if (kind === 'markdown') return <div className="prose-chat text-sm"><ReactMarkdown remarkPlugins={[remarkGfm]}>{text.data}</ReactMarkdown></div>
+  if (kind === 'markdown') return <MemoMarkdown content={text.data} className="prose-chat text-sm" />
   if (kind === 'csv') {
     const rows = parseCsv(text.data, name.toLowerCase().endsWith('.tsv') ? '\t' : ',').slice(0, 500)
     return <div className="overflow-auto rounded-lg border border-line"><table className="w-full text-xs">

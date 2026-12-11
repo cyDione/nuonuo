@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, type ApprovalItem, type Ticket, type TicketDetail, type V1StateSnapshot } from './api'
 import {
   applyStateSnapshot,
   createLiveController,
   getLiveState,
+  normalizeEntryAsset,
   resetLiveState,
   type LiveQueryClient,
 } from './live'
@@ -14,23 +15,25 @@ import { tx } from './i18n'
 import { moodOf, statusLine } from './persona'
 import {
   approvalsToTickets,
-  buildInspectorNodes,
   computeTicketRunning,
   fetchTicketsWithFallback,
   renderApprovalCard,
 } from './tasks'
+import { buildInspectorNodes } from './TaskDrawer'
 
 function makeFakeQc() {
   const invalidated: Array<readonly unknown[] | undefined> = []
+  const invalidatedFilters: Array<{ queryKey?: readonly unknown[]; refetchType?: string } | undefined> = []
   const qc: LiveQueryClient = {
     setQueryData: () => undefined,
     getQueryState: () => undefined,
     cancelQueries: async () => undefined,
     invalidateQueries: async filters => {
       invalidated.push(filters?.queryKey)
+      invalidatedFilters.push(filters)
     },
   }
-  return { qc, invalidated }
+  return { qc, invalidated, invalidatedFilters }
 }
 
 describe('PR2: SSE cursor tracking, reset + /v1/state atomic reconciliation (live.ts)', () => {
@@ -94,6 +97,7 @@ describe('PR2: SSE cursor tracking, reset + /v1/state atomic reconciliation (liv
     emitFrame!('message', JSON.stringify({ type: 'worker.part', ticketId: 'tkt_live', part: { kind: 'text', delta: '实时进度' } }), 'b1b2c3d4:14')
     expect(getLiveState().routerState).toBe('running')
     expect(getLiveState().workerState).toEqual({ tkt_live: 'running', tkt_1: 'running' })
+    await new Promise(r => setTimeout(r, 65))
     expect(getLiveState().workerText.tkt_1).toBe('僵尸输出')
     expect(controller.getCursor()).toBe('b1b2c3d4:14')
 
@@ -337,5 +341,178 @@ describe('PR2: ended ticket precedence, lightweight approvals fallback, Approval
 
     const waitingTicket = baseTicket({ stage: 'person/approve', ended: null })
     expect(statusLine([waitingTicket], 'running').tone).toBe('waiting')
+  })
+})
+
+describe('worker.part batching, dirty-write prevention, visibility & asset helpers (live.ts)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    resetLiveState()
+  })
+
+  afterEach(() => {
+    resetLiveState()
+    vi.useRealTimers()
+  })
+
+  function setupController(opts: { workerFlushMs?: number } = {}) {
+    const { qc, invalidated, invalidatedFilters } = makeFakeQc()
+    let emitFrame: ((event: string, data: string, id?: string) => void) | undefined
+    let connectCount = 0
+    const controller = createLiveController({
+      qc,
+      isReady: () => true,
+      onReadySideEffects: () => {},
+      fetchState: async () => ({
+        cursor: 'boot1:1',
+        bootId: 'boot1',
+        serverTime: Date.now(),
+        router: { state: 'idle' },
+        activeTickets: [],
+        pendingApprovals: [],
+      }),
+      streamSSE: async (_path, onEvent, signal) => {
+        connectCount++
+        emitFrame = onEvent
+        await new Promise<void>(resolve => {
+          if (signal.aborted) { resolve(); return }
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+      },
+      ...(opts.workerFlushMs !== undefined ? { workerFlushMs: opts.workerFlushMs } : {}),
+    })
+    controller.start()
+    return {
+      controller,
+      emit: (event: string, data: unknown, id?: string) => emitFrame!(event, JSON.stringify(data), id),
+      invalidated,
+      invalidatedFilters,
+      getConnectCount: () => connectCount,
+    }
+  }
+
+  it('batches rapid worker.part text and reasoning deltas and flushes them together after workerFlushMs', () => {
+    const { controller, emit } = setupController({ workerFlushMs: 48 })
+
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'reasoning', delta: '想' } }, 'boot1:2')
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'text', delta: '一' } }, 'boot1:3')
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'text', delta: '下' } }, 'boot1:4')
+    emit('message', { type: 'worker.part', ticketId: 't2', part: { kind: 'text', delta: '并行' } }, 'boot1:5')
+
+    // Still buffered before the 48ms flush window elapses
+    expect(getLiveState().workerText.t1).toBeUndefined()
+    expect(getLiveState().workerText.t2).toBeUndefined()
+
+    vi.advanceTimersByTime(47)
+    expect(getLiveState().workerText.t1).toBeUndefined()
+
+    vi.advanceTimersByTime(1)
+    expect(getLiveState().workerText.t1).toBe('想一下')
+    expect(getLiveState().workerText.t2).toBe('并行')
+
+    controller.stop()
+  })
+
+  it('clears pending buffered deltas on step-start so old step text never writes back after the timer', () => {
+    const { controller, emit } = setupController({ workerFlushMs: 48 })
+
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'text', delta: '旧步骤残余' } })
+    emit('message', { type: 'worker.part', ticketId: 't2', part: { kind: 'text', delta: '其他工单' } })
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'step-start' } })
+    expect(getLiveState().workerText.t1).toBe('')
+
+    // New delta after step-start should still flush cleanly, without the cleared pre-step-start text
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'text', delta: '新步骤' } })
+    vi.advanceTimersByTime(100)
+    expect(getLiveState().workerText.t1).toBe('新步骤')
+    expect(getLiveState().workerText.t2).toBe('其他工单')
+
+    // step-start with no subsequent text leaves t1 empty even after timer
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'text', delta: '丢弃' } })
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'step-start' } })
+    vi.advanceTimersByTime(100)
+    expect(getLiveState().workerText.t1).toBe('')
+
+    controller.stop()
+  })
+
+  it('clears pending buffered deltas on session.state(idle), applyStateSnapshot, resetLiveState, and stop()', () => {
+    const { controller, emit } = setupController({ workerFlushMs: 48 })
+
+    // 1. session.state -> idle cancels pending text for that ticket
+    emit('message', { type: 'session.state', role: 'worker', sessionId: 's1', ticketId: 't1', state: 'running' })
+    emit('message', { type: 'worker.part', ticketId: 't1', part: { kind: 'text', delta: '不应回写1' } })
+    emit('message', { type: 'session.state', role: 'worker', sessionId: 's1', ticketId: 't1', state: 'idle' })
+    vi.advanceTimersByTime(100)
+    expect(getLiveState().workerText.t1).toBe('')
+
+    // 2. applyStateSnapshot cancels pending text
+    emit('message', { type: 'worker.part', ticketId: 't2', part: { kind: 'text', delta: '不应回写2' } })
+    applyStateSnapshot({
+      cursor: 'boot1:10',
+      bootId: 'boot1',
+      serverTime: Date.now(),
+      router: { state: 'idle' },
+      activeTickets: [],
+      pendingApprovals: [],
+    })
+    vi.advanceTimersByTime(100)
+    expect(getLiveState().workerText.t2).toBeUndefined()
+
+    // 3. resetLiveState cancels pending text
+    emit('message', { type: 'worker.part', ticketId: 't3', part: { kind: 'text', delta: '不应回写3' } })
+    resetLiveState()
+    vi.advanceTimersByTime(100)
+    expect(getLiveState().workerText.t3).toBeUndefined()
+
+    // 4. controller.stop() cancels pending text
+    emit('message', { type: 'worker.part', ticketId: 't4', part: { kind: 'text', delta: '不应回写4' } })
+    controller.stop()
+    vi.advanceTimersByTime(100)
+    expect(getLiveState().workerText.t4).toBeUndefined()
+  })
+
+  it('invalidates only active queries on reconcileState and skips redundant onVisible invalidation within 5s', async () => {
+    const { controller, emit, invalidatedFilters, getConnectCount } = setupController({ workerFlushMs: 48 })
+
+    emit('ready', { bootId: 'boot1', cursor: 'boot1:1', replayed: false }, 'boot1:1')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(invalidatedFilters).toContainEqual({ refetchType: 'active' })
+
+    // Fresh (< 5s since last event): onVisible skips invalidation & reconnect
+    invalidatedFilters.length = 0
+    vi.advanceTimersByTime(4_900)
+    controller.onVisible()
+    expect(invalidatedFilters).toEqual([])
+    expect(getConnectCount()).toBe(1)
+
+    // Moderate silence (5s..25s): invalidates active messages & conversations without reconnecting
+    vi.advanceTimersByTime(200) // total 5_100ms
+    controller.onVisible()
+    expect(invalidatedFilters).toEqual([
+      { queryKey: ['messages'], refetchType: 'active' },
+      { queryKey: ['conversations'], refetchType: 'active' },
+    ])
+    expect(getConnectCount()).toBe(1)
+
+    // Stale (> 25s): triggers reconnect
+    invalidatedFilters.length = 0
+    vi.advanceTimersByTime(21_000) // total 26_100ms
+    controller.onVisible()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getConnectCount()).toBe(2)
+
+    controller.stop()
+  })
+
+  it('normalizes both relative ./assets/index-*.js and absolute /assets/index-*.js entry assets', () => {
+    expect(normalizeEntryAsset('./assets/index-DMdRQp4Z.js')).toBe('/assets/index-DMdRQp4Z.js')
+    expect(normalizeEntryAsset('/assets/index-DMdRQp4Z.js')).toBe('/assets/index-DMdRQp4Z.js')
+    expect(
+      normalizeEntryAsset('<link rel="modulepreload" href="./assets/vendor-react-AAA.js"><script type="module" crossorigin src="./assets/index-NEW123.js"></script>'),
+    ).toBe('/assets/index-NEW123.js')
+    expect(
+      normalizeEntryAsset('<link rel="stylesheet" href="./assets/index-CSS123.css">'),
+    ).toBeUndefined()
   })
 })

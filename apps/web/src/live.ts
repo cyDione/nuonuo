@@ -1,7 +1,7 @@
 /** One EventSource per tab: keeps react-query caches fresh and holds the transient state (streaming replies, live worker text). */
 import { useQueryClient } from '@tanstack/react-query'
 import { playChime } from './sounds'
-import { useEffect, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import type { Conversation, Message, Notice, ServerEvent, V1StateSnapshot } from './api'
 import { authedFetch, getConnection, streamAuthedSSE, useConnection } from './connection'
 import { setUiLanguage, uiLanguage, type UiLanguage } from './i18n'
@@ -21,6 +21,10 @@ interface LiveState {
 
 let state: LiveState = { connected: false, routerState: 'idle', drafts: {}, workerText: {}, workerState: {} }
 const listeners = new Set<() => void>()
+const pendingDeltaClearers = new Set<() => void>()
+const clearAllPendingDeltas = () => {
+  for (const clear of pendingDeltaClearers) clear()
+}
 const set = (patch: Partial<LiveState> | ((s: LiveState) => Partial<LiveState>)) => {
   state = { ...state, ...(typeof patch === 'function' ? patch(state) : patch) }
   for (const l of listeners) l()
@@ -28,7 +32,30 @@ const set = (patch: Partial<LiveState> | ((s: LiveState) => Partial<LiveState>))
 const subscribe = (l: () => void) => { listeners.add(l); return () => listeners.delete(l) }
 
 export function useLive<T>(select: (s: LiveState) => T): T {
-  return useSyncExternalStore(subscribe, () => select(state))
+  const cacheRef = useRef<{ state: LiveState; select: (s: LiveState) => T; value: T; hasValue: boolean }>({
+    state,
+    select,
+    value: undefined as T,
+    hasValue: false,
+  })
+  const selectRef = useRef(select)
+  selectRef.current = select
+  return useSyncExternalStore(subscribe, () => {
+    const cache = cacheRef.current
+    const fn = selectRef.current
+    if (cache.hasValue && cache.state === state && cache.select === fn) {
+      return cache.value
+    }
+    const next = fn(state)
+    cache.state = state
+    cache.select = fn
+    if (cache.hasValue && Object.is(cache.value, next)) {
+      return cache.value
+    }
+    cache.value = next
+    cache.hasValue = true
+    return next
+  })
 }
 
 export function getLiveState(): LiveState {
@@ -36,6 +63,7 @@ export function getLiveState(): LiveState {
 }
 
 export function resetLiveState(): void {
+  clearAllPendingDeltas()
   set({ connected: false, routerState: 'idle', drafts: {}, workerText: {}, workerState: {} })
 }
 
@@ -58,6 +86,7 @@ function parseCursor(cursor: string | undefined | null): { bootId: string; seq: 
  * wiping any stale zombie running entries (and their `workerText`) left over from missed SSE events.
  */
 export function applyStateSnapshot(snap: V1StateSnapshot): void {
+  clearAllPendingDeltas()
   const nextWorkerState: Record<string, string> = {}
   const nextWorkerText: Record<string, string> = {}
   for (const ticket of snap.activeTickets ?? []) {
@@ -82,8 +111,19 @@ export function clearDraft(conversationId: string, callId?: string) {
   set(s => { const drafts = { ...s.drafts }; delete drafts[conversationId]; return { drafts } })
 }
 
-const currentAsset = () =>
-  typeof document !== 'undefined' ? document.querySelector('script[type="module"][src*="/assets/"]')?.getAttribute('src') ?? undefined : undefined
+const ENTRY_ASSET_RE = /(?:\.?\/)?(assets\/index-[^"']+\.js)/
+export function normalizeEntryAsset(input: string | null | undefined): string | undefined {
+  if (!input) return undefined
+  const m = input.match(ENTRY_ASSET_RE)
+  return m?.[1] ? `/${m[1]}` : undefined
+}
+const currentAsset = () => {
+  if (typeof document === 'undefined') return undefined
+  const el =
+    document.querySelector('script[type="module"][src*="assets/index-"]')
+    ?? document.querySelector('script[type="module"][src*="/assets/"]')
+  return normalizeEntryAsset(el?.getAttribute('src'))
+}
 let bootVersion: string | undefined
 let checkingFresh = false
 
@@ -116,7 +156,7 @@ async function checkFreshUi() {
     if (asset) {
       const html = await fetch('/', { cache: 'no-store', headers: { pragma: 'no-cache' } })
       if (html.ok) {
-        const nextAsset = (await html.text()).match(/\/assets\/index-[^"']+\.js/)?.[0]
+        const nextAsset = normalizeEntryAsset(await html.text())
         if (nextAsset && nextAsset !== asset) reloadOnce(nextAsset)
       }
     }
@@ -129,7 +169,9 @@ const MODULE_EPOCH = Symbol('live')
 const HEARTBEAT_TIMEOUT_MS = 45_000
 const HEARTBEAT_CHECK_MS = 10_000
 const CONNECT_TIMEOUT_MS = 15_000
+const VISIBLE_FRESH_MS = 5_000
 const VISIBLE_STALE_MS = 25_000
+const DEFAULT_WORKER_FLUSH_MS = 48
 const REPLY_POLL_CONNECTED_MS = 3_500
 const REPLY_POLL_OFFLINE_MS = 1_500
 const REPLY_WAIT_WINDOW_MS = 120_000
@@ -178,7 +220,7 @@ export interface LiveQueryClient {
   setQueryData: <T>(queryKey: readonly unknown[], updater: (old: T | undefined) => T | undefined) => unknown
   getQueryState: (queryKey: readonly unknown[]) => { fetchStatus?: string; data?: unknown } | undefined
   cancelQueries: (filters: { queryKey: readonly unknown[] }) => Promise<void>
-  invalidateQueries: (filters?: { queryKey?: readonly unknown[] }) => Promise<void>
+  invalidateQueries: (filters?: { queryKey?: readonly unknown[]; refetchType?: 'active' | 'inactive' | 'all' | 'none' }) => Promise<void>
 }
 
 export interface LiveControllerDeps {
@@ -187,6 +229,7 @@ export interface LiveControllerDeps {
   streamSSE?: typeof streamAuthedSSE
   fetchState?: () => Promise<V1StateSnapshot | null>
   onReadySideEffects?: () => void
+  workerFlushMs?: number
 }
 
 async function defaultFetchState(): Promise<V1StateSnapshot | null> {
@@ -229,6 +272,7 @@ export function createLiveController(deps: LiveControllerDeps) {
     streamSSE = streamAuthedSSE,
     fetchState = defaultFetchState,
     onReadySideEffects = defaultReadySideEffects,
+    workerFlushMs = DEFAULT_WORKER_FLUSH_MS,
   } = deps
 
   let active = true
@@ -249,6 +293,58 @@ export function createLiveController(deps: LiveControllerDeps) {
     cursor: { bootId: string; seq: number } | null
     event: Extract<ServerEvent, { type: 'session.state' }>
   }> = []
+
+  const pendingWorkerDeltas = new Map<string, string>()
+  let workerFlushTimer: ReturnType<typeof setTimeout> | undefined
+
+  const cancelWorkerFlushTimer = () => {
+    if (workerFlushTimer !== undefined) {
+      clearTimeout(workerFlushTimer)
+      workerFlushTimer = undefined
+    }
+  }
+
+  const clearPendingWorkerDeltas = (ticketId?: string) => {
+    if (ticketId !== undefined) {
+      pendingWorkerDeltas.delete(ticketId)
+      if (pendingWorkerDeltas.size === 0) cancelWorkerFlushTimer()
+      return
+    }
+    pendingWorkerDeltas.clear()
+    cancelWorkerFlushTimer()
+  }
+
+  const flushWorkerDeltas = () => {
+    workerFlushTimer = undefined
+    if (!active || pendingWorkerDeltas.size === 0) {
+      pendingWorkerDeltas.clear()
+      return
+    }
+    const batch = Array.from(pendingWorkerDeltas.entries())
+    pendingWorkerDeltas.clear()
+    set(s => {
+      const nextWorkerText = { ...s.workerText }
+      for (const [ticketId, delta] of batch) {
+        nextWorkerText[ticketId] = (nextWorkerText[ticketId] ?? '') + delta
+      }
+      return { workerText: nextWorkerText }
+    })
+  }
+
+  const queueWorkerDelta = (ticketId: string, delta: string) => {
+    if (!delta) return
+    pendingWorkerDeltas.set(ticketId, (pendingWorkerDeltas.get(ticketId) ?? '') + delta)
+    if (workerFlushMs <= 0) {
+      flushWorkerDeltas()
+      return
+    }
+    if (workerFlushTimer === undefined) {
+      workerFlushTimer = setTimeout(flushWorkerDeltas, workerFlushMs)
+    }
+  }
+
+  const clearAllPending = () => clearPendingWorkerDeltas()
+  pendingDeltaClearers.add(clearAllPending)
 
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
   const soon = (key: string, fn: () => void, ms = 300) => {
@@ -285,6 +381,7 @@ export function createLiveController(deps: LiveControllerDeps) {
         }, 120)
       }
     } else if (e.ticketId) {
+      if (e.state !== 'running') clearPendingWorkerDeltas(e.ticketId)
       set(s => ({
         workerState: { ...s.workerState, [e.ticketId!]: e.state },
         ...(e.state !== 'running' ? { workerText: { ...s.workerText, [e.ticketId!]: '' } } : {}),
@@ -327,7 +424,7 @@ export function createLiveController(deps: LiveControllerDeps) {
       if (token === reconcileSeq) {
         reconciling = false
         bufferedSessionEvents = []
-        if (active) void qc.invalidateQueries()
+        if (active) void qc.invalidateQueries({ refetchType: 'active' })
       }
     }
   }
@@ -429,8 +526,11 @@ export function createLiveController(deps: LiveControllerDeps) {
         break
       case 'worker.part': {
         const { part, ticketId } = e
-        if (part.kind === 'text' || part.kind === 'reasoning') set(s => ({ workerText: { ...s.workerText, [ticketId]: (s.workerText[ticketId] ?? '') + (part.delta ?? '') } }))
-        if (part.kind === 'step-start') set(s => ({ workerText: { ...s.workerText, [ticketId]: '' } }))
+        if (part.kind === 'text' || part.kind === 'reasoning') queueWorkerDelta(ticketId, part.delta ?? '')
+        if (part.kind === 'step-start') {
+          clearPendingWorkerDeltas(ticketId)
+          set(s => ({ workerText: { ...s.workerText, [ticketId]: '' } }))
+        }
         if (part.kind === 'tool-call' || part.kind === 'tool-result' || part.kind === 'step-start') soon(`transcript:${ticketId}`, () => { void qc.invalidateQueries({ queryKey: ['ticket', ticketId] }) }, 400)
         break
       }
@@ -555,11 +655,12 @@ export function createLiveController(deps: LiveControllerDeps) {
 
   const onVisible = () => {
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-    if (!isConnected || Date.now() - lastEventAt > VISIBLE_STALE_MS) {
+    const age = Date.now() - lastEventAt
+    if (!isConnected || age > VISIBLE_STALE_MS) {
       reconnectNow()
-    } else {
-      void qc.invalidateQueries({ queryKey: ['messages'] })
-      void qc.invalidateQueries({ queryKey: ['conversations'] })
+    } else if (age >= VISIBLE_FRESH_MS) {
+      void qc.invalidateQueries({ queryKey: ['messages'], refetchType: 'active' })
+      void qc.invalidateQueries({ queryKey: ['conversations'], refetchType: 'active' })
     }
   }
 
@@ -568,6 +669,8 @@ export function createLiveController(deps: LiveControllerDeps) {
     reconcileSeq++
     reconciling = false
     bufferedSessionEvents = []
+    clearPendingWorkerDeltas()
+    pendingDeltaClearers.delete(clearAllPending)
     ctrl?.abort()
     if (retry) { clearTimeout(retry); retry = undefined }
     for (const t of timers.values()) clearTimeout(t)

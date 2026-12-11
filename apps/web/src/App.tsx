@@ -1,28 +1,41 @@
 import { useQuery } from '@tanstack/react-query'
 import { Inbox, Menu } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { api, ApiError, type Health } from './api'
 import { Chat } from './Chat'
-import { Connect } from './Connect'
 import { bootstrapConnection, isInsecureRemoteUrl, openConnectionCenter, useConnection } from './connection'
 import { go, useRoute } from './route'
-import { Settings } from './settings/Settings'
 import { Sidebar, StatusDot, ThreadPanel } from './Sidebar'
-import { openActivity, openTask, useLive, useLiveEvents } from './live'
-import { needsOwner, TaskDrawer, useTickets } from './tasks'
-import { Activity } from './Activity'
-import { Library } from './library'
-import { GoalsPage } from './goals'
-import { IdeasPage } from './ideas'
+import { openActivity, openTask, useLive, useLiveEvents, useOpenTask } from './live'
+import { needsOwner, useTickets } from './tasks'
 import { PaneDrawer, RightPane, setPaneTab } from './RightPane'
 import { openPane } from './Sidebar'
-import { QuickAsk } from './QuickAsk'
 import { Pane, Resizer, togglePane, TopBar, useDesktopChrome, usePaneShortcuts, useScrollingClass } from './shell'
 import { Avatar, BRAND, Mascot, statusLine, usePersona } from './persona'
 import { cx, IconButton } from './ui'
 import { useSettingsShortcut } from './More'
 import { SearchButton, SearchDialog } from './search'
 import { tx } from './i18n'
+
+const Connect = lazy(() => import('./Connect').then(m => ({ default: m.Connect })))
+const QuickAsk = lazy(() => import('./QuickAsk').then(m => ({ default: m.QuickAsk })))
+const Settings = lazy(() => import('./settings/Settings').then(m => ({ default: m.Settings })))
+const Activity = lazy(() => import('./Activity').then(m => ({ default: m.Activity })))
+const Library = lazy(() => import('./library').then(m => ({ default: m.Library })))
+const GoalsPage = lazy(() => import('./goals').then(m => ({ default: m.GoalsPage })))
+const IdeasPage = lazy(() => import('./ideas').then(m => ({ default: m.IdeasPage })))
+const LazyTaskDrawer = lazy(() => import('./TaskDrawer').then(m => ({ default: m.TaskDrawer })))
+
+/** Lightweight shell that keeps TaskDrawer out of the initial bundle until the first task is opened. */
+function TaskDrawerHost() {
+  const openId = useOpenTask()
+  const [mounted, setMounted] = useState(Boolean(openId))
+  useEffect(() => {
+    if (openId && !mounted) setMounted(true)
+  }, [openId, mounted])
+  if (!openId && !mounted) return null
+  return <Suspense fallback={null}><LazyTaskDrawer /></Suspense>
+}
 
 export function App() {
   const route = useRoute()
@@ -45,7 +58,9 @@ export function App() {
   useWaitingLink(route.page === 'waiting' && conn.status === 'ready')
 
   if (conn.status === 'booting') return <Splash />
-  if (conn.status === 'unauthenticated' || (health.error instanceof ApiError && health.error.status === 401)) return <Connect />
+  if (conn.status === 'unauthenticated' || (health.error instanceof ApiError && health.error.status === 401)) {
+    return <Suspense fallback={<Splash />}><Connect /></Suspense>
+  }
   if (conn.status === 'offline') return <Offline message={conn.error || tx('服务端当前不可达')} />
   if (health.isPending) return <Splash />
   if (health.error) return <Offline message={health.error.message} />
@@ -56,7 +71,7 @@ export function App() {
     {insecure && <div className="flex items-center justify-center gap-2 bg-warn-soft px-3 py-1 text-[11px] text-warn">
       <span>{tx('当前通过非加密 HTTP 连接远程服务（{0}），生产环境请改用 HTTPS 或 Tailscale。', conn.baseUrl)}</span>
     </div>}
-    {route.page === 'quick' ? <QuickAsk /> : <Layout route={route} nav={nav} setNav={setNav} />}
+    {route.page === 'quick' ? <Suspense fallback={null}><QuickAsk /></Suspense> : <Layout route={route} nav={nav} setNav={setNav} />}
   </Shell>
 }
 
@@ -65,7 +80,9 @@ function Layout({ route, nav, setNav }: { route: ReturnType<typeof useRoute>; na
   useScrollingClass()
   useSettingsShortcut()
   // 设置 has the window to itself, with its own sidebar and 返回聊天.
-  if (route.page === 'settings') return <><Settings tab={route.tab} {...(route.item ? { item: route.item } : {})} /><SearchDialog /></>
+  if (route.page === 'settings') {
+    return <><Suspense fallback={null}><Settings tab={route.tab} {...(route.item ? { item: route.item } : {})} /></Suspense><SearchDialog /></>
+  }
   const chat = route.page === 'chat'
   return <div className="sky-stage relative flex h-dvh overflow-hidden">
     <Sidebar route={route} open={nav} onClose={() => setNav(false)} />
@@ -79,8 +96,9 @@ function Layout({ route, nav, setNav }: { route: ReturnType<typeof useRoute>; na
         <TopBar className="max-md:hidden" />
         <div key={route.page === 'chat' ? `c${route.id ?? (route.main ? 'main' : 'new')}` : route.page} className="min-h-0 flex-1">
           {chat ? (route.main ? <MainChat /> : <Chat key={route.id ?? 'new'} id={route.id} />)
-            : route.page === 'activity' ? <Activity /> : route.page === 'library' ? <Library /> : route.page === 'goals' ? <GoalsPage /> : route.page === 'ideas' ? <IdeasPage />
-            : null}
+            : <Suspense fallback={null}>
+              {route.page === 'activity' ? <Activity /> : route.page === 'library' ? <Library /> : route.page === 'goals' ? <GoalsPage /> : route.page === 'ideas' ? <IdeasPage /> : null}
+            </Suspense>}
         </div>
       </div>
       <div className="contents max-xl:hidden">
@@ -90,7 +108,7 @@ function Layout({ route, nav, setNav }: { route: ReturnType<typeof useRoute>; na
         </aside></div></Pane>
       </div>
     </main>
-    <TaskDrawer />
+    <TaskDrawerHost />
     <PaneDrawer />
     <SearchDialog />
   </div>

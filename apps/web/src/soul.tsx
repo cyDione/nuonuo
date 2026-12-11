@@ -7,36 +7,15 @@
  * cannot be read) are never used. The sheet's header carries on the button's pair.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowUpRight, Brain, History, ScrollText, X } from 'lucide-react'
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { Brain, History, ScrollText, X } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api, type InstructionsState } from './api'
+import { MemoMarkdown } from './chat-perf'
+import { liquidStyle, type Pair } from './soul-button'
 import { cx, Seg } from './ui'
 import { tx } from './i18n'
 
-export type Pair = [number, number]
-const YELLOW = (h: number) => { const x = ((h % 360) + 360) % 360; return x >= 70 && x <= 110 }
-
-/** A random start hue whose three stops all stay out of the yellow band. */
-export function pickHues(rand = Math.random): { soul: Pair; memory: Pair } {
-  let h = 0
-  for (let i = 0; i < 50; i++) { h = Math.floor(rand() * 360); if (![h, h + 28, h + 56].some(YELLOW)) break }
-  const n = (x: number) => x % 360
-  return { soul: [n(h), n(h + 28)], memory: [n(h + 28), n(h + 56)] }
-}
-
-const liquid = ([a, b]: Pair): CSSProperties => ({ ['--l1' as string]: `oklch(0.66 0.135 ${a})`, ['--l2' as string]: `oklch(0.66 0.135 ${b})` })
-
-export function LiquidButton({ hues, icon, title, sub, onClick }: { hues: Pair; icon: ReactNode; title: string; sub: string; onClick(): void }) {
-  return <button type="button" onClick={onClick} style={liquid(hues)} aria-label={`${title}，${sub}`}
-    className="liquid press flex h-28 flex-1 flex-col rounded-[18px] p-3.5 text-left">
-    <span className="flex w-full items-start justify-between">{icon}<ArrowUpRight size={15} className="opacity-80" /></span>
-    <span className="flex-1" />
-    <span className="text-lg leading-tight font-semibold">{title}</span>
-    <span className="mt-0.5 text-xs opacity-85 tabular-nums">{sub}</span>
-  </button>
-}
+export { LiquidButton, pickHues, type Pair } from './soul-button'
 
 type Mode = 'preview' | 'edit'
 
@@ -60,7 +39,7 @@ function Sheet({ hues, icon, title, sub, mode, onMode, actions, onClose, dirty, 
   }, [])
   return <div className={cx('anim-fade fixed inset-0 z-50 flex items-center justify-center bg-[var(--scrim)] p-4', leaving && 'out-fade')} onMouseDown={e => { if (e.target === e.currentTarget) close() }}>
     <div role="dialog" aria-modal="true" aria-label={title} className={cx('anim-pop flex h-[min(720px,88dvh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[20px] border border-line bg-panel shadow-2xl', leaving && 'out-pop')}>
-      <header style={liquid(hues)} className="liquid relative shrink-0 px-6 pt-5 pb-4">
+      <header style={liquidStyle(hues)} className="liquid relative shrink-0 px-6 pt-5 pb-4">
         {icon}
         <h2 className="mt-1.5 text-2xl leading-tight font-semibold">{title}</h2>
         <p className="mt-1 text-xs opacity-85">{sub}</p>
@@ -77,7 +56,7 @@ function Sheet({ hues, icon, title, sub, mode, onMode, actions, onClose, dirty, 
 }
 
 const Markdown = ({ text, empty }: { text: string; empty: string }) => text.trim()
-  ? <div className="prose-doc"><ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown></div>
+  ? <MemoMarkdown content={text} className="prose-doc" />
   : <p className="pt-2 text-sm text-faint">{empty}</p>
 
 function Editor({ value, onChange, placeholder }: { value: string; onChange(v: string): void; placeholder: string }) {

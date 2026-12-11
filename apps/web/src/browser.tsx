@@ -76,6 +76,7 @@ export function useBrowsers(fast = false) {
     queryKey: ['browsers'],
     queryFn: () => api.get<BrowsersOverview>('/browsers'),
     refetchInterval: fast ? 3_000 : 15_000,
+    refetchIntervalInBackground: false,
   })
 }
 
