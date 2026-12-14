@@ -244,7 +244,7 @@ function Updates() {
 }
 
 function Service({ health }: { health: Health }) {
-  const access = useQuery({ queryKey: ['access'], queryFn: () => api.get<AccessStatus>('/system/access'), retry: false }).data
+  const access = useQuery({ queryKey: ['system-access'], queryFn: () => api.get<AccessStatus>('/system/access'), retry: false }).data
   const [restarting, setRestarting] = useState(false)
   const restart = useMutation({ mutationFn: () => api.post('/system/restart'), onSuccess: () => { setRestarting(true); setTimeout(() => location.reload(), 4000) } })
   return <Row label={tx('服务端进程')} sub={restart.error ? <span className="text-danger">{(restart.error as Error).message}</span> : tx('{0} · pid {1} · 已运行 {2}', restarting ? tx('正在重启') : tx('运行中'), health.pid ?? '-', uptime(health.uptimeMs))}>
@@ -261,11 +261,11 @@ const SOURCE = { flag: tx('启动命令里的参数'), env: tx('环境变量'), 
  */
 function Access() {
   const qc = useQueryClient()
-  const status = useQuery({ queryKey: ['access'], queryFn: () => api.get<AccessStatus>('/system/access'), retry: false })
+  const status = useQuery({ queryKey: ['system-access'], queryFn: () => api.get<AccessStatus>('/system/access'), retry: false })
   const s = status.data
   const [form, setForm] = useState<{ web: boolean; mode: 'local' | 'lan' | 'custom'; host: string; port: string } | null>(null)
   useEffect(() => {
-    if (!s || form) return
+    if (!s?.saved || form) return
     const mode = s.saved.host === '127.0.0.1' ? 'local' : s.saved.host === '0.0.0.0' ? 'lan' : 'custom'
     setForm({ web: s.saved.web, mode, host: mode === 'custom' ? s.saved.host : '', port: String(s.saved.port) })
   }, [s])
@@ -274,7 +274,7 @@ function Access() {
       const host = form!.mode === 'local' ? '127.0.0.1' : form!.mode === 'lan' ? '0.0.0.0' : form!.host.trim()
       return api.put<AccessStatus>('/system/access', { host, port: Number(form!.port), web: form!.web })
     },
-    onSuccess: data => qc.setQueryData(['access'], data),
+    onSuccess: data => qc.setQueryData(['system-access'], data),
   })
   const [restarting, setRestarting] = useState(false)
   const restart = useMutation({
@@ -284,7 +284,7 @@ function Access() {
       setTimeout(() => location.reload(), 4000)
     },
   })
-  if (!s || !form) return null
+  if (!s?.saved || !form) return null
   const host = form.mode === 'local' ? '127.0.0.1' : form.mode === 'lan' ? '0.0.0.0' : form.host.trim()
   const dirty = host !== s.saved.host || form.port !== String(s.saved.port) || form.web !== s.saved.web
   const overridden = (['host', 'port', 'web'] as const).filter(k => s.sources[k] === 'flag' || s.sources[k] === 'env')

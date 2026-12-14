@@ -9,6 +9,7 @@
 | **组件局部交互状态** | React `useState` / `useReducer` / `useRef` | 表单草稿、浮层开关、选中态 |
 
 **缓存更新模式**：
+- **每个不同返回结构的后端端点必须使用互不冲突的 `queryKey`**：例如权限访问控制 `GET /v1/settings/access` 使用 `['access']`（对齐服务端 `settings.updated` 事件 key），而服务端网络配置 `GET /v1/system/access` 必须使用 `['system-access']`，严禁两个不同结构的端点共用同一 `queryKey` 导致切页时命中异构缓存引发运行时崩溃。
 - 变更操作（Mutation）优先使用 `qc.setQueryData` 做乐观更新 + `onSettled`/`onSuccess` 触发 `qc.invalidateQueries`。
 - 全局 `QueryClient`（`main.tsx`）禁用 `refetchOnWindowFocus`，并在 `401` 时跳过重试（交由 `authedFetch` 刷新认证）。
 - 聊天兜底轮询严格通过 `pendingReplyPollInterval()`（`live.ts`）控制：空闲时返回 `false`（零轮询），仅在等待助手回复的 120s 窗口内开启（在线 3.5s / 离线 1.5s）。
