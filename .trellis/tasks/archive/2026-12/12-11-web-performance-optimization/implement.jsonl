@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/web/frontend/index.md", "reason": "Web 端开发前总览检查清单与红线入口"}
+{"file": ".trellis/spec/web/frontend/directory-structure.md", "reason": "模块职责划分、零 @nuonuo/* 依赖红线与 base: './' 构建约束"}
+{"file": ".trellis/spec/web/frontend/state-and-routing.md", "reason": "TanStack Query v5 + useSyncExternalStore 状态分层与轮询规则"}
+{"file": ".trellis/spec/web/frontend/network-and-auth.md", "reason": "SSE 游标、/v1/state 快照对齐、保草稿休眠恢复与受保护媒体规范"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "高危审批物理隔离、iframe 沙箱、.settings-static 与 reduceMotion 规则"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "6 组单行镜像类型与 tx(...) 双语 i18n 守卫约束"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "Node 环境 Vitest 纯逻辑测试规范与禁用事项清单"}
+{"file": ".trellis/tasks/12-11-web-performance-optimization/research/web-lag-diagnosis.md", "reason": "Web 端 4 类卡顿根因与代码行号排查报告"}

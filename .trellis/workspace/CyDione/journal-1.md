@@ -87,3 +87,27 @@ Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello
 ### Status
 
 [OK] **Completed**
+
+
+## Session 4: Web端全链路流畅度与渲染性能优化
+<!-- trellis-session: v=2 fp=786a0ecaf13952ab -->
+
+**Date**: 2026-12-14
+**Task**: Web端全链路流畅度与渲染性能优化
+**Package**: daemon
+**Branch**: `main`
+
+### Summary
+
+统筹排查并由 Antigravity Gemini 4 Neon (xhigh) 实施 apps/web 全链路性能优化（Composer 输入状态隔离、长对话 80 条窗口化与锚点保持、worker.part 48ms 批处理冲刷与 1s 读秒叶子下沉、Pane 收起延迟卸载、CSS 移除全局 *:hover 与实时 feTurbulence 及补齐失焦动画暂停、路由与弹层按需拆包使主入口从 1.41MB 降至 219.6KB）；经真实 Chromium E2E 实测修复 System.tsx 与 RightPane 权限页 queryKey 撞键白屏崩溃。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `e74855a` | perf(web): isolate chat composer state, window long threads, throttle live stream, and split lazy chunks |
+| `871f362` | fix(web): isolate system-access query key from permissions access cache |
+
+### Status
+
+[OK] **Completed**

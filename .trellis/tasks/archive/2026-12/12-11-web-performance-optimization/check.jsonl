@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/web/frontend/index.md", "reason": "Web 端验收总览检查清单"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "禁止事项清单、Node 环境 Vitest 测试与验证命令"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "校验 tx(...) 翻译完整性与单行镜像类型未折行"}
+{"file": ".trellis/spec/web/frontend/network-and-auth.md", "reason": "校验 SSE 节流/冲刷与 checkFreshUi / base: './' 未破坏重连自愈"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "校验审批卡隔离、iframe 沙箱与 .settings-static 未回归"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "校验 Electron app://nuonuo/ 与 daemon --web 双端静态包跨层兼容性"}
+{"file": ".trellis/tasks/12-11-web-performance-optimization/research/web-lag-diagnosis.md", "reason": "对照基线体积与 4 类根因逐项核验消除情况"}
