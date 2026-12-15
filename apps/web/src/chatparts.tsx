@@ -104,7 +104,7 @@ const PRIVACY: Record<string, string> = { calendar: 'Privacy_Calendars', reminde
 export function ChatCard({ card }: { card: Card }) {
   const [gone, setGone] = useState(false)
   if (card.type !== 'mac_permission' || gone) return null
-  const shell = 'mt-1.5 w-full max-w-[440px] overflow-hidden rounded-2xl border border-line bg-card'
+  const shell = 'mt-1.5 w-full max-w-[min(100%,520px)] overflow-hidden rounded-2xl border border-line bg-card'
   const app = APP_LABEL[card.app] ?? card.app
   return <div className={shell}>
     <div className="flex items-center gap-2 border-b border-line px-4 py-3 text-[13px] font-semibold">
@@ -131,7 +131,7 @@ export function Compacted({ m }: { m: Message }) {
       </button>
       <span className="h-px flex-1 bg-line" />
     </div>
-    {open && <div className="anim-rise mx-auto mt-2 max-w-[520px] rounded-2xl bg-sunken px-4 py-3 text-[13px] leading-6 whitespace-pre-wrap text-muted">{summary}</div>}
+    {open && <div className="anim-rise mx-auto mt-2 max-w-[min(100%,600px)] rounded-2xl bg-sunken px-4 py-3 text-[13px] leading-6 whitespace-pre-wrap text-muted">{summary}</div>}
   </div>
 }
 

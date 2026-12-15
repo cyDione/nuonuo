@@ -3,6 +3,21 @@
  * title bar area, scrollbars that show while scrolling, and the pointer-following tilt used by cards.
  */
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  applyResizePaneWidth,
+  applyTogglePane,
+  applyViewportResize,
+  clampDockedWidth,
+  createInitialPaneState,
+  DOCK_BREAKPOINT,
+  PANE_LIMITS,
+  serializePanePrefs,
+  type Panes,
+  type PaneSide,
+  type PaneStoreState,
+  type SavedPanePrefs,
+} from './layout-responsive'
+import { getActivityOpen, openActivity } from './live'
 import { getPrefs, matchesKey } from './prefs'
 import { cx } from './ui'
 import { tx } from './i18n'
@@ -55,35 +70,130 @@ export const desktop = typeof window !== 'undefined' ? (window as { nuonuoDeskto
 export const isMacDesktop = desktop?.platform === 'darwin'
 
 // ── Pane sizes, remembered per device ───────────────────────────────────────
-export type PaneSide = 'left' | 'right'
-const LIMITS = { left: { min: 240, max: 360, initial: 280 }, right: { min: 330, max: 460, initial: 376 } }
-interface Panes { left: number; right: number; leftOpen: boolean; rightOpen: boolean }
-const load = (): Panes => {
+export type { Panes, PaneSide }
+const STORAGE_KEY = 'sa-panes-v15'
+
+const currentViewportWidth = () => (typeof window !== 'undefined' ? window.innerWidth : DOCK_BREAKPOINT)
+
+const loadPaneState = (): PaneStoreState => {
   // v15 Spatial Architecture C: floating pill rail is always present on the left, the thread drawer (leftOpen)
   // tucks away by default, and the collapsible right companion pane starts open on wide desktop viewports.
-  const wide = typeof window !== 'undefined' ? window.innerWidth >= 1280 : true
-  const base = { left: LIMITS.left.initial, right: LIMITS.right.initial, leftOpen: false, rightOpen: wide }
+  const vw = currentViewportWidth()
   try {
-    const saved = JSON.parse(localStorage.getItem('sa-panes-v15') ?? '{}') as Partial<Panes>
-    return { ...base, ...saved }
-  } catch { return base }
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null
+    const saved = raw ? (JSON.parse(raw) as SavedPanePrefs) : undefined
+    return createInitialPaneState(vw, saved)
+  } catch {
+    return createInitialPaneState(vw)
+  }
 }
-let panes = load()
+
+let paneState: PaneStoreState = loadPaneState()
+let paneSnapshot: Panes = {
+  left: paneState.left,
+  right: paneState.right,
+  leftOpen: paneState.leftOpen,
+  rightOpen: paneState.rightOpen,
+}
+let dockedSnapshot = paneState.viewportWidth >= DOCK_BREAKPOINT
 const paneListeners = new Set<() => void>()
-function setPanes(patch: Partial<Panes>) {
-  panes = { ...panes, ...patch }
-  try { localStorage.setItem('sa-panes-v15', JSON.stringify(panes)) } catch { /* private mode */ }
-  for (const l of paneListeners) l()
+const dockListeners = new Set<() => void>()
+
+function samePublicPanes(a: Panes, b: Panes): boolean {
+  return a.left === b.left && a.right === b.right && a.leftOpen === b.leftOpen && a.rightOpen === b.rightOpen
 }
-export const usePanes = () => useSyncExternalStore(l => { paneListeners.add(l); return () => paneListeners.delete(l) }, () => panes)
-export const togglePane = (side: PaneSide, open?: boolean) => setPanes(side === 'left' ? { leftOpen: open ?? !panes.leftOpen } : { rightOpen: open ?? !panes.rightOpen })
+
+function samePaneStore(a: PaneStoreState, b: PaneStoreState): boolean {
+  return (
+    a.left === b.left &&
+    a.right === b.right &&
+    a.leftOpen === b.leftOpen &&
+    a.rightOpen === b.rightOpen &&
+    a.desiredRightOpen === b.desiredRightOpen &&
+    a.leftAutoFolded === b.leftAutoFolded &&
+    a.viewportWidth === b.viewportWidth
+  )
+}
+
+function commitPaneState(next: PaneStoreState, persist = true) {
+  if (samePaneStore(paneState, next)) return
+  const prevSnapshot = paneSnapshot
+  const prevDocked = dockedSnapshot
+  paneState = next
+  if (persist) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(serializePanePrefs(paneState))) } catch { /* private mode */ }
+  }
+  const nextSnapshot: Panes = {
+    left: paneState.left,
+    right: paneState.right,
+    leftOpen: paneState.leftOpen,
+    rightOpen: paneState.rightOpen,
+  }
+  const nextDocked = paneState.viewportWidth >= DOCK_BREAKPOINT
+  if (!samePublicPanes(prevSnapshot, nextSnapshot)) {
+    paneSnapshot = nextSnapshot
+    for (const l of paneListeners) l()
+  }
+  if (prevDocked !== nextDocked) {
+    dockedSnapshot = nextDocked
+    for (const l of dockListeners) l()
+  }
+}
+
+export const usePanes = (): Panes =>
+  useSyncExternalStore(l => { paneListeners.add(l); return () => paneListeners.delete(l) }, () => paneSnapshot)
+
+/** Whether the current viewport width uses docked desktop side panes (`>= 1280px`). */
+export const useIsDocked = (): boolean =>
+  useSyncExternalStore(l => { dockListeners.add(l); return () => dockListeners.delete(l) }, () => dockedSnapshot)
+
+export const togglePane = (side: PaneSide, open?: boolean) => {
+  commitPaneState(applyTogglePane(paneState, side, open), true)
+}
+
+function resizePaneWidth(side: PaneSide, width: number) {
+  commitPaneState(applyResizePaneWidth(paneState, side, width), true)
+}
 
 /** Keyboard shortcuts are used many times a day, so what they do happens at once, without the folding animation. */
 function instantly(fn: () => void) {
+  if (typeof document === 'undefined') { fn(); return }
   const root = document.documentElement
   root.dataset.instant = ''
   fn()
   requestAnimationFrame(() => requestAnimationFrame(() => delete root.dataset.instant))
+}
+
+/** Keeps docked panes and narrow-window drawers synchronized as the browser window is resized. */
+export function useResponsivePanes() {
+  useEffect(() => {
+    let frame = 0
+    const sync = () => {
+      const prev = paneState
+      const { state: next, closeActivityDrawer } = applyViewportResize(prev, window.innerWidth)
+      const publicChanged =
+        prev.left !== next.left ||
+        prev.right !== next.right ||
+        prev.leftOpen !== next.leftOpen ||
+        prev.rightOpen !== next.rightOpen
+      if (publicChanged) {
+        instantly(() => commitPaneState(next, false))
+      } else if (!samePaneStore(prev, next)) {
+        commitPaneState(next, false)
+      }
+      if (closeActivityDrawer) openActivity(false)
+    }
+    const onResize = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(sync)
+    }
+    sync()
+    addEventListener('resize', onResize, { passive: true })
+    return () => {
+      cancelAnimationFrame(frame)
+      removeEventListener('resize', onResize)
+    }
+  }, [])
 }
 
 /**
@@ -94,7 +204,11 @@ export function usePaneShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const keys = getPrefs().keys
-      if (matchesKey(e, keys.pane)) { e.preventDefault(); instantly(() => togglePane('right')) }
+      if (matchesKey(e, keys.pane)) {
+        e.preventDefault()
+        if (paneState.viewportWidth >= DOCK_BREAKPOINT) instantly(() => togglePane('right'))
+        else openActivity(!getActivityOpen())
+      }
       else if (matchesKey(e, keys.newChat)) { e.preventDefault(); location.hash = '/new' }
       else if (matchesKey(e, keys.mainChat)) { e.preventDefault(); location.hash = '/' }
       else if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === '\\') { e.preventDefault(); instantly(() => togglePane('left')) }
@@ -126,14 +240,14 @@ export function Resizer({ side }: { side: PaneSide }) {
   const p = usePanes()
   const open = side === 'left' ? p.leftOpen : p.rightOpen
   if (!open) return null
-  const limits = LIMITS[side]
+  const limits = PANE_LIMITS[side]
   const onDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return
     e.preventDefault()
     const el = ref.current!
     const pane = document.querySelector<HTMLElement>(`[data-pane="${side}"]`)
     const inner = pane?.firstElementChild as HTMLElement | null
-    const startX = e.clientX, start = side === 'left' ? panes.left : panes.right
+    const startX = e.clientX, start = side === 'left' ? paneState.left : paneState.right
     let width = start, fold = false
     el.setPointerCapture(e.pointerId)
     el.dataset.dragging = ''
@@ -143,7 +257,7 @@ export function Resizer({ side }: { side: PaneSide }) {
       const dx = side === 'left' ? ev.clientX - startX : startX - ev.clientX
       const raw = start + dx
       fold = raw < limits.min - 56
-      width = Math.round(Math.min(limits.max, Math.max(limits.min, raw)))
+      width = clampDockedWidth(window.innerWidth, raw, limits)
       if (pane) { pane.style.width = `${fold ? Math.max(0, raw) : width}px`; pane.style.opacity = fold ? '0.5' : '' }
       if (inner) inner.style.width = `${width}px`
       if (tip.current) { tip.current.textContent = fold ? tx('收起') : `${width}`; tip.current.style.opacity = '1' }
@@ -157,15 +271,15 @@ export function Resizer({ side }: { side: PaneSide }) {
       if (pane) { pane.style.width = `${fold ? 0 : width}px`; pane.style.opacity = '' }
       if (inner) inner.style.width = `${fold ? start : width}px`
       if (tip.current) tip.current.style.opacity = '0'
-      if (fold) setPanes(side === 'left' ? { leftOpen: false } : { rightOpen: false })
-      else setPanes(side === 'left' ? { left: width } : { right: width })
+      if (fold) togglePane(side, false)
+      else resizePaneWidth(side, width)
     }
     el.addEventListener('pointermove', move)
     el.addEventListener('pointerup', up, { once: true })
     el.addEventListener('pointercancel', up, { once: true })
   }
   return <div ref={ref} role="separator" aria-orientation="vertical" aria-label={side === 'left' ? tx('调整侧栏宽度') : tx('调整右栏宽度')} title={tx('拖动调整宽度 · 双击恢复')}
-    className="resizer no-drag" onPointerDown={onDown} onDoubleClick={() => setPanes(side === 'left' ? { left: limits.initial } : { right: limits.initial })}>
+    className="resizer no-drag" onPointerDown={onDown} onDoubleClick={() => resizePaneWidth(side, limits.initial)}>
     <span ref={tip} className={cx('pointer-events-none absolute top-1/2 -mt-3 rounded-md bg-ink px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-ink-fg tabular-nums opacity-0 transition-opacity', side === 'left' ? 'left-3' : 'right-3')} />
   </div>
 }

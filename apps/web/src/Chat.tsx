@@ -307,7 +307,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     onDrop={e => { if (!hasFiles(e)) return; e.preventDefault(); setDragging(false); if (!noRouter) addFiles(e.dataTransfer.files) }}>
     {dragging && <div className="anim-fade pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-[28px] border-2 border-dashed border-accent bg-accent-soft/80 text-sm font-medium text-accent">
       <UploadIcon size={22} />{tx('松手就发给{0}看', persona.name)}</div>}
-    {main && <div className="mx-auto w-full max-w-[700px] px-4 pt-1 pb-2 md:px-8 max-md:hidden">
+    {main && <div className="chat-column px-3.5 pt-1 pb-2 sm:px-6 lg:px-8 max-md:hidden">
       <div className="flex h-11 items-center gap-3 border-b border-line/70 pb-2">
         <button
           type="button"
@@ -328,7 +328,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
         </button>
       </div>
     </div>}
-    {!main && thread.data && <div className="mx-auto w-full max-w-[700px] px-4 pt-1 pb-2 md:px-8">
+    {!main && thread.data && <div className="chat-column px-3.5 pt-1 pb-2 sm:px-6 lg:px-8">
       <div className="flex h-11 items-center gap-2 border-b border-line/70 pb-2">
         <button onClick={() => go('/')} aria-label={tx('回主聊')} title={tx('回主聊')} className="press flex size-8 shrink-0 items-center justify-center rounded-full text-muted hover:bg-card/80 hover:text-fg md:-ml-1.5"><ChevronLeft size={18} /></button>
         {external && <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-card text-muted shadow-2xs"><SourceIcon source={current!.source} size={13} /></span>}
@@ -338,7 +338,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
           : !external && (made ? <a href="#/library" className="shrink-0 text-xs text-muted hover:text-fg">{tx('{0} 个成果 ›', made)}</a> : <span className="shrink-0 text-xs text-faint max-sm:hidden">{tx('做完了就收进成果')}</span>)}
       </div>
     </div>}
-    {noRouter && !(main && empty && onboarding.step) && <div className="mx-auto mt-4 w-full max-w-3xl px-4 md:px-6"><div className="anim-rise flex items-center gap-3 rounded-2xl bg-sunken px-4 py-3 text-sm">
+    {noRouter && !(main && empty && onboarding.step) && <div className="chat-column mt-4 px-3.5 sm:px-6 lg:px-8"><div className="anim-rise flex items-center gap-3 rounded-2xl bg-sunken px-4 py-3 text-sm">
       <AlertTriangle size={16} className="shrink-0 text-warn" />
       <span className="flex-1">{tx('还没有配置模型')}</span>
       <a className="press shrink-0 rounded-full bg-ink px-3 py-1.5 text-xs font-medium text-ink-fg" href="#/settings/providers">{tx('去设置')}</a>
@@ -347,7 +347,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     {finding && <FindBar root={scrollRef} deps={msgWindow.visible.length} onClose={() => setFinding(false)} />}
     <div ref={scrollRef} data-chat-scroll onScroll={onScroll} className="h-full overflow-y-auto">
       {main && empty && onboarding.step ? <Onboarding step={onboarding.step} next={onboarding.next} /> : empty ? <Welcome onSend={t => void send(t)} disabled={Boolean(noRouter)} main={Boolean(main)} /> :
-        <div className="mx-auto max-w-[700px] px-4 pt-4 pb-4 md:px-8">
+        <div className="chat-column px-3.5 pt-4 pb-4 sm:px-6 lg:px-8">
           {msgWindow.hiddenCount > 0 && <div className="mb-3 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
@@ -386,14 +386,14 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
           {learned.map(l => <div key={l.id} className="anim-rise mt-2"><LearnedNote l={l} name={persona.name} onUndone={() => setLearned(v => v.filter(x => x.id !== l.id))} /></div>)}
           {asks.map(t => {
             const hideSurface = Boolean(t.attention?.surface && renderedSurfaceIds.has(t.attention.surface.surfaceId))
-            return <div key={t.id} className="anim-rise mt-2 max-w-[460px]"><NeedsYou t={t} hideSurface={hideSurface} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => send(text, ticketId)} onEdit={v => composerRef.current?.setDraft(v, true)} /></div>
+            return <div key={t.id} className="anim-rise mt-2 max-w-[min(100%,580px)]"><NeedsYou t={t} hideSurface={hideSurface} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => send(text, ticketId)} onEdit={v => composerRef.current?.setDraft(v, true)} /></div>
           })}
         </div>}
     </div>
     {behind && <button onClick={() => toBottom(true)} className="anim-pop press absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full bg-ink px-3.5 py-1.5 text-xs font-medium text-ink-fg shadow-lg"><ArrowDown size={13} />{tx('新消息')}</button>}
     </div>
-    {error && <div className="mx-auto w-full max-w-3xl px-4 md:px-6"><div className="anim-rise rounded-2xl bg-danger/10 px-4 py-2.5 text-sm text-danger">{error}</div></div>}
-    {note && <div className="mx-auto w-full max-w-3xl px-4 md:px-6"><div className="anim-rise rounded-2xl bg-sunken px-4 py-2.5 text-sm text-muted">{note}</div></div>}
+    {error && <div className="chat-column px-3.5 sm:px-6 lg:px-8"><div className="anim-rise rounded-2xl bg-danger/10 px-4 py-2.5 text-sm text-danger">{error}</div></div>}
+    {note && <div className="chat-column px-3.5 sm:px-6 lg:px-8"><div className="anim-rise rounded-2xl bg-sunken px-4 py-2.5 text-sm text-muted">{note}</div></div>}
     <Composer ref={composerRef} onSend={value => send(value)} disabled={Boolean(noRouter)} placeholder={files.length ? tx('再说点什么…') : tx('跟{0}说…', persona.name)}
       files={files} onFiles={addFiles} onRemoveFile={removeFile} onCompact={id && said.length ? () => void compact() : undefined}
       top={quote ? <QuoteBar m={quote} name={persona.name} onClear={() => setQuote(null)} /> : undefined} />
@@ -451,7 +451,7 @@ function Welcome({ onSend, disabled, main }: { onSend(text: string): void; disab
 /** 糯糯's messages: crisp porcelain pillows floating directly on the daylight sky. */
 function Bubble({ fresh, aside, children }: { fresh?: boolean; aside?: React.ReactNode; children: React.ReactNode }) {
   return <div className={cx('flex items-center gap-2', fresh && 'anim-rise')}>
-    <div className="selectable min-w-0 max-w-[85%] rounded-[22px] border border-[var(--ceramic-border)] bg-bubble px-4 py-2.5 shadow-[var(--shadow-bubble)]">{children}</div>
+    <div className="selectable min-w-0 max-w-[88%] rounded-[22px] border border-[var(--ceramic-border)] bg-bubble px-4 py-2.5 shadow-[var(--shadow-bubble)] sm:max-w-[82%]">{children}</div>
     {aside}
   </div>
 }
@@ -627,7 +627,7 @@ function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { 
     {msgFiles.length > 0 && <SentFiles files={msgFiles} align="end" />}
     {(m.content || m.meta.quote) && <div className="flex items-center justify-end gap-2 self-stretch">
       <MsgActions m={m} onAction={onAction} />
-      <div className="relative max-w-[85%]">
+      <div className="relative max-w-[88%] sm:max-w-[82%]">
         <div className="selectable rounded-[22px] bg-ink px-4 py-2.5 text-[15px] whitespace-pre-wrap text-ink-fg shadow-xs">
           {m.meta.quote && <QuoteInBubble quote={m.meta.quote} name={name} />}{m.content}</div>
         {tapback && <Tapback key={tapback} emoji={tapback} />}
@@ -696,7 +696,7 @@ function EditBox({ m, onCancel, onSave }: { m: Message; onCancel(): void; onSave
   useLayoutEffect(() => { const el = ref.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 220)}px` }, [value])
   useEffect(() => { const el = ref.current; if (el) { el.focus(); el.setSelectionRange(value.length, value.length) } }, [])
   const ok = value.trim() && value.trim() !== m.content
-  return <div className="ml-auto max-w-[85%]">
+  return <div className="ml-auto max-w-[88%] sm:max-w-[82%]">
     <div className="rounded-[20px] border-2 border-accent bg-panel px-4 pt-2.5 pb-2">
       <textarea ref={ref} value={value} onChange={e => setValue(e.target.value)} aria-label={tx('改这条消息')} rows={1}
         onKeyDown={e => { if (e.key === 'Escape') onCancel(); else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (ok) onSave(value.trim()) } }}
@@ -816,7 +816,7 @@ function Composer({ ref, onSend, disabled, placeholder, files, onFiles, onRemove
   const ready = (Boolean(text.trim()) || sendable) && !disabled
   const picker = useRef<HTMLInputElement>(null)
   const prefill = (t: string) => { setText(t); requestAnimationFrame(() => { const el = inputRef.current; if (el) { el.focus(); el.setSelectionRange(t.length, t.length) } }) }
-  return <div className="mx-auto w-full max-w-[700px] px-3 pt-2 pb-[max(14px,env(safe-area-inset-bottom))] md:px-8 md:pb-6">
+  return <div className="chat-column px-3 pt-2 pb-[max(14px,env(safe-area-inset-bottom))] sm:px-6 md:pb-6 lg:px-8">
     <input ref={picker} type="file" multiple hidden onChange={e => { if (e.target.files?.length) onFiles(e.target.files); e.target.value = '' }} />
     <div className={cx('rounded-[28px] border bg-card/95 p-1.5 shadow-[var(--shadow-composer)] backdrop-blur-xl transition-[border-color] duration-200',
       voice.listening ? 'border-accent' : 'border-[var(--ceramic-border)] focus-within:border-faint/60')}>

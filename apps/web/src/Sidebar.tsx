@@ -34,13 +34,13 @@ import { api, type Conversation, type Ticket, type UpdateStatus } from './api'
 import { useFeed, useIdeas } from './queries'
 import { SourceIcon } from './icons'
 import { tx } from './i18n'
-import { openActivity, useLive } from './live'
+import { getActivityOpen, openActivity, useActivityOpen, useLive } from './live'
 import { More } from './More'
 import { Avatar, statusLine, usePersona } from './persona'
 import { getPrefs, keyLabel, MOD } from './prefs'
 import { go, type Route } from './route'
 import { openSearch } from './search'
-import { togglePane, usePanes, usePresence } from './shell'
+import { togglePane, useIsDocked, usePanes, usePresence } from './shell'
 import { needsOwner, useTickets } from './tasks'
 import { cx, IconButton } from './ui'
 
@@ -73,7 +73,7 @@ export const topicColor = (id: string) => TOPIC_COLORS[[...id].reduce((h, c) => 
 /** Opens what 糯糯 is up to: the right pane on wide windows, a drawer or sheet on narrow ones. */
 export function openPane(open?: boolean) {
   if (matchMedia('(min-width: 1280px)').matches) togglePane('right', open)
-  else openActivity(open ?? true)
+  else openActivity(open ?? !getActivityOpen())
 }
 
 const day = (t: number) => { const d = new Date(t); return `${d.getMonth() + 1}.${d.getDate()}` }
@@ -85,6 +85,8 @@ function FloatingRail({ route }: { route: Route }) {
   const connected = useLive(s => s.connected)
   const routerState = useLive(s => s.routerState)
   const { rightOpen, leftOpen } = usePanes()
+  const activityOpen = useActivityOpen()
+  const companionOpen = rightOpen || activityOpen
   const tickets = (useTickets().data?.tickets ?? []).filter(t => t.stage !== 'ended')
   const conversations = useQuery({ queryKey: ['conversations'], queryFn: () => api.get<{ conversations: Conversation[] }>('/conversations') }).data?.conversations ?? []
   const feedUnseen = useFeed().data?.unseen ?? 0
@@ -144,12 +146,12 @@ function FloatingRail({ route }: { route: Route }) {
       <button
         type="button"
         onClick={() => openPane()}
-        aria-expanded={rightOpen}
+        aria-expanded={companionOpen}
         aria-label={tx('看看它在做什么')}
         title={`${persona.name} · ${connected ? status.text : tx('重连中…')}`}
         className={cx(
           'squish press relative flex size-[44px] items-center justify-center rounded-full border transition-colors duration-150',
-          rightOpen
+          companionOpen
             ? 'border-[#f2b8c6] bg-[#fff6f8] dark:border-accent/45 dark:bg-accent-soft'
             : 'border-line bg-sunken/85 hover:border-faint',
         )}
@@ -245,17 +247,19 @@ export function ThreadPanel({ route, onClose, closeOnNavigate = false }: { route
 
 function FloatingThreadDrawer({ route }: { route: Route }) {
   const { leftOpen } = usePanes()
-  const { shown, leaving } = usePresence(leftOpen, 180)
+  const docked = useIsDocked()
+  const drawerOpen = leftOpen && !docked
+  const { shown, leaving } = usePresence(drawerOpen, 180)
   const close = () => togglePane('left', false)
 
   useEffect(() => {
-    if (!leftOpen) return
+    if (!drawerOpen) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !document.querySelector('[role="dialog"]')) close()
     }
     addEventListener('keydown', onKey)
     return () => removeEventListener('keydown', onKey)
-  }, [leftOpen])
+  }, [drawerOpen])
 
   if (!shown) return null
 
@@ -323,7 +327,9 @@ function MobileSidebarBody({ route }: { route: Route }) {
   const connected = useLive(s => s.connected)
   const routerState = useLive(s => s.routerState)
   const persona = usePersona()
-  const paneOpen = usePanes().rightOpen
+  const { rightOpen } = usePanes()
+  const activityOpen = useActivityOpen()
+  const paneOpen = rightOpen || activityOpen
   const status = statusLine(tickets.filter(t => t.stage !== 'ended'), routerState)
   const mood = !connected ? 'sleepy' : status.tone
 

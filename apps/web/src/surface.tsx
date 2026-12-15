@@ -734,7 +734,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
   const badge = root.badge ? evaluateSurfaceText(root.badge, effectiveModel) : undefined
 
   return (
-    <div className="ceramic-card mt-1.5 w-full max-w-[460px] overflow-hidden rounded-[22px]">
+    <div className="ceramic-card mt-1.5 w-full max-w-[min(100%,580px)] overflow-hidden rounded-[22px]">
       <div className="flex items-start justify-between gap-2.5 border-b border-line/70 px-4 py-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">

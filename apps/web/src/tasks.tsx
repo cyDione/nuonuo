@@ -215,7 +215,7 @@ function ApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text
     },
   })
   const [detail, setDetail] = useState(false)
-  return <div className="ceramic-card max-w-[460px] overflow-hidden rounded-[24px]">
+  return <div className="ceramic-card max-w-[min(100%,540px)] overflow-hidden rounded-[24px]">
     <div className="flex items-center gap-2.5 px-5 pt-4 pb-3">
       <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent"><ShieldAlert size={15} /></span>
       <span className="min-w-0 flex-1 truncate text-[14px] font-semibold text-fg">{card.title}</span>
@@ -253,7 +253,7 @@ export function LearnedNote({ l, name, onUndone }: { l: Learned; name: string; o
   const qc = useQueryClient()
   const [undone, setUndone] = useState(false)
   const undo = useMutation({ mutationFn: () => api.del(`/grants/${l.grantId}`), onSuccess: () => { setUndone(true); qc.invalidateQueries({ queryKey: ['grants'] }); setTimeout(onUndone, 1200) } })
-  return <div className="max-w-[440px]">
+  return <div className="max-w-[min(100%,520px)]">
     <div className="flex items-center gap-2 rounded-[14px] border border-line bg-card px-3.5 py-2.5 text-sm">
       <CheckCircle2 size={15} className="shrink-0 text-ok" />
       <span className="min-w-0 flex-1 truncate">{l.title}<span className="text-faint"> · {undone ? tx('下次还会先问你') : tx('以后这类直接做')}</span></span>

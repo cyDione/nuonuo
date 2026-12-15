@@ -717,6 +717,7 @@ let activityOpen = false
 const activityListeners = new Set<() => void>()
 /** The activity panel (Muse: tap the avatar to see what it is doing and what you allowed). */
 export function openActivity(open: boolean) { activityOpen = open; for (const l of activityListeners) l() }
+export function getActivityOpen(): boolean { return activityOpen }
 export function useActivityOpen(): boolean {
   return useSyncExternalStore(l => { activityListeners.add(l); return () => activityListeners.delete(l) }, () => activityOpen)
 }

@@ -10,7 +10,7 @@ import { openActivity, openTask, useLive, useLiveEvents, useOpenTask } from './l
 import { needsOwner, useTickets } from './tasks'
 import { PaneDrawer, RightPane, setPaneTab } from './RightPane'
 import { openPane } from './Sidebar'
-import { Pane, Resizer, togglePane, TopBar, useDesktopChrome, usePaneShortcuts, useScrollingClass } from './shell'
+import { Pane, Resizer, togglePane, TopBar, useDesktopChrome, usePaneShortcuts, useResponsivePanes, useScrollingClass } from './shell'
 import { Avatar, BRAND, Mascot, statusLine, usePersona } from './persona'
 import { cx, IconButton } from './ui'
 import { useSettingsShortcut } from './More'
@@ -76,6 +76,7 @@ export function App() {
 }
 
 function Layout({ route, nav, setNav }: { route: ReturnType<typeof useRoute>; nav: boolean; setNav(v: boolean): void }) {
+  useResponsivePanes()
   usePaneShortcuts()
   useScrollingClass()
   useSettingsShortcut()
@@ -91,7 +92,7 @@ function Layout({ route, nav, setNav }: { route: ReturnType<typeof useRoute>; na
         <Pane side="left"><div className="h-full w-full py-3 pl-2"><ThreadPanel route={route} onClose={() => togglePane('left', false)} /></div></Pane>
         <Resizer side="left" />
       </div>
-      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="chat-stage relative flex min-w-0 flex-1 flex-col overflow-hidden">
         <MobileBar onMenu={() => setNav(true)} />
         <TopBar className="max-md:hidden" />
         <div key={route.page === 'chat' ? `c${route.id ?? (route.main ? 'main' : 'new')}` : route.page} className="min-h-0 flex-1">
