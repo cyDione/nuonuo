@@ -2,6 +2,7 @@
 # Installs (or updates) Nuonuo from GitHub Releases.
 #
 #   curl -fsSL https://raw.githubusercontent.com/cyDione/nuonuo/main/install.sh | bash
+#   bash install.sh dist/nuonuo-0.4.0-darwin-arm64.tar.gz   (install directly from a local build archive)
 #
 # Linux (or macOS with NUONUO_COMPONENT=server / --server): the standalone server (service + optional --web UI).
 #   Installs to  ~/.local/share/nuonuo   (NUONUO_PREFIX to change)
@@ -22,8 +23,24 @@ repo="cyDione/nuonuo"
 # SUPER_ASSISTANT_VERSION: an older version's updater runs this script with it.
 version="${NUONUO_VERSION:-${SUPER_ASSISTANT_VERSION:-}}"
 component="${NUONUO_COMPONENT:-}"
-for arg in "$@"; do
-  [ "$arg" = "--server" ] && component="server"
+local_archive="${NUONUO_ARCHIVE:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --server) component="server" ;;
+    --file)
+      shift
+      [ $# -gt 0 ] || die "--file requires a package path"
+      local_archive="$1"
+      ;;
+    *.tar.gz|*.tgz)
+      local_archive="$1"
+      component="server"
+      ;;
+    *.zip)
+      local_archive="$1"
+      ;;
+  esac
+  shift
 done
 prefix="${NUONUO_PREFIX:-$HOME/.local/share/nuonuo}"
 bin_dir="${NUONUO_BIN_DIR:-$HOME/.local/bin}"
@@ -46,7 +63,14 @@ case "$(uname -m)" in
 esac
 # A shell running under Rosetta reports x86_64 on Apple silicon; install the native app anyway.
 if [ "$os" = Darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then arch=arm64; fi
-command -v curl >/dev/null || die "curl is required"
+if [ -n "$local_archive" ]; then
+  [ -f "$local_archive" ] || die "package file not found: $local_archive"
+  case "$local_archive" in
+    *.tar.gz|*.tgz) component="server" ;;
+  esac
+else
+  command -v curl >/dev/null || die "curl is required"
+fi
 if [ "$os" != Darwin ] || [ "$component" = "server" ]; then
   command -v tar >/dev/null || die "tar is required"
 fi
@@ -54,30 +78,40 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# Which release: the pinned tag, or the latest one (read from the API, which also lists the file names).
-auth=()
-[ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
-api="https://api.github.com/repos/$repo/releases/${version:+tags/$version}"
-[ -n "$version" ] || api="${api}latest"
-say "looking up ${version:-the latest release}…"
-curl -fsSL ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "$api" -o "$tmp/release.json" \
-  || die "could not read the release from GitHub (${version:-latest}); check your network, or try again later if the API rate limit was hit"
+if [ -z "$local_archive" ]; then
+  # Which release: the pinned tag, or the latest one (read from the API, which also lists the file names).
+  auth=()
+  [ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+  api="https://api.github.com/repos/$repo/releases/${version:+tags/$version}"
+  [ -n "$version" ] || api="${api}latest"
+  say "looking up ${version:-the latest release}…"
+  curl -fsSL ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "$api" -o "$tmp/release.json" \
+    || die "could not read the release from GitHub (${version:-latest}); check your network, or try again later if the API rate limit was hit"
+fi
 asset() { grep -o '"browser_download_url": *"[^"]*/nuonuo-[^"]*-'"$1"'"' "$tmp/release.json" | head -n1 | sed 's/^"browser_download_url": *"\([^"]*\)"$/\1/'; }
 
 if [ "$os" = Darwin ] && [ "$component" != "server" ]; then
   app_name="Nuonuo.app"
   legacy_app="Super-assistant.app"
-  asset_url="$(asset "mac-$arch\\.zip")"
-  [ -n "$asset_url" ] || die "the release has no mac-$arch app"
   if pgrep -qf "/$app_name/Contents/MacOS/" 2>/dev/null || pgrep -qf "/$legacy_app/Contents/MacOS/" 2>/dev/null; then
     die "Nuonuo is running; quit it first (menu bar icon → 退出), then run this again"
   fi
   dest="${NUONUO_APP_DIR:-/Applications}"
   if [ -z "${NUONUO_APP_DIR:-}" ] && [ ! -w "$dest" ]; then dest="$HOME/Applications"; fi
-  say "downloading $(basename "$asset_url")…"
-  curl -fSL --progress-bar "$asset_url" -o "$tmp/app.zip" || die "download failed: $asset_url"
+  if [ -n "$local_archive" ]; then
+    say "installing from local archive $(basename "$local_archive")…"
+    zip_path="$local_archive"
+    label_ver="$(basename "$local_archive" | sed 's/^nuonuo-\(.*\)-mac-.*$/v\1/')"
+  else
+    asset_url="$(asset "mac-$arch\\.zip")"
+    [ -n "$asset_url" ] || die "the release has no mac-$arch app"
+    say "downloading $(basename "$asset_url")…"
+    curl -fSL --progress-bar "$asset_url" -o "$tmp/app.zip" || die "download failed: $asset_url"
+    zip_path="$tmp/app.zip"
+    label_ver="${version:-$(basename "$asset_url" | sed 's/^nuonuo-\(.*\)-mac-.*$/v\1/')}"
+  fi
   mkdir -p "$tmp/x"
-  ditto -x -k "$tmp/app.zip" "$tmp/x" || die "could not unpack $(basename "$asset_url")"
+  ditto -x -k "$zip_path" "$tmp/x" || die "could not unpack $(basename "$zip_path")"
   [ -d "$tmp/x/$app_name" ] || die "the package looks broken (no $app_name)"
   # Swap the app in; the data directory (~/.nuonuo) is never touched.
   mkdir -p "$dest"
@@ -91,7 +125,7 @@ if [ "$os" = Darwin ] && [ "$component" != "server" ]; then
     if [ -d "$dir/$legacy_app" ]; then rm -rf "$dir/$legacy_app" && say "removed the old $dir/$legacy_app"; fi
   done
   say ""
-  say "Nuonuo ${version:-$(basename "$asset_url" | sed 's/^nuonuo-\(.*\)-mac-.*$/v\1/')} installed to $dest/$app_name"
+  say "Nuonuo $label_ver installed to $dest/$app_name"
   say "open it:  open \"$dest/$app_name\"   (connect to a server or click Local Deploy inside the app)"
   say "headless server CLI on macOS: NUONUO_COMPONENT=server curl -fsSL https://raw.githubusercontent.com/$repo/main/install.sh | bash"
   say "update later: run this command again"
@@ -100,12 +134,16 @@ fi
 
 pkg_os="linux"
 [ "$os" = Darwin ] && pkg_os="darwin"
-asset_url="$(asset "$pkg_os-$arch\\.tar\\.gz")"
-[ -n "$asset_url" ] || die "the release has no $pkg_os-$arch server package"
-say "downloading $(basename "$asset_url")…"
-curl -fSL --progress-bar "$asset_url" -o "$tmp/nuonuo-$pkg_os-$arch.tar.gz" || die "download failed: $asset_url"
-
-archive="$(ls "$tmp"/nuonuo-*"$pkg_os"-"$arch".tar.gz | head -n1)"
+if [ -n "$local_archive" ]; then
+  say "installing server from local archive $(basename "$local_archive")…"
+  archive="$local_archive"
+else
+  asset_url="$(asset "$pkg_os-$arch\\.tar\\.gz")"
+  [ -n "$asset_url" ] || die "the release has no $pkg_os-$arch server package"
+  say "downloading $(basename "$asset_url")…"
+  curl -fSL --progress-bar "$asset_url" -o "$tmp/nuonuo-$pkg_os-$arch.tar.gz" || die "download failed: $asset_url"
+  archive="$(ls "$tmp"/nuonuo-*"$pkg_os"-"$arch".tar.gz | head -n1)"
+fi
 mkdir -p "$tmp/x"
 tar -xzf "$archive" -C "$tmp/x"
 pkg="$(ls -d "$tmp"/x/nuonuo-*/ | head -n1)"

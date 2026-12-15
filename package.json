@@ -15,6 +15,8 @@
     "test": "vitest run",
     "eval": "vitest run --config evals/vitest.eval.config.ts",
     "check": "pnpm typecheck && pnpm test && pnpm build",
+    "pack:server": "pnpm build && bash scripts/package-linux.sh \"$(node -p process.arch)\" \"$(node -p \"process.platform === 'darwin' ? 'darwin' : 'linux'\")\"",
+    "install:server": "pnpm pack:server && bash install.sh dist/nuonuo-*-$(node -p \"process.platform === 'darwin' ? 'darwin' : 'linux'\")-$(node -p process.arch).tar.gz",
     "set-version": "node scripts/set-version.mjs"
   },
   "devDependencies": {
