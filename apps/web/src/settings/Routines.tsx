@@ -37,7 +37,7 @@ export function Routines() {
     onSuccess: d => { refresh(); qc.invalidateQueries({ queryKey: ['conversations'] }); if (d.routine.conversationId) go(`/c/${d.routine.conversationId}`) } })
   const list = routines.data?.routines ?? []
   return <Page title={tx('定时任务')} action={<Btn tone="ink" className="h-[32px] rounded-[10px]" onClick={() => setEditing('new')}><Plus size={15} />{tx('新建')}</Btn>}>
-    <Section foot={tx('到点后它在主聊里处理，结果也发在那里。也可以直接跟糯糯说「每天早上 9 点……」。')}>
+    <Section>
       {list.map(r => <div key={r.id}>
         <Row icon={<AlarmClock size={18} />} label={r.name}
           sub={<span className="line-clamp-1">{r.enabled ? describeCron(r.schedule) : tx('已暂停')} · {r.prompt}</span>}>
@@ -104,7 +104,7 @@ function Editor({ routine, onDone }: { routine?: Routine; onDone(): void }) {
       </SelectInput>
     </Row>
     <Row label="cron" sub={tx('分 时 日 月 周，本地时间')}><TextInput value={schedule} onChange={e => setSchedule(e.target.value)} className="font-mono" /></Row>
-    {routine && <Row label={tx('启用')} sub={tx('关掉就先不跑，设置都留着')}><Toggle label={tx('启用')} checked={enabled} onChange={setEnabled} /></Row>}
+    {routine && <Row label={tx('启用')}><Toggle label={tx('启用')} checked={enabled} onChange={setEnabled} /></Row>}
     <Block>
       <div className="mb-2.5 text-sm">{tx('要做的事')}</div>
       <Area value={prompt} onChange={e => setPrompt(e.target.value)} placeholder={tx('汇总我关注的仓库昨天的新 issue 和 PR，挑出需要我处理的。')} />

@@ -57,6 +57,6 @@ export function SkillsSection({ Head, LinkBtn }: { Head: React.ComponentType<{ t
         <button type="submit" disabled={!form.name.trim() || !form.when.trim() || !form.steps.trim() || create.isPending || patch.isPending} className="press h-8 rounded-full bg-ink px-3.5 text-[13px] font-medium text-ink-fg disabled:opacity-50">{tx('保存')}</button>
       </div>
     </form>}
-    <p className="mt-2.5 text-[11px] text-faint">{tx('聊天里说「以后这种事都这么做」，它就记成一件会做的事。')}</p>
+    {!skills.length && !form && <p className="mt-2.5 text-[11px] text-faint">{tx('聊天里说「以后这种事都这么做」，它就记成一件会做的事。')}</p>}
   </section>
 }

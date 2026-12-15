@@ -28,9 +28,9 @@ export function General() {
   const name = persona?.name ?? tx('糯糯')
   const accent = ACCENTS.find(a => a.id === prefs.accent) ?? ACCENTS[0]!
   return <Page title={tx('通用')}>
-    <Section title={tx('外观')} foot={tx('外观、主题色和下面的字号、动效只改这台设备。')}>
+    <Section title={tx('外观')}>
       <Row label={tx('外观')}><Choice<Theme> label={tx('外观')} value={prefs.theme} onChange={theme => setPrefs({ theme })} options={THEMES} className="w-[260px]" /></Row>
-      <Row label={tx('主题色')} sub={tx('按钮、你的消息气泡、选中的地方和糯糯都用这个颜色 · 现在是{0}', accent.label)}>
+      <Row label={tx('主题色')} sub={accent.label}>
         <span role="radiogroup" aria-label={tx('主题色')} className="flex items-center gap-1.5">
           {ACCENTS.map(a => { const on = a.id === prefs.accent
             return <button key={a.id} type="button" role="radio" aria-checked={on} aria-label={a.label} title={a.label} onClick={() => setPrefs({ accent: a.id })}
@@ -52,7 +52,7 @@ export function General() {
     {persona && <Section title={tx('语言')} foot={tx('换界面语言会重新载入一次页面。')}>
       <Row label={tx('界面语言')}><Choice<UiLanguage> label={tx('界面语言')} value={uiLanguage} onChange={setUiLanguage} className="w-[260px]"
         options={[{ id: 'zh', label: '中文' }, { id: 'en', label: 'English' }, { id: 'system', label: tx('跟随系统') }]} /></Row>
-      <Row label={tx('它跟你说话用')} sub={tx('跟着你说的话：你用什么语言写，它就用什么语言回')}>
+      <Row label={tx('它跟你说话用')}>
         <SelectInput value={persona.language} onChange={e => setLanguage.mutate(e.target.value as Persona['language'])}>
           {LANGUAGES.map(l => <option key={l.id} value={l.id}>{l.label}</option>)}
         </SelectInput>
@@ -60,7 +60,7 @@ export function General() {
     </Section>}
     <Section title={tx('文字和动效')}>
       <Row label={tx('字号')}><Choice label={tx('字号')} value={prefs.text} onChange={text => setPrefs({ text })} className="w-[220px]" options={[{ id: 'small', label: tx('小') }, { id: 'normal', label: tx('标准') }, { id: 'large', label: tx('大') }]} /></Row>
-      <Row label={tx('减少动态效果')} sub={tx('几乎不再有动画；系统里开了「减少动态效果」时也会这样')}><Toggle label={tx('减少动态效果')} checked={prefs.reduceMotion} onChange={reduceMotion => setPrefs({ reduceMotion })} /></Row>
+      <Row label={tx('减少动态效果')}><Toggle label={tx('减少动态效果')} checked={prefs.reduceMotion} onChange={reduceMotion => setPrefs({ reduceMotion })} /></Row>
     </Section>
   </Page>
 }

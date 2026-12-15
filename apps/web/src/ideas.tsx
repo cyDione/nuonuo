@@ -8,7 +8,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, Loader2, Sparkles, X } from 'lucide-react'
 import { useEffect } from 'react'
 import { api, ApiError, type Idea, type IdeaBatch, type IdeaSettings } from './api'
-import { Avatar, usePersona } from './persona'
+import { usePersona } from './persona'
 import { go } from './route'
 import { useIdeas } from './queries'
 import { cx } from './ui'
@@ -36,7 +36,7 @@ export function IdeasPage() {
     <div className="mx-auto max-w-[61rem] px-4 pt-8 pb-16 md:px-6">
       <header className="anim-rise">
         <h1 className="font-display text-3xl font-semibold">{tx('给你的点子')}</h1>
-        <p className="mt-1.5 text-sm text-muted">{tx('从你最近聊的、你的目标和它盯着的变化里想到的，')}{settings ? CADENCE[settings.cadence] : tx('每天早上换一批')}{tx('。点按钮就开一个侧聊。')}</p>
+        {settings && <p className="mt-1.5 text-sm text-muted">{CADENCE[settings.cadence]}</p>}
       </header>
 
       {batch && left > 0 && <div className="mt-6 space-y-4">
@@ -57,10 +57,6 @@ export function IdeasPage() {
         </button>
         {refresh.error && <p className="text-xs text-warn">{refresh.error instanceof ApiError ? refresh.error.message : tx('没想出来，过会儿再试')}</p>}
       </div>}
-
-      {batch && left > 0 && <div className="mt-8 flex items-center gap-3 text-sm text-muted">
-        <Avatar persona={persona} size={28} mood="idle" />
-        {settings?.cadence === 'weekly' ? tx('这周就这些。') : tx('今天就这些。')}{tx('点子太多会吵的话，在「设置 → 助理」里可以调成每周一次。')} </div>}
     </div>
   </div>
 }

@@ -249,7 +249,7 @@ interface Decided { approval: { grantId?: string } }
 export interface Learned { id: string; grantId: string; title: string }
 
 /** Figma v7 B2: the answered card folds to one line, and says where to change it later (糯糯's 权限). */
-export function LearnedNote({ l, name, onUndone }: { l: Learned; name: string; onUndone(): void }) {
+export function LearnedNote({ l, onUndone }: { l: Learned; name?: string; onUndone(): void }) {
   const qc = useQueryClient()
   const [undone, setUndone] = useState(false)
   const undo = useMutation({ mutationFn: () => api.del(`/grants/${l.grantId}`), onSuccess: () => { setUndone(true); qc.invalidateQueries({ queryKey: ['grants'] }); setTimeout(onUndone, 1200) } })
@@ -259,7 +259,6 @@ export function LearnedNote({ l, name, onUndone }: { l: Learned; name: string; o
       <span className="min-w-0 flex-1 truncate">{l.title}<span className="text-faint"> · {undone ? tx('下次还会先问你') : tx('以后这类直接做')}</span></span>
       {!undone && <button onClick={() => undo.mutate()} disabled={undo.isPending} className="shrink-0 text-xs text-muted hover:text-fg">{tx('撤销')}</button>}
     </div>
-    {!undone && <div className="mt-1.5 px-1 text-xs text-faint">{tx('以后这类{0}直接做。想改的话点{1}的头像，在「权限」里。', name, name)}</div>}
   </div>
 }
 

@@ -96,12 +96,12 @@ export function RightPane({ onClose }: { onClose(): void }) {
   const statusText = !connected
     ? tx('重连中…')
     : waiting.length > 0
-      ? `${tx('已连接')} · ${tx('{0} 件事等你点头', waiting.length)}`
+      ? tx('{0} 件事等你点头', waiting.length)
       : going.length > 0
-        ? `${tx('已连接')} · ${tx('正在执行 {0} 项任务', going.length)}`
+        ? tx('正在执行 {0} 项任务', going.length)
         : status.tone === 'thinking'
-          ? `${tx('已连接')} · ${tx('在想…')}`
-          : tx('已连接')
+          ? tx('在想…')
+          : tx('在线')
 
   return <div className="flex h-full flex-col">
     <div className="flex shrink-0 items-center gap-3 px-5 pt-4 pb-2.5">
@@ -186,7 +186,7 @@ function RunningElapsedText({ createdAt, runningJobs }: { createdAt: number; run
   const now = useNow(true)
   const mmss = fmtElapsed(createdAt, now)
   return <div className="mt-1.5 text-[11px] text-faint tabular-nums">
-    {tx('刚刚 · 已用时 {0}（点击查看实时输出）', mmss)}
+    {tx('已用时 {0}', mmss)}
     {runningJobs ? tx(' · {0} 个后台命令', runningJobs) : ''}
   </div>
 }
@@ -213,7 +213,7 @@ function ActivityTab() {
   const openWaiting = (t: Ticket) => { if (t.conversationId) go(`/c/${t.conversationId}`); else openTask(t.id) }
 
   if (!live.length && !next.length && !history.length) {
-    return <div className="flex flex-col items-center gap-1.5 py-12 text-sm text-faint"><ShieldCheck size={20} />{tx('现在没事，有事叫我')}</div>
+    return <div className="flex flex-col items-center gap-1.5 py-12 text-sm text-faint"><ShieldCheck size={20} />{tx('暂无活动')}</div>
   }
 
   return <div className="flex h-full min-h-0 flex-col gap-2.5">
@@ -295,7 +295,7 @@ function ActivityTab() {
               </div>
               <div className="mt-0.5 line-clamp-2 text-[12px] leading-[17px] text-muted">{activitySummary(t)}</div>
               <div className="mt-1 text-[11px] text-faint tabular-nums">
-                {ts}{isFailed ? ` · ${tx('点击可重试或查看失败步骤')}` : ''}
+                {ts}
               </div>
             </div>
           </button>
@@ -348,7 +348,6 @@ function WhoTab() {
         <LiquidButton hues={hues.soul} icon={<ScrollText size={18} />} title={tx('灵魂')} sub={soul?.version ? tx('第 {0} 版 · {1} 段', soul.version, parts) : tx('还没写')} onClick={() => setModal('soul')} />
         <LiquidButton hues={hues.memory} icon={<Brain size={18} />} title={tx('记忆')} sub={tx('{0} 件', active.length)} onClick={() => setModal('memory')} />
       </div>
-      <p className="mt-2.5 text-[11px] text-faint">{tx('点开看全文，可以直接改。')}</p>
     </section>
     <MoodSection Head={Head} />
     <SkillsSection Head={Head} LinkBtn={LinkBtn} />
@@ -527,7 +526,6 @@ function PermissionsTab() {
         </span>
         <button onClick={() => revoke.mutate(g.id)} disabled={revoke.isPending} className="shrink-0 text-xs font-medium text-accent">{tx('撤销')}</button>
       </div>)}</div>}
-      <p className="mt-3 text-[11px] leading-5 text-faint">{tx('「花钱」这一条锁着，永远先问你。其他的点一下就能改，审批卡上点「以后这类直接做」也会记在这里。')}</p>
     </section>
     <FoldersSection execution={execution} onRoots={roots => setRoots.mutate(roots)} />
     <AppsSection />

@@ -114,7 +114,6 @@ export function ChatCard({ card }: { card: Card }) {
     <div className="flex flex-wrap items-center gap-2 px-4 pt-3 pb-4">
       <a href={`x-apple.systempreferences:com.apple.preference.security?${PRIVACY[card.app]}`} className="press h-9 rounded-full bg-ink px-4 text-[13px] leading-9 font-medium text-ink-fg">{tx('去系统设置打开')}</a>
       <button onClick={() => setGone(true)} className="press h-9 rounded-full border border-line px-4 text-[13px] hover:border-faint">{tx('先不用')}</button>
-      <span className="ml-auto text-[11px] text-faint">{tx('在 权限 里可以改它能做到哪一步')}</span>
     </div>
   </div>
 }

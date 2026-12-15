@@ -51,7 +51,6 @@ export function Library() {
     <div className="mx-auto max-w-[56rem] px-4 pt-8 pb-16 md:px-6">
       <header className="anim-rise">
         <h1 className="font-display text-3xl font-semibold">{tx('成果')}</h1>
-        <p className="mt-1.5 text-sm text-muted">{tx('你们一起做出来的东西，安静地放在这里，不会塞进聊天')}</p>
       </header>
 
       {items && !items.length && <div className="mt-10"><Empty icon={<FolderOpen size={26} />} title={tx('还没有东西')} action={<Button size="sm" variant="ink" onClick={() => go('/')}>{tx('去主聊交代一件事')}</Button>}> {tx('糯糯做完的事如果有文件（报告、表格、图片……），会跟着回复一起发给你，也会放在这里。')}</Empty></div>}

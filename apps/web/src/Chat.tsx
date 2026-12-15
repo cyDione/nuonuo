@@ -318,7 +318,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
           <span>{tx('主聊')}</span>
           <ChevronDown size={14} className={cx('text-muted transition-transform duration-150', leftOpen && 'rotate-180')} />
         </button>
-        <span className="min-w-0 flex-1 truncate text-xs text-muted">{tx('一直在这儿的那段对话')}</span>
+        <span className="flex-1" />
         <button
           type="button"
           onClick={() => go('/new')}
@@ -335,7 +335,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
         <h1 className="min-w-0 shrink truncate font-display text-[15px] font-semibold">{title}</h1>
         <span className="min-w-0 flex-1 truncate text-xs text-faint">{external ? <SourceName source={current!.source} /> : [tx('侧聊'), sideStatus].filter(Boolean).join(' · ')}</span>
         {current?.meta.url ? <a href={current.meta.url} target="_blank" rel="noreferrer" className="press flex shrink-0 items-center gap-1 rounded-full border border-line bg-card/90 px-3 py-1 text-xs text-muted hover:text-fg"> {tx('在')} <SourceName source={current.source} /> {tx('打开')} <ExternalLink size={12} /></a>
-          : !external && (made ? <a href="#/library" className="shrink-0 text-xs text-muted hover:text-fg">{tx('{0} 个成果 ›', made)}</a> : <span className="shrink-0 text-xs text-faint max-sm:hidden">{tx('做完了就收进成果')}</span>)}
+          : !external && made > 0 && <a href="#/library" className="shrink-0 text-xs text-muted hover:text-fg">{tx('{0} 个成果 ›', made)}</a>}
       </div>
     </div>}
     {noRouter && !(main && empty && onboarding.step) && <div className="chat-column mt-4 px-3.5 sm:px-6 lg:px-8"><div className="anim-rise flex items-center gap-3 rounded-2xl bg-sunken px-4 py-3 text-sm">
@@ -435,15 +435,11 @@ function Welcome({ onSend, disabled, main }: { onSend(text: string): void; disab
       <SplittingText type="chars" text={main ? tx('你好，我是{0}', persona.name) : tx('新侧聊')} stagger={0.06} delay={250}
         initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3, ease: [0.23, 1, 0.32, 1] }} />
     </h2>
-    <p className="feed-in mt-2.5 text-sm text-muted text-pretty" style={{ animationDelay: '650ms' }}>
-      {main ? tx('先认识一下？说说你最近在忙什么，我会记下来，以后帮你盯着。') : tx('一件独立的小事放在这里，做完了就收进成果。')}
-    </p>
     <div className="mt-7 flex max-w-xl flex-wrap justify-center gap-2.5">
       {(main ? FIRST : SIDE).map(([Icon, t], i) => <button key={t} disabled={disabled} onClick={() => onSend(t)} style={{ animationDelay: `${800 + i * 90}ms` }}
         className="feed-in press flex items-center gap-2 rounded-full border border-[var(--ceramic-border)] bg-card/92 px-4 py-2 text-sm shadow-[var(--shadow-bubble)] hover:bg-card disabled:opacity-50">
         <Icon size={15} className="text-muted" />{t}</button>)}
     </div>
-    {main && <p className="feed-in mt-8 text-xs text-faint" style={{ animationDelay: '1100ms' }}>{tx('你说的都只存在这台电脑上。花钱、发消息、改日程，我都会先问你。')}</p>}
   </div>
 }
 
@@ -706,7 +702,6 @@ function EditBox({ m, onCancel, onSave }: { m: Message; onCancel(): void; onSave
         <button onClick={() => ok && onSave(value.trim())} disabled={!ok} className="press h-8 rounded-full bg-ink px-3.5 text-[13px] font-medium text-ink-fg disabled:opacity-40">{tx('改好了，发')}</button>
       </div>
     </div>
-    <p className="mt-1 text-right text-[11px] text-faint">{tx('改了以后，它按新的说法重新做；之前那条作废')}</p>
   </div>
 }
 

@@ -585,12 +585,9 @@ export function MoodSection({ Head }: { Head: React.ComponentType<{ title: strin
               </button>
             </>}
           </div>
-          {view.history.length > 1 ? <Trend points={view.history} base={view.undertone ?? view.baseline.mood} positive={view.mood >= 0} /> : <span className="shrink-0 text-[11px] text-faint">{tx('聊几轮后出现曲线')}</span>}
+          {view.history.length > 1 && <Trend points={view.history} base={view.undertone ?? view.baseline.mood} positive={view.mood >= 0} />}
         </> : <>
-          <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted">
-            <span className="size-1.5 shrink-0 rounded-full border-[1.5px] border-muted/80" aria-hidden />
-            <span className="truncate">{tx('拖到哪就按哪种口气接话')}</span>
-          </span>
+          <span className="flex-1" />
           {activeTone.id !== 'natural' && <button type="button" onClick={() => commitTone({ x: 0, y: 0 })}
             className="press shrink-0 rounded-[6px] border border-line bg-card px-2 py-0.5 text-[11px] font-medium text-fg hover:border-faint">
             {tx('归中')}

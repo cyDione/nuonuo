@@ -306,13 +306,13 @@ function ThreadList({ route, onNavigate }: { route: Route; onNavigate?: () => vo
       <span className={cx('flex size-9 shrink-0 items-center justify-center rounded-xl', activeId === main.id ? 'bg-ink text-ink-fg' : 'bg-sunken text-muted')}><MessageCircle size={17} /></span>
       <span className="min-w-0 flex-1">
         <span className="block text-sm font-semibold text-fg">{tx('主聊')}</span>
-        <span className="mt-0.5 block truncate text-xs text-muted">{main.lastMessage?.replace(/\s+/g, ' ') || tx('一直在这儿的那段对话')}</span>
+        {main.lastMessage?.trim() && <span className="mt-0.5 block truncate text-xs text-muted">{main.lastMessage.replace(/\s+/g, ' ')}</span>}
       </span>
       {mainWaits && <span className="mt-1.5 size-2 shrink-0 self-start rounded-full bg-accent" aria-label={tx('有新消息')} />}
     </a>}
 
-    <div className="flex items-baseline gap-2 px-2.5 pt-5 pb-1.5 text-xs"><span className="font-medium text-muted">{tx('侧聊')}</span><span className="text-faint">{tx('独立的小任务')}</span></div>
-    {side.length === 0 && <button onClick={() => { onNavigate?.(); go('/new') }} className="w-full rounded-xl px-2.5 py-2 text-left text-xs text-faint hover:text-muted">{tx('独立的小任务会出现在这里，比如一次旅行、一份报告。')}</button>}
+    <div className="px-2.5 pt-5 pb-1.5 text-xs font-medium text-muted">{tx('侧聊')}</div>
+    {side.length === 0 && <button onClick={() => { onNavigate?.(); go('/new') }} className="w-full rounded-xl px-2.5 py-2 text-left text-xs text-faint hover:text-muted">{tx('暂无侧聊')}</button>}
     {side.map(c => <Item key={c.id} c={c} active={c.id === activeId} tickets={ticketsOf(c.id)} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />)}
     <Archived activeId={activeId} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />
     {outside.length > 0 && <div className="px-2.5 pt-5 pb-1.5 text-xs font-medium text-muted">{tx('来自外部')}</div>}

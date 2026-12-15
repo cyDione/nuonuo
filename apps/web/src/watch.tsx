@@ -67,7 +67,6 @@ export function BrowserWatch({ t }: { t: Ticket }) {
         {step.shot && <button onClick={() => setBig(step.n)} aria-label={tx('放大第 {0} 步的截图', step.n + 1)} className="press shrink-0 overflow-hidden rounded-lg border border-line">
           <AuthedImage src={`/browser/${t.id}/steps/${step.n}`} alt="" loading="lazy" className="h-9 w-16 object-cover object-top" /></button>}
       </div>)}</div>
-      <p className="mt-2.5 text-[11px] text-faint">{tx('点步骤右边的小图，能放大看那一刻的截图。')}</p>
     </div>}
     {big != null && <div className="anim-fade fixed inset-0 z-50 flex items-center justify-center bg-[var(--scrim)] p-6" onMouseDown={e => { if (e.target === e.currentTarget) setBig(null) }}>
       <div className={cx('anim-pop relative max-h-full max-w-4xl overflow-hidden rounded-2xl bg-panel shadow-2xl')}>

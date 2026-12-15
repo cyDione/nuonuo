@@ -21,7 +21,7 @@ export function RawRecords() {
   const events = useQuery({ queryKey: ['activity'], queryFn: () => api.get<{ events: ActivityEvent[] }>('/activity') }).data?.events ?? []
   const audit = useQuery({ queryKey: ['audit'], queryFn: () => api.get<{ entries: AuditEntry[] }>('/audit'), enabled: open === 'audit' }).data?.entries ?? []
   const toggle = (k: 'events' | 'audit') => setOpen(o => (o === k ? null : k))
-  return <Section title={tx('原始记录')} foot={tx('只给想核对的时候看；平时右侧栏的「活动」和「权限」会用大白话告诉你。')}>
+  return <Section title={tx('原始记录')}>
     <Row label={tx('外面进来的事件')} sub={tx('来源推来的每一条，包括它没理会的 · {0} 条', events.length)}><Btn onClick={() => toggle('events')}>{open === 'events' ? tx('收起') : tx('查看')}</Btn></Row>
     {open === 'events' && <Block className="max-h-[420px] overflow-y-auto">
       {!events.length ? <p className="py-4 text-center text-[13px] text-faint">{tx('还没有事件')}</p> : events.map(e => <div key={e.id} className="flex items-start gap-2.5 border-t border-line py-2 text-[13px] first:border-0">
@@ -38,7 +38,7 @@ export function RawRecords() {
         {e.ticketId && <button onClick={() => openTask(e.ticketId)} className="shrink-0 text-xs text-accent">{tx('详情')}</button>}
       </div>)}
     </Block>}
-    <Row label={tx('审核记录')} sub={tx('每一次审核和批准，谁定的、为什么')}><Btn onClick={() => toggle('audit')}>{open === 'audit' ? tx('收起') : tx('查看')}</Btn></Row>
+    <Row label={tx('审核记录')}><Btn onClick={() => toggle('audit')}>{open === 'audit' ? tx('收起') : tx('查看')}</Btn></Row>
     {open === 'audit' && <Block className="max-h-[420px] overflow-y-auto">
       {!audit.length ? <p className="py-4 text-center text-[13px] text-faint">{tx('还没有需要审核的动作')}</p>
         : audit.map(e => <div key={e.id} className="flex gap-3 border-t border-line py-2 text-[13px] first:border-0">

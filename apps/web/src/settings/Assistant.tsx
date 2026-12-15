@@ -45,14 +45,13 @@ export function AssistantPage() {
       <Row label={tx('主动程度')} sub={tx('关：不主动找事 · 只留意：看到了告诉你 · 主动去做：能做的先做')}>
         <Choice label={tx('主动程度')} value={s.mode} onChange={mode => saveProactive.mutate({ mode })} options={MODES} className="w-[260px]" />
       </Row>
-      {ideas && <Row label={tx('点子')} sub={tx('多久换一批，换的时候在「点子」页')}>
+      {ideas && <Row label={tx('点子')}>
         <Choice label={tx('点子')} value={ideas.cadence} onChange={c => setCadence.mutate(c)} options={CADENCES} className="w-[280px]" />
       </Row>}
     </Section>
 
     {mood && <Section title={tx('个性与心境')} foot={tx('关掉后性格底色照常生效，心情不再随对话起伏，也不写日记。')}>
       <Row label={tx('心境变化')} sub={tx('让糯糯的心情、精力、耐心和信任随你们相处自然波动')}>
-        <span className="mr-2 text-xs text-faint">{tx('默认开启')}</span>
         <Toggle label={tx('心境变化')} checked={mood.enabled} disabled={toggleMood.isPending} onChange={enabled => toggleMood.mutate({ enabled })} />
       </Row>
       <Row label={tx('心境日记')} sub={tx('有感触时用第一人称记一笔，只在聊到感受时翻出来')} className={cx(!mood.enabled && 'opacity-50')}>
@@ -78,10 +77,10 @@ export function AssistantPage() {
     </section>
 
     <Section title={tx('节奏')} foot={tx('要它留意哪些来源，在每个来源自己的页里打开「主动留意」。')}>
-      <Row label={tx('同时悄悄做的事')} sub={tx('最多几件')}>
+      <Row label={tx('同时悄悄做的事')}>
         <NumberInput key={`c${s.budget.concurrent}`} min={1} max={10} defaultValue={s.budget.concurrent} onBlur={e => budget('concurrent', e.target.value)} aria-label={tx('同时悄悄做的事')} />
       </Row>
-      <Row label={tx('每天最多开始')} sub={tx('最多几件')}>
+      <Row label={tx('每天最多开始')}>
         <NumberInput key={`d${s.budget.daily}`} min={1} max={200} defaultValue={s.budget.daily} onBlur={e => budget('daily', e.target.value)} aria-label={tx('每天最多开始')} />
       </Row>
       <Row label={tx('不理会的账号')} sub={tx('逗号分隔，比如机器人账号')}>

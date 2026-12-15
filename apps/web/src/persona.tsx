@@ -181,7 +181,7 @@ export function statusLine(tickets: Ticket[], routerState?: string): { text: str
   if (waiting.length) parts.push(tx('{0} 件事等你', waiting.length))
   if (parts.length) return { text: parts.join(' · '), tone: waiting.length ? 'waiting' : 'working' }
   if (routerState === 'running') return { text: tx('在想…'), tone: 'thinking' }
-  return { text: tx('在，有事叫我'), tone: 'idle' }
+  return { text: tx('在线'), tone: 'idle' }
 }
 
 /** 早上好 / 下午好 …, for the greeting on the main conversation's empty screen. */

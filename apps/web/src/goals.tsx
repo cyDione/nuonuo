@@ -11,7 +11,7 @@ import { BookOpen, Check, Circle, Code, Dumbbell, Footprints, Globe, GripVertica
 import { useEffect, useRef, useState } from 'react'
 import { api, type Goal, type GoalIcon, type GoalLogEntry, type GoalStep } from './api'
 import { prefillComposer } from './Chat'
-import { Avatar, usePersona } from './persona'
+import { usePersona } from './persona'
 import { go } from './route'
 import { cx } from './ui'
 import { locale, tx } from './i18n'
@@ -64,7 +64,6 @@ export function GoalsPage() {
   return <div className="h-full overflow-y-auto">
     <div className="mx-auto max-w-[640px] px-4 pt-6 pb-12 md:px-8">
       <h1 className="text-[28px] font-semibold">{tx('目标')}</h1>
-      <p className="mt-1 text-sm text-muted">{tx('长期的事，{0}帮你记着进度', persona.name)}</p>
       <div className="mt-6 space-y-3">
         {listed.map(g => <div key={g.id} onDragOver={e => { if (dragging) { e.preventDefault(); over(g.id) } }} onDrop={e => { e.preventDefault(); drop() }}
           className={cx('relative transition-opacity duration-150', dragging === g.id && 'opacity-50')}>
@@ -87,8 +86,6 @@ export function GoalsPage() {
           <Check size={15} className="text-ok" /><span className="flex-1">{g.title}</span><span className="text-xs text-faint tabular-nums">{amount(g)}</span>
         </div>)}</div>
       </section>}
-      <div className="mt-10 flex items-center gap-3 text-sm text-muted">
-        <Avatar persona={persona} size={28} mood="idle" />{tx('想让它每周跟你对一次进度？在聊天里说一声就行。')} </div>
     </div>
   </div>
 }

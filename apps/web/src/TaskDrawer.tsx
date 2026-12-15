@@ -521,7 +521,7 @@ function StepDetailPane({
         )}
         {stepNodes.length > 0 && (
           <div className="space-y-1.5">
-            <div className="text-[12.5px] font-semibold text-fg">{tx('步骤摘要（点击左侧或下方步骤查看输入/输出）')}</div>
+            <div className="text-[12.5px] font-semibold text-fg">{tx('步骤摘要')}</div>
             <div className="divide-y divide-line rounded-[12px] border border-line bg-sunken/40">
               {stepNodes.map((s, idx) => (
                 <button

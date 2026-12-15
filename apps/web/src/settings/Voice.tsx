@@ -26,7 +26,7 @@ export function Voice() {
   const canSpeak = typeof speechSynthesis !== 'undefined'
   return <Page title={tx('语音')}>
     <Section title={tx('说话')} foot={canListen ? undefined : tx('这个浏览器没有语音识别，输入框里不会出现麦克风。')}>
-      <Row label={tx('语音输入')} sub={tx('输入框右边的麦克风，点一下开始说')}><Toggle label={tx('语音输入')} checked={prefs.voiceInput} onChange={voiceInput => setPrefs({ voiceInput })} /></Row>
+      <Row label={tx('语音输入')}><Toggle label={tx('语音输入')} checked={prefs.voiceInput} onChange={voiceInput => setPrefs({ voiceInput })} /></Row>
       <Row label={tx('识别语言')}>
         <SelectInput value={prefs.voiceLang} onChange={e => setPrefs({ voiceLang: e.target.value })}>{LANGS.map(l => <option key={l.id} value={l.id}>{l.label}</option>)}</SelectInput>
       </Row>

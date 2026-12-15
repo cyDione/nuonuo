@@ -68,7 +68,7 @@ export function Activity() {
       <header className="anim-rise flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <h1 className="font-display text-3xl font-semibold">{tx('动态')}</h1>
-          <p className="mt-1.5 text-sm text-muted">{onlySaved ? tx('你收藏的，不会过期') : tx('它替你盯着的事，有变化才出现在这里')}</p>
+          {onlySaved && <p className="mt-1.5 text-sm text-muted">{tx('你收藏的，不会过期')}</p>}
         </div>
         {(savedCount > 0 || onlySaved) && <button onClick={() => setOnlySaved(v => !v)} aria-pressed={onlySaved}
           className={cx('press mt-1.5 flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-[13px] shadow-2xs', onlySaved ? 'border-ink bg-ink text-ink-fg' : 'border-[var(--ceramic-border)] bg-card text-muted hover:text-fg')}>
@@ -85,9 +85,9 @@ export function Activity() {
         </div>
       </section>)}
 
-      {loaded && <div className="mt-8 flex items-center gap-3 text-sm text-muted">
+      {loaded && empty && <div className="mt-8 flex items-center gap-3 text-sm text-muted">
         <Avatar persona={persona} size={28} mood="idle" />
-        {empty && onlySaved ? tx('还没收藏过。把鼠标放到一条上，点书签就能留下它。') : empty ? tx('还没有变化。想让{0}帮你盯着什么，在聊天里说一声，比如「XM6 降到 2000 以下告诉我」。', persona.name) : tx('就这些。有新的我再叫你，不会一直推。')}
+        {onlySaved ? tx('还没收藏过。把鼠标放到一条上，点书签就能留下它。') : tx('还没有变化。想让{0}帮你盯着什么，在聊天里说一声，比如「XM6 降到 2000 以下告诉我」。', persona.name)}
       </div>}
 
     </div>
