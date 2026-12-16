@@ -11,6 +11,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { Blobs } from './blobs'
+import { isMetadataHost, isPrivateHost } from './tools/web'
 
 type Context = import('playwright-core').BrowserContext
 type Page = import('playwright-core').Page
@@ -59,6 +60,23 @@ export type BrowserInputAction =
   | { type: 'goto'; url: string }
   | { type: 'scroll'; dy: number; dx?: number }
   | { type: 'reload' }
+
+/** Only http(s) URLs may be opened in the browser: never file://, javascript: or other local schemes. */
+export function assertBrowserUrl(url: string, restricted = false): string {
+  let parsed: URL
+  try { parsed = new URL(url) } catch { throw new Error('只支持 http/https 地址') }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('只支持 http/https 地址')
+  if (isMetadataHost(parsed.hostname)) throw new Error('禁止访问云元数据地址')
+  if (restricted && isPrivateHost(parsed.hostname)) throw new Error('此任务不允许访问回环或内网地址')
+  return parsed.href
+}
+
+export interface BrowserToolOptions {
+  /** Block loopback/private targets (tainted, external, proactive, sandbox network none). */
+  restricted?: boolean
+  /** When set, browser_open is refused with this message (silent proactive / network-isolated tasks). */
+  disabledReason?: string
+}
 
 export class BrowserManager {
   private context?: Promise<Context>
@@ -159,7 +177,7 @@ export class BrowserManager {
     } else if (action.type === 'reload') {
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
     } else {
-      await page.goto(action.url, { waitUntil: 'domcontentloaded', timeout: 30_000 })
+      await page.goto(assertBrowserUrl(action.url), { waitUntil: 'domcontentloaded', timeout: 30_000 })
     }
     await page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => {})
     return { url: page.url(), title: await page.title().catch(() => '') }
@@ -204,7 +222,7 @@ export class BrowserManager {
   }
 
   /** The worker's browser tools for one task. */
-  tools(ticketId: string, workspace: string, blobs: Blobs, requestHandoff: (reason: string) => void) {
+  tools(ticketId: string, workspace: string, blobs: Blobs, requestHandoff: (reason: string) => void, opts: BrowserToolOptions = {}) {
     const guard = () => { if (this.handoffs.has(ticketId)) throw new Error('主人正在操作这个页面，等交还后再继续') }
     return {
       browser_open: tool({
@@ -212,10 +230,12 @@ export class BrowserManager {
         inputSchema: z.object({ url: z.string().url() }),
         execute: async ({ url }) => {
           guard()
+          if (opts.disabledReason) throw new Error(opts.disabledReason)
+          const target = assertBrowserUrl(url, opts.restricted)
           const page = await this.page(ticketId)
-          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 })
+          await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 })
           await page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => {})
-          await this.record(ticketId, `打开 ${url}`)
+          await this.record(ticketId, `打开 ${target}`)
           return this.snapshot(ticketId, blobs)
         },
       }),

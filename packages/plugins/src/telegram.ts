@@ -22,16 +22,23 @@ interface TgMessage {
 interface TgCallback { id: string; from: TgUser; data?: string; message?: TgMessage }
 interface Update { update_id: number; message?: TgMessage; callback_query?: TgCallback }
 
+const redact = (token: string, message: string) => token ? message.split(token).join('***') : message
+
 export class TelegramApi {
   constructor(private base: string, private token: string, private fetchImpl: typeof fetch = fetch) {}
   async call<T>(method: string, body: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
-    const res = await this.fetchImpl(`${this.base.replace(/\/$/, '')}/bot${this.token}/${method}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: signal ?? AbortSignal.timeout(40_000),
-    })
+    let res: Response
+    try {
+      res = await this.fetchImpl(`${this.base.replace(/\/$/, '')}/bot${this.token}/${method}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: signal ?? AbortSignal.timeout(40_000),
+      })
+    } catch (error) {
+      throw new Error(redact(this.token, `Telegram ${method}: ${(error as Error).message}`))
+    }
     const data = await res.json().catch(() => ({ ok: false, description: `HTTP ${res.status}` })) as { ok: boolean; result?: T; description?: string; error_code?: number }
     if (!data.ok) {
       const status = data.error_code ?? res.status
-      throw new ChannelError(`Telegram ${method}: ${data.description ?? res.status}`, { status, fatal: status === 401 || status === 404 })
+      throw new ChannelError(redact(this.token, `Telegram ${method}: ${data.description ?? res.status}`), { status, fatal: status === 401 || status === 404 })
     }
     return data.result as T
   }
@@ -150,7 +157,12 @@ export function telegramKind(deps: { fetch?: typeof fetch } = {}) {
       const { api } = await session(io)
       const info = await api.call<{ file_path?: string }>('getFile', { file_id: String(file.ref) })
       if (!info.file_path) return undefined
-      const got = await fetchFile(`${io.config.apiUrl.replace(/\/$/, '')}/file/bot${io.config.token}/${info.file_path}`, { maxBytes: 20 * 1024 * 1024, ...(deps.fetch ? { fetch: deps.fetch } : {}) })
+      let got: Awaited<ReturnType<typeof fetchFile>>
+      try {
+        got = await fetchFile(`${io.config.apiUrl.replace(/\/$/, '')}/file/bot${io.config.token}/${info.file_path}`, { maxBytes: 20 * 1024 * 1024, ...(deps.fetch ? { fetch: deps.fetch } : {}) })
+      } catch (error) {
+        throw new Error(redact(io.config.token, (error as Error).message))
+      }
       return { ...got, name: file.name ?? info.file_path.split('/').pop() ?? 'file' }
     },
   })

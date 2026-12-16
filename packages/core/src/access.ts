@@ -25,6 +25,29 @@ export interface AccessSettings {
 /** Locked: always in the never-touch list, shown with a lock in 权限. */
 export const LOCKED_NEVER = ['~/.ssh', '~/.gnupg', '~/Library/Keychains', '~/.aws', '~/.config/gcloud', '~/.kube', '~/.docker']
 
+const APP_SENSITIVE = ['secrets', 'local-admin.key', 'state.db', 'state.db-wal', 'state.db-shm', 'auth', 'auth.json']
+const LOCKED_FILES = ['~/.config/gh', '~/.git-credentials', '~/.netrc', '~/.npmrc', '~/.pypirc']
+
+function lockedPaths(home: string): string[] {
+  const base = resolve(home)
+  const entries = [...LOCKED_NEVER]
+  const seen = new Set(LOCKED_NEVER.map(p => expandHome(p, base)))
+  const add = (path: string) => {
+    const abs = resolve(path)
+    if (seen.has(abs)) return
+    seen.add(abs)
+    entries.push(abs.startsWith(base + sep) ? `~/${abs.slice(base.length + 1)}` : abs)
+  }
+  const appHomes = new Set([resolve(base, '.nuonuo'), resolve(base, '.super-assistant')])
+  const envHome = process.env.NUONUO_HOME?.trim()
+  if (envHome) appHomes.add(expandHome(envHome, base))
+  for (const dir of appHomes) for (const name of APP_SENSITIVE) add(resolve(dir, name))
+  for (const path of LOCKED_FILES) add(expandHome(path, base))
+  return entries
+}
+
+const samePath = (a: string, b: string, home: string) => resolve(expandHome(a, home)) === resolve(expandHome(b, home))
+
 export const DEFAULT_ACCESS: AccessSettings = {
   folders: [],
   never: [],
@@ -46,20 +69,23 @@ export class LocalAccess {
 
   settings(): AccessSettings & { locked: string[] } {
     const saved = kvGet<Partial<AccessSettings>>(this.store, KEY) ?? {}
+    const home = this.home()
+    const locked = lockedPaths(home)
     return {
       folders: saved.folders ?? DEFAULT_ACCESS.folders,
-      never: (saved.never ?? DEFAULT_ACCESS.never).filter(p => !LOCKED_NEVER.includes(p)),
+      never: (saved.never ?? DEFAULT_ACCESS.never).filter(p => !locked.some(l => samePath(l, p, home))),
       apps: { ...DEFAULT_ACCESS.apps, ...(saved.apps ?? {}) },
       sources: { ...DEFAULT_ACCESS.sources, ...(saved.sources ?? {}) },
-      locked: LOCKED_NEVER,
+      locked,
     }
   }
 
   save(patch: Partial<AccessSettings>): ReturnType<LocalAccess['settings']> {
-    const { locked: _locked, ...current } = this.settings()
+    const { locked, ...current } = this.settings()
     const next: AccessSettings = { ...current, ...patch,
       apps: { ...current.apps, ...(patch.apps ?? {}) }, sources: { ...current.sources, ...(patch.sources ?? {}) } }
-    next.never = [...new Set(next.never.map(p => p.trim()).filter(Boolean))].filter(p => !LOCKED_NEVER.includes(p))
+    const home = this.home()
+    next.never = [...new Set(next.never.map(p => p.trim()).filter(Boolean))].filter(p => !locked.some(l => samePath(l, p, home)))
     next.folders = next.folders.filter(f => f.path.trim()).map(f => ({ path: f.path.trim(), write: Boolean(f.write) }))
     kvSet(this.store, KEY, next)
     return this.settings()
@@ -69,7 +95,7 @@ export class LocalAccess {
   forbidden(path: string): string | undefined {
     const abs = expandHome(path, this.home())
     const s = this.settings()
-    return [...LOCKED_NEVER, ...s.never].find(p => inside(abs, expandHome(p, this.home())))
+    return [...s.locked, ...s.never].find(p => inside(abs, expandHome(p, this.home())))
   }
 
   /**
@@ -94,7 +120,7 @@ export class LocalAccess {
   shellTouchesNever(command: string): string | undefined {
     const home = this.home()
     const s = this.settings()
-    for (const entry of [...LOCKED_NEVER, ...s.never]) {
+    for (const entry of [...s.locked, ...s.never]) {
       const abs = expandHome(entry, home)
       const rel = abs.startsWith(home + sep) ? abs.slice(home.length + 1) : null
       const forms = [abs, ...(rel ? [`~/${rel}`, `$HOME/${rel}`, `\${HOME}/${rel}`] : [])]
@@ -125,7 +151,7 @@ export class LocalAccess {
   describe(): string {
     const s = this.settings()
     const lines = s.folders.map(f => `- ${f.path}（${f.write ? '能看能改' : '只能看'}）`)
-    const never = [...LOCKED_NEVER, ...s.never]
+    const never = [...s.locked, ...s.never]
     return [
       lines.length ? `Folders on this computer you may use with the file tools (absolute or ~ paths):\n${lines.join('\n')}` : 'The owner has not allowed any folders outside the working directory yet; if you need one, say which in your result.',
       `Never touch, with any tool or command: ${never.join(', ')}`,

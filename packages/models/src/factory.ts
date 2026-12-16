@@ -140,8 +140,3 @@ export async function probeDecisionModels(p: ProviderRecord, apiKey: string | un
   }
   return []
 }
-
-/** Model ids from a list response, in any of the shapes {@link parseModelCatalog} reads. */
-export function parseModelList(body: unknown): string[] {
-  return parseModelCatalog(body).map(m => m.id)
-}

@@ -24,16 +24,24 @@ export interface EffectHealth { kind: string; pending: number; failing: number; 
 export class Effects {
   private handlers = new Map<string, Handler>()
   private timer: NodeJS.Timeout | undefined
+  private laterTimer: NodeJS.Timeout | undefined
+  private laterAt = 0
   private active = new Set<Promise<void>>()
   private running = false
   private inFlight = new Set<number>()
+  /** The due time of each kind/key currently running, so a same-millisecond re-enqueue is not mistaken for the version being run. */
+  private inFlightKeys = new Map<string, number>()
 
   constructor(private store: Store, private now: () => number = Date.now, private pollMs = 500) {}
 
   /** Queues work; an existing waiting row with the same kind/key gets the new payload and becomes due now, keeping its place. */
   enqueue(kind: string, key: string, payload: unknown, delayMs = 0): void {
     // With a delay, enqueueing again pushes the due time back: a debounce (e.g. distil a conversation once it goes quiet).
-    const at = this.now() + delayMs
+    let at = this.now() + delayMs
+    const runningDue = this.inFlightKeys.get(`${kind}\u0000${key}`)
+    // Re-enqueueing while the same row runs in the same millisecond must move it past the version that is finishing,
+    // otherwise the completion delete/update below would match the new payload.
+    if (runningDue !== undefined && at <= runningDue) at = runningDue + 1
     this.store.db.insert(effects).values({ kind, key, payload, dueAt: at })
       .onConflictDoUpdate({ target: [effects.kind, effects.key], set: { payload, dueAt: at } }).run()
     this.store.afterCommit(() => (delayMs ? this.kickLater(delayMs) : this.kick()))
@@ -41,7 +49,12 @@ export class Effects {
 
   private kickLater(ms: number): void {
     if (!this.running) return
-    setTimeout(() => this.kick(), ms + 20).unref?.()
+    const due = Date.now() + ms + 20
+    if (this.laterTimer && this.laterAt <= due) return
+    clearTimeout(this.laterTimer)
+    this.laterAt = due
+    this.laterTimer = setTimeout(() => { this.laterTimer = undefined; this.kick() }, Math.max(0, due - Date.now()))
+    this.laterTimer.unref?.()
   }
 
   cancel(kind: string, key: string): void {
@@ -63,6 +76,8 @@ export class Effects {
   async drain(): Promise<void> {
     this.running = false
     clearTimeout(this.timer)
+    clearTimeout(this.laterTimer)
+    this.laterTimer = undefined
     await Promise.allSettled([...this.active])
   }
 
@@ -90,6 +105,7 @@ export class Effects {
     if (!this.running) return
     this.pump()
     this.timer = setTimeout(() => this.loop(), this.pollMs)
+    this.timer.unref?.()
   }
 
   private pump(): void {
@@ -108,6 +124,8 @@ export class Effects {
   private execute(handler: Handler, row: typeof effects.$inferSelect): void {
     handler.running++
     this.inFlight.add(row.id)
+    const inFlightKey = `${row.kind}\u0000${row.key}`
+    this.inFlightKeys.set(inFlightKey, row.dueAt)
     const task = (async () => {
       try {
         await handler.run(row.payload, row.key)
@@ -127,6 +145,7 @@ export class Effects {
       } finally {
         handler.running--
         this.inFlight.delete(row.id)
+        if (this.inFlightKeys.get(inFlightKey) === row.dueAt) this.inFlightKeys.delete(inFlightKey)
       }
     })()
     this.active.add(task)

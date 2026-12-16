@@ -9,9 +9,10 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { DingTalkApi } from './dingtalk'
 import { FakeGmail, FakeTelegram } from './fakes'
 import { gmailKind, messageText } from './gmail'
-import { telegramKind } from './telegram'
+import { TelegramApi, telegramKind } from './telegram'
 
 let store: Store
 let runtime: AgentRuntime
@@ -128,5 +129,34 @@ describe('Gmail', () => {
   it('reads text out of html-only mail', () => {
     const html = Buffer.from('<html><style>x{}</style><p>你好<br>世界</p></html>').toString('base64url')
     expect(messageText({ id: '1', threadId: 't', payload: { mimeType: 'text/html', body: { data: html } } })).toBe('你好\n世界')
+  })
+})
+
+describe('channel API safeguards', () => {
+  it('refreshes a cached DingTalk access token once after an auth failure', async () => {
+    let issued = 0
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname
+      if (path === '/v1.0/oauth2/accessToken') return Response.json({ accessToken: `token-${++issued}`, expireIn: 7200 })
+      if (path === '/v1.0/test') {
+        const sent = new Headers(init?.headers).get('x-acs-dingtalk-access-token')
+        return sent === 'token-2' ? Response.json({ ok: true }) : Response.json({ code: '40014', message: 'token expired' }, { status: 401 })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch
+    const api = new DingTalkApi('https://fake-dingtalk.local', 'id', 'secret', fetchImpl)
+    expect(await api.call('/v1.0/test', {})).toEqual({ ok: true })
+    expect(issued).toBe(2)
+  })
+
+  it('redacts the Telegram bot token from API errors', async () => {
+    const token = '123456:secret-token'
+    const api = new TelegramApi('https://api.telegram.org', token, (async () => {
+      throw new Error(`request failed: https://api.telegram.org/bot${token}/getMe`)
+    }) as unknown as typeof fetch)
+    let message = ''
+    try { await api.call('getMe') } catch (error) { message = (error as Error).message }
+    expect(message).toContain('bot***')
+    expect(message).not.toContain(token)
   })
 })

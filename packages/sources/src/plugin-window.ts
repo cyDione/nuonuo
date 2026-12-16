@@ -9,7 +9,7 @@
  * page of the plugin's own, shown in a sandboxed frame; it talks to the plugin only through `nuonuo.call(name, input)`
  * (answered by the plugin's `windowCalls`), and gets no access to the service's API.
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { dirname, extname, resolve, sep } from 'node:path'
 import type { FieldSpec } from './kind'
 
@@ -103,13 +103,22 @@ const TYPES_BY_EXT: Record<string, string> = {
 
 /** A file of the window (the page's folder and below), or undefined when `path` points elsewhere or at nothing. */
 export function windowFile(dir: string, win: PluginWindow, path: string): { body: Buffer; type: string } | undefined {
-  const root = dirname(resolve(dir, win.page))
+  const base = resolve(dir)
+  const root = dirname(resolve(base, win.page))
   const file = resolve(root, path || win.page.split('/').pop()!)
   if (file !== root && !file.startsWith(root + sep)) return undefined
-  if (!existsSync(file) || !statSync(file).isFile()) return undefined
-  const type = TYPES_BY_EXT[extname(file).toLowerCase()]
+  let realDir: string, realRoot: string, realFile: string
+  try {
+    realDir = realpathSync(base)
+    realRoot = realpathSync(root)
+    realFile = realpathSync(file)
+  } catch { return undefined }
+  if (realRoot !== realDir && !realRoot.startsWith(realDir + sep)) return undefined
+  if (realFile !== realRoot && !realFile.startsWith(realRoot + sep)) return undefined
+  if (!statSync(realFile).isFile()) return undefined
+  const type = TYPES_BY_EXT[extname(realFile).toLowerCase()]
   if (!type) return undefined
-  return { body: readFileSync(file), type }
+  return { body: readFileSync(realFile), type }
 }
 
 /**

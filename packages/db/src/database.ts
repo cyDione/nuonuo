@@ -29,20 +29,22 @@ export function openStore(file: string): Store {
     const outer = depth === 0
     if (outer) pending = []
     depth++
+    let result: T
     try {
-      const result = sqlite.transaction(fn)()
-      depth--
-      if (outer) {
-        const actions = pending ?? []
-        pending = undefined
-        for (const action of actions) action()
-      }
-      return result
+      result = sqlite.transaction(fn)()
     } catch (error) {
       depth--
       if (outer) pending = undefined
       throw error
     }
+    depth--
+    if (outer) {
+      const actions = pending ?? []
+      pending = undefined
+      // Commit already happened; a throwing after-commit action must not corrupt the transaction depth for later calls.
+      for (const action of actions) action()
+    }
+    return result
   }
 
   return {

@@ -40,6 +40,9 @@ export function chatLength(text: string): number {
 
 const isProactive = (t: Ticket) => (t.mandate as Mandate).strength === 'proactive'
 
+/** Router tools that change the owner's long-lived state: only a direct owner turn may call them. */
+const OWNER_ONLY_ROUTER_TOOLS = new Set(['update_instructions', 'update_proactive', 'set_goal', 'update_goal', 'log_goal', 'propose_skill'])
+
 /** Places in the app a 带你去 chip can open (hash routes of the web app). */
 export const OpenLink = z.object({
   route: z.string().regex(/^(library|goals|ideas|activity|me|waiting|pane\/(activity|who|permissions)|settings\/[a-z]+(\/[\w-]+)?|c\/cnv_\w+)$/)
@@ -90,8 +93,67 @@ export interface AgentExtensions {
 
 export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engine, ext: AgentExtensions = {}): { reportedThisTurn: Set<string> } {
   const reportedThisTurn = new Set<string>()
-  const voiceRenderer = ext.voice ?? new VoiceRenderer(store, () => (runtime as any).hub)
+  const voiceRenderer = ext.voice ?? new VoiceRenderer(store, () => runtime.hub)
   runtime.createSession('router', 'router', { id: ROUTER_SESSION })
+
+  /** Wraps one tool so `blocked()` can refuse the call before it runs. */
+  const guardTool = (tools: ToolSet, name: string, blocked: () => string | undefined): ToolSet => {
+    const t = tools[name] as { execute?: (input: any, options: any) => unknown } | undefined
+    if (!t?.execute) return tools
+    const run = t.execute
+    t.execute = async (input: any, options: any) => {
+      const error = blocked()
+      return error ? { ok: false, error } : run(input, options)
+    }
+    return tools
+  }
+
+  /** Restricts browser/web access for work that may read untrusted text, runs silently, or has no network. */
+  const netRestricted = (ticket: Ticket, sessionId?: string): boolean =>
+    engine.externalOrigin(ticket) || engine.execution().sandbox.network === 'none' || (sessionId ? engine.tainted(sessionId) : false)
+
+  /** Whether recalling this object would bring other people's words into the session. */
+  const externalRef = (ref: string): boolean => {
+    if (ref.startsWith('trg_')) {
+      const t = store.db.select({ id: schema.triggers.id }).from(schema.triggers).where(eq(schema.triggers.id, ref)).get()
+      return Boolean(t && !engine.isOwnerChat(t.id))
+    }
+    if (ref.startsWith('tkt_')) {
+      const t = store.db.select({ origin: schema.tickets.origin, mandate: schema.tickets.mandate }).from(schema.tickets).where(eq(schema.tickets.id, ref)).get()
+      return Boolean(t && engine.externalOrigin({ origin: t.origin, mandate: t.mandate as unknown as Mandate }))
+    }
+    if (ref.startsWith('cnv_')) {
+      const row = store.db.select().from(schema.conversations).where(eq(schema.conversations.id, ref)).get()
+      if (!row) return false
+      return row.origin !== 'owner' || row.source !== 'webchat' || Boolean(row.threadId && !row.threadId.startsWith('webchat:'))
+    }
+    if (ref.startsWith('ses_')) {
+      const session = runtime.session(ref)
+      if (!session) return false
+      if (!session.ticketId) return true
+      const t = store.db.select({ origin: schema.tickets.origin, mandate: schema.tickets.mandate }).from(schema.tickets).where(eq(schema.tickets.id, session.ticketId)).get()
+      return Boolean(t && engine.externalOrigin({ origin: t.origin, mandate: t.mandate as unknown as Mandate }))
+    }
+    if (ref.includes(':')) {
+      const rows = store.db.select({ id: schema.triggers.id }).from(schema.triggers).where(eq(schema.triggers.threadId, ref)).all()
+      if (rows.length) return rows.some(r => !engine.isOwnerChat(r.id))
+      const thread = store.db.select().from(schema.threads).where(eq(schema.threads.id, ref)).get()
+      return Boolean(thread && thread.source !== 'webchat' && thread.source !== 'cron')
+    }
+    return false
+  }
+
+  /** Marks the session tainted when it recalls an object holding external words; then future memory writes wait for review. */
+  const guardRecall = (tools: ToolSet, sessionId: string): ToolSet => {
+    const t = tools.recall as { execute?: (input: any, options: any) => unknown } | undefined
+    if (!t?.execute) return tools
+    const run = t.execute
+    t.execute = async (input: any, options: any) => {
+      try { if (externalRef(String(input?.ref ?? ''))) engine.taint(sessionId) } catch { /* lookup failure does not block recall */ }
+      return run(input, options)
+    }
+    return tools
+  }
 
   const conversationTitle = (id: string) => store.db.select({ t: schema.conversations.title }).from(schema.conversations).where(eq(schema.conversations.id, id)).get()?.t ?? ''
 
@@ -311,7 +373,8 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       if (remind) store.atomic(() => runtime.push(ROUTER_SESSION, { type: 'unsent', text: clip(info.lastText.trim(), 3_000) }))
     },
     // Extension tools first, so none of them can replace a built-in one (a plugin's `reply` or `shell`).
-    tools: () => wrapSpeaking({
+    tools: () => {
+      const tools = wrapSpeaking({
       ...(ext.routerTools?.() ?? {}),
       reply: tool({
         description: 'Post a message to the owner — the only way to speak. For casual daily chat/venting, prefer `bubbles` (1–3 short spoken bubbles, or 1 bubble for a closing ack); when reporting on a task (`ticket_id` is set), attaching `files`, or sending any structured result (lists, code blocks, tables, headings, or detailed explanations), ALWAYS use `text` to send 1 complete, single bubble (never split into `bubbles`). Deliverable files from the task (when `ticket_id` is set) or explicit `files` (`art_…` IDs or file names) are attached directly onto your message in chat (images render inline, other files render as downloadable cards). It also goes out to the source (e.g. a GitHub comment) when reply_to is a message from that source, or ticket_id is work that came from it; otherwise it stays in the chat.',
@@ -406,7 +469,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           } else {
             let surface: NuonuoSurface | undefined = surface_id ? turnPluginSurfaces.get(surface_id) : undefined
             if (!surface && surface_brief) {
-              surface = await synthesizeSurface((runtime as any).hub, 'router', surface_brief, { ref: conversationId })
+              surface = await synthesizeSurface(runtime.hub, 'router', surface_brief, { ref: conversationId })
             }
             messageId = engine.reply({ conversationId, text: finalText, ...(finalBubbles ? { bubbles: finalBubbles } : {}), ...(files?.length ? { files } : {}), callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}), ...(reply_to ? { replyTo: reply_to } : {}),
               ...(open || card || surface ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(surface ? { surface } : {}) } } : {}) })
@@ -508,7 +571,12 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         },
       }),
       ...recallTool(runtime),
-    }),
+      })
+      for (const name of OWNER_ONLY_ROUTER_TOOLS) {
+        guardTool(tools, name, () => (isOwnerDirectTurn(engine) ? undefined : '只有主人直接对话时才能执行这个操作'))
+      }
+      return guardRecall(tools, ROUTER_SESSION)
+    },
     onTurnError: (_s, error) => {
       engine.clearActiveRouterConversations()
       turnPluginSurfaces.clear()
@@ -634,7 +702,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     tools: ctx => {
       const ticket = engine.ticket(ctx.session.ticketId!)
       const exec = engine.execution()
-      return {
+      const tools: ToolSet = {
         ...(ext.workerTools?.(ticket, ctx) ?? {}),
         ...fsTools(ticket.directory, runtime.blobs, ext.fsAccess?.(ticket), { describeImage: runtime.imageReader(ctx.session.modelRole, ticket.id) }),
         ...withShellOverride(shellTools(runtime.jobs, runtime.blobs, {
@@ -644,7 +712,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           ...(ext.gateShell ? { gate: (command: string) => ext.gateShell!(ticket, ctx.session.id, command, ticket.directory) } : {}),
           ...(ext.wrapShell?.(ticket) ? { wrap: ext.wrapShell(ticket)! } : {}),
         }), ext.shellOverride?.(ticket, ctx)),
-        ...webTools(runtime.blobs),
+        ...webTools(runtime.blobs, { restricted: netRestricted(ticket, ctx.session.id) }),
         ...recallTool(runtime),
         report: tool({
           description: 'Report this work\'s state to the assistant. Required once at the end of every turn.',
@@ -664,7 +732,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             let humanAction: { question: string; options?: string[]; surface?: NuonuoSurface } | undefined
             if (human_action) {
               const surface = status === 'waiting' && human_action.surface_brief
-                ? await synthesizeSurface((runtime as any).hub, 'worker', { ...human_action.surface_brief, interactive: true }, { ref: ticket.id })
+                ? await synthesizeSurface(runtime.hub, 'worker', { ...human_action.surface_brief, interactive: true }, { ref: ticket.id })
                 : undefined
               humanAction = {
                 question: human_action.question,
@@ -714,6 +782,8 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           execute: async ({ trigger_id, reason }) => { engine.handback(ticket.id, trigger_id, reason); return { ok: true } },
         }),
       }
+      guardTool(tools, 'log_goal', () => (engine.externalOrigin(ticket) || engine.tainted(ctx.session.id) ? '只有主人直接对话的任务才能记录目标进度' : undefined))
+      return guardRecall(tools, ctx.session.id)
     },
     onTurnEnd: (session, info) => {
       const reported = reportedThisTurn.delete(session.id)
@@ -738,6 +808,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         const t = engine.ticket(ticketId)
         if (p.reason === 'start' && isProactive(t)) {
           const origin = store.db.select().from(schema.triggers).where(inArray(schema.triggers.id, t.origin.triggerIds)).all()
+          engine.taint(sessionId)
           const info = ext.threadInfo?.(t.threadId)
           return [`<assignment task_id="${t.id}" title="${t.title}" source="${sourceOfThread(t.threadId)}" mode="silent">`,
             info ? `thread: ${info}` : `thread: ${t.threadId}`,
@@ -748,6 +819,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         }
         if (p.reason === 'start') {
           const origin = store.db.select().from(schema.triggers).where(inArray(schema.triggers.id, t.origin.triggerIds)).orderBy(asc(schema.triggers.at)).all()
+          if (!origin.length || origin.some(o => !engine.isOwnerTrigger(o.id))) engine.taint(sessionId)
           const cnv = engine.conversationOfThread(t.threadId) ?? ''
           const info = sourceOfThread(t.threadId) !== 'webchat' ? ext.threadInfo?.(t.threadId) : undefined
           return [`<assignment task_id="${t.id}" title="${t.title}" conversation_id="${cnv}" source="${sourceOfThread(t.threadId)}">`,
@@ -812,7 +884,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     tools: ctx => {
       const ticket = engine.ticket(ctx.session.ticketId!)
       const exec = engine.execution()
-      return {
+      const tools: ToolSet = {
         ...fsTools(ticket.directory, runtime.blobs, ext.fsAccess?.(ticket), { describeImage: runtime.imageReader(ctx.session.modelRole, ticket.id) }),
         ...withShellOverride(shellTools(runtime.jobs, runtime.blobs, {
           sessionId: ctx.session.id, cwd: ticket.directory, signal: ctx.signal, blocked: exec.blockedCommands,
@@ -821,7 +893,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           ...(ext.gateShell ? { gate: (command: string) => ext.gateShell!(ticket, ctx.session.id, command, ticket.directory) } : {}),
           ...(ext.wrapShell?.(ticket) ? { wrap: ext.wrapShell(ticket)! } : {}),
         }), ext.shellOverride?.(ticket, ctx)),
-        ...webTools(runtime.blobs),
+        ...webTools(runtime.blobs, { restricted: netRestricted(ticket, ctx.session.id) }),
         ...recallTool(runtime),
         finish: tool({
           description: 'Return your result to the helper that started you. Ends your work.',
@@ -829,6 +901,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           execute: async ({ result }) => { finished.set(ctx.session.id, result); return { ok: true, note: 'Delivered. End your turn now.' } },
         }),
       }
+      return guardRecall(tools, ctx.session.id)
     },
     onTurnEnd: (session, info) => {
       if (stoppedSubagents.delete(session.id) || info.cancelled) return
@@ -1012,8 +1085,14 @@ export function sandboxExtension(engine: Engine, folders?: () => { mounts: Sandb
 /** The worker's browser, and handing its page to the owner. */
 export function browserExtension(browser: BrowserManager, engine: Engine, runtime: AgentRuntime): AgentExtensions {
   return {
-    workerTools: ticket => browser.tools(ticket.id, ticket.directory, runtime.blobs,
-      reason => engine.report(ticket.id, { status: 'waiting', summary: `需要主人接管浏览器：${reason}`, humanAction: { question: reason, kind: 'handoff' } })),
+    workerTools: ticket => {
+      const networkOff = engine.execution().sandbox.network === 'none'
+      const disabledReason = isProactive(ticket) ? '静默任务不能使用浏览器' : networkOff ? '此任务的沙箱不能联网' : undefined
+      const restricted = Boolean(disabledReason) || engine.externalOrigin(ticket)
+      return browser.tools(ticket.id, ticket.directory, runtime.blobs,
+        reason => engine.report(ticket.id, { status: 'waiting', summary: `需要主人接管浏览器：${reason}`, humanAction: { question: reason, kind: 'handoff' } }),
+        { restricted, ...(disabledReason ? { disabledReason } : {}) })
+    },
     workerPrompt: () => `## Browser
 You have a real browser (browser_open / browser_snapshot / browser_click / browser_type / browser_screenshot) with the owner's persistent profile, so sites they logged into stay logged in. Use it for pages that need JavaScript or a login; plain pages are cheaper with web_fetch. When a page needs the owner — logging in, 2FA, a captcha, a payment — call request_handoff with what they should do, then end your turn; never type passwords or payment details yourself.`,
   }

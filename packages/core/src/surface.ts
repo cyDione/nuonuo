@@ -39,7 +39,6 @@ export const SURFACE_COMPONENT_KINDS = [
   'TextField',
   'ActionBar',
 ] as const
-export type SurfaceComponentKind = typeof SURFACE_COMPONENT_KINDS[number]
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/

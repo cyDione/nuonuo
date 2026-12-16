@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import semver from 'semver'
-import { extractTarball, npmRegistry } from './plugin-install'
+import { download, extractTarball, fetchBuffer, NPM_NAME, npmRegistry } from './plugin-install'
 
 const MAX_PACKAGES = 400
 
@@ -37,28 +37,38 @@ export async function installDependencies(dir: string, fetchImpl: typeof fetch =
 
   const packuments = new Map<string, Promise<Packument>>()
   const packument = (name: string) => {
+    if (!NPM_NAME.test(name)) return Promise.reject(new Error(`npm 包名「${name}」不合法`))
     let p = packuments.get(name)
     if (!p) {
       p = (async () => {
-        const res = await fetchImpl(`${npmRegistry()}/${name.replace('/', '%2F')}`, { signal: AbortSignal.timeout(30_000), headers: { accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8' } })
-        if (!res.ok) throw new Error(res.status === 404 ? `npm 上没有 ${name}` : `npm 返回 ${res.status}（${name}）`)
-        return await res.json() as Packument
+        const { body } = await fetchBuffer(`${npmRegistry()}/${name.replace('/', '%2F')}`, fetchImpl, {
+          maxBytes: 20 * 1024 * 1024, timeoutMs: 30_000, notFound: `npm 上没有 ${name}`,
+          headers: { accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8' },
+        })
+        let parsed: Packument
+        try { parsed = JSON.parse(body.toString('utf8')) as Packument } catch { throw new Error(`npm 返回的 ${name} 信息无法解析`) }
+        if (!parsed || typeof parsed !== 'object' || (parsed.versions !== undefined && (typeof parsed.versions !== 'object' || parsed.versions === null))) throw new Error(`npm 返回的 ${name} 信息不完整`)
+        return parsed
       })()
       packuments.set(name, p)
     }
     return p
   }
   const resolve = async (name: string, range: string): Promise<PackageMeta> => {
+    if (!NPM_NAME.test(name)) throw new Error(`npm 包名「${name}」不合法`)
+    if (typeof range !== 'string' || !range.trim()) throw new Error(`${name} 的版本「${String(range)}」不合法`)
     if (/^(file:|git|https?:|link:|workspace:|github:)/.test(range) || range.includes('/') && !range.startsWith('npm:'))
       throw new Error(`${name} 的版本「${range}」不是 npm 版本号，没法自动安装；请把依赖打包进插件`)
     let real = name, want = range
     const alias = range.match(/^npm:(@?[^@]+)(?:@(.+))?$/)
     if (alias) { real = alias[1]!; want = alias[2] ?? 'latest' }
+    if (!NPM_NAME.test(real)) throw new Error(`npm 包名「${real}」不合法`)
     const p = await packument(real)
     const versions = Object.keys(p.versions ?? {})
     const version = p['dist-tags']?.[want] ?? semver.maxSatisfying(versions, want || '*', { loose: true })
     const meta = version ? p.versions?.[version] : undefined
     if (!meta) throw new Error(`npm 上没有 ${real}@${want}`)
+    if (typeof meta.version !== 'string' || !meta.version || (meta.name && meta.name !== real)) throw new Error(`npm 上的 ${real} 信息不完整`)
     return meta
   }
 
@@ -70,6 +80,7 @@ export async function installDependencies(dir: string, fetchImpl: typeof fetch =
 
   /** Installs `name@range` for a package whose own node_modules is `ownModules`; `chain` is the folders it can see, nearest first. */
   const add = async (name: string, range: string, chain: string[], isOptional: boolean): Promise<void> => {
+    if (!NPM_NAME.test(name)) throw new Error(`npm 包名「${name}」不合法`)
     // Already visible from here with a fitting version?
     for (const modules of chain) {
       const v = at(modules).get(name)
@@ -93,11 +104,11 @@ export async function installDependencies(dir: string, fetchImpl: typeof fetch =
     if (++count > MAX_PACKAGES) throw new Error(`依赖太多（超过 ${MAX_PACKAGES} 个包），请把依赖打包进插件`)
     at(target).set(name, meta.version)
     if (!meta.dist?.tarball) throw new Error(`${name}@${meta.version} 没有下载地址`)
-    const res = await fetchImpl(meta.dist.tarball, { signal: AbortSignal.timeout(120_000) })
-    if (!res.ok) throw new Error(`下载 ${name}@${meta.version} 失败（${res.status}）`)
     const folder = join(target, ...name.split('/'))
     mkdirSync(folder, { recursive: true })
-    extractTarball(Buffer.from(await res.arrayBuffer()), folder)
+    let tarball: Buffer
+    try { tarball = await download(meta.dist.tarball, fetchImpl) } catch (error) { throw new Error(`下载 ${name}@${meta.version} 失败：${(error as Error).message}`) }
+    extractTarball(tarball, folder)
     const scripts = meta.scripts ?? {}
     if (meta.gypfile || scripts.preinstall || scripts.install || scripts.postinstall)
       notes.push(`${name} 有安装脚本，为了安全没有运行；如果插件用不了，请让作者把它打包进插件`)

@@ -9,7 +9,7 @@ import { createSurface, type AgentExtensions, type SkillInput, type Skills, type
 import { kvGet, kvSet, schema, type Store } from '@nuonuo/db'
 import { jsonSchema, tool, type ToolSet } from 'ai'
 import { randomBytes } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
@@ -18,7 +18,7 @@ import { ChannelError, fetchFile, makeDefineChannel } from './channel.mjs'
 import type { FieldSpec, SourceKind } from './kind'
 import { installDependencies } from './plugin-deps'
 import { fetchPlugin, parseOrigin } from './plugin-install'
-import { PluginSandbox, sandboxWanted } from './plugin-sandbox'
+import { isHttpUrl, mcpEnvProblem, PluginSandbox, sandboxWanted } from './plugin-sandbox'
 import { coerce, defaultValue, readSettings, readWindow, windowFile, type PluginWindow } from './plugin-window'
 import { computerProblem, defineComputer, type BoundComputer, type ComputerKind } from './computer'
 import { SECRET_SET, type SourceRegistry } from './registry'
@@ -232,7 +232,8 @@ export class PluginManager {
   async windowCall(id: string, name: string, input: unknown): Promise<unknown> {
     const entry = this.loaded.get(id)
     if (!entry) throw new Error('插件没开，打开开关后再试')
-    const fn = entry.plugin.windowCalls?.[name]
+    const calls = entry.plugin.windowCalls ?? {}
+    const fn = Object.hasOwn(calls, name) ? calls[name] : undefined
     if (typeof fn !== 'function') throw new Error(`插件没有「${name}」`)
     const value = await fn(this.context(entry.manifest), input)
     return value === undefined ? null : JSON.parse(JSON.stringify(value))
@@ -355,6 +356,8 @@ export class PluginManager {
     return [...this.loaded.values()].flatMap(({ plugin, manifest }) => (plugin.mcpServers ?? []).flatMap((sv): McpServerConfig[] => {
       const box = this.sandboxes.get(manifest.id)
       if (box) { const c = box.mcpServer(sv, mcpName(manifest.id, sv.name)); return c ? [c] : [] }
+      if (sv.transport === 'http' && !isHttpUrl(sv.url)) return []
+      if (mcpEnvProblem(sv.env)) return []
       return [{
       name: mcpName(manifest.id, sv.name), enabled: true, transport: sv.transport,
       ...(sv.command ? { command: sv.command } : {}), ...(sv.args ? { args: sv.args } : {}), ...(sv.env ? { env: sv.env } : {}),
@@ -457,6 +460,9 @@ export class PluginManager {
       for (const sv of plugin.mcpServers ?? []) {
         if (!sv || typeof sv.name !== 'string' || !/^[a-z0-9_-]{1,24}$/.test(sv.name)) throw new Error(`MCP 服务名「${String(sv?.name)}」不合法`)
         if (sv.transport === 'stdio' ? !sv.command : sv.transport === 'http' ? !sv.url : true) throw new Error(`MCP 服务 ${sv.name} 缺少 command 或 url`)
+        if (sv.transport === 'http' && !isHttpUrl(sv.url)) throw new Error(`MCP 服务 ${sv.name} 的地址只支持 http/https`)
+        const envProblem = mcpEnvProblem(sv.env)
+        if (envProblem) throw new Error(`MCP 服务 ${sv.name} 的${envProblem}`)
       }
       if (plugin.skills !== undefined && !Array.isArray(plugin.skills)) throw new Error('skills 必须是数组')
       if (plugin.computers !== undefined && !Array.isArray(plugin.computers)) throw new Error('computers 必须是数组')
@@ -523,6 +529,11 @@ function readManifest(dir: string): PluginManifest | undefined {
   const entry = resolve(dir, meta.plugin)
   if (!ID.test(id)) throw new Error(`插件 id "${id}" 不合法`)
   if (!entry.startsWith(dir + sep)) throw new Error('入口文件必须在插件目录内')
+  if (existsSync(entry)) {
+    const realDir = realpathSync(dir)
+    const realEntry = realpathSync(entry)
+    if (realEntry !== realDir && !realEntry.startsWith(realDir + sep)) throw new Error('入口文件必须在插件目录内')
+  }
   const settings = readSettings(meta.settings)
   const window = readWindow(meta.window, dir)
   return { id, name: meta.name ?? pkg.name ?? id, version: pkg.version ?? '0.0.0', description: meta.description ?? pkg.description ?? '', dir, entry,

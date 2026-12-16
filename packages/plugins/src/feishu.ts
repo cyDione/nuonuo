@@ -57,18 +57,27 @@ export function decodeFrame(buf: Uint8Array): FeishuFrame {
   let i = 0
   const readVarint = (): bigint => {
     let shift = 0n; let v = 0n
-    for (;;) {
+    for (let n = 0; n < 10; n++) {
       if (i >= buf.length) throw new Error('帧不完整')
       const b = buf[i++]!
       v |= BigInt(b & 0x7f) << shift
       if (!(b & 0x80)) return v
       shift += 7n
     }
+    throw new Error('帧 varint 过长')
   }
-  const readBytes = () => { const n = Number(readVarint()); const out = buf.subarray(i, i + n); i += n; return out }
+  const readBytes = () => {
+    const n = readVarint()
+    if (n > BigInt(buf.length - i)) throw new Error('帧不完整')
+    const len = Number(n)
+    const out = buf.subarray(i, i + len)
+    i += len
+    return out
+  }
   const f: FeishuFrame = { seqId: 0n, logId: 0n, service: 0, method: 0, headers: [] }
   while (i < buf.length) {
     const tag = Number(readVarint())
+    if (!Number.isSafeInteger(tag) || tag < 0) throw new Error('帧字段编号不合法')
     const field = tag >> 3; const wire = tag & 7
     if (wire === 0) {
       const v = readVarint()
@@ -82,8 +91,8 @@ export function decodeFrame(buf: Uint8Array): FeishuFrame {
       else if (field === 7) f.payloadType = fromUtf8.decode(data)
       else if (field === 8) f.payload = Uint8Array.from(data)
       else if (field === 9) f.logIdNew = fromUtf8.decode(data)
-    } else if (wire === 1) i += 8
-    else if (wire === 5) i += 4
+    } else if (wire === 1) { if (i + 8 > buf.length) throw new Error('帧不完整'); i += 8 }
+    else if (wire === 5) { if (i + 4 > buf.length) throw new Error('帧不完整'); i += 4 }
     else throw new Error(`未知的 protobuf 类型 ${wire}`)
   }
   return f
@@ -98,17 +107,35 @@ function decodeHeader(data: Uint8Array): { key: string; value: string } {
 function decodeFrameLike(data: Uint8Array): Record<number, string> {
   const out: Record<number, string> = {}
   let i = 0
-  const readVarint = () => { let shift = 0; let v = 0; for (;;) { const b = data[i++]!; v |= (b & 0x7f) << shift; if (!(b & 0x80)) return v; shift += 7 } }
+  const readVarint = () => {
+    let shift = 0; let v = 0
+    for (let n = 0; n < 5; n++) {
+      if (i >= data.length) throw new Error('帧头不完整')
+      const b = data[i++]!
+      v |= (b & 0x7f) << shift
+      if (!(b & 0x80)) return v >>> 0
+      shift += 7
+    }
+    throw new Error('帧头 varint 过长')
+  }
   while (i < data.length) {
     const tag = readVarint()
-    const n = readVarint()
-    out[tag >> 3] = fromUtf8.decode(data.subarray(i, i + n))
-    i += n
+    const field = tag >>> 3; const wire = tag & 7
+    if (wire === 2) {
+      const n = readVarint()
+      if (n > data.length - i) throw new Error('帧头不完整')
+      out[field] = fromUtf8.decode(data.subarray(i, i + n))
+      i += n
+    } else if (wire === 0) readVarint()
+    else throw new Error(`未知的 protobuf 类型 ${wire}`)
   }
   return out
 }
 
 const header = (f: FeishuFrame, key: string) => f.headers.find(h => h.key === key)?.value
+const MAX_PARTS = 64
+const MAX_EVENT_BYTES = 16 * 1024 * 1024
+const MAX_PARTIAL_MESSAGES = 16
 
 // ── The API ─────────────────────────────────────────────────────────────────
 
@@ -131,12 +158,18 @@ export class FeishuApi {
   })
   constructor(private base: string, private appId: string, private appSecret: string, private fetchImpl: typeof fetch = fetch) {}
 
-  private async json<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<T> {
+  private async json<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean } = {}, retry = true): Promise<T> {
     const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' }
     if (init.auth !== false) headers.authorization = `Bearer ${await this.tenantToken()}`
     const res = await this.fetchImpl(`${this.base.replace(/\/$/, '')}${path}`, { method: init.method ?? 'POST', headers, ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}), signal: AbortSignal.timeout(30_000) })
     const data = await res.json().catch(() => ({ code: res.status, msg: `HTTP ${res.status}` })) as { code: number; msg?: string } & T
-    if (data.code !== 0) throw new ChannelError(`飞书 ${path.split('?')[0]}: ${data.msg ?? data.code}`, { status: res.status >= 400 ? res.status : data.code, gone: [230002, 230006, 230011].includes(data.code), fatal: [10003, 10014, 99991663].includes(data.code) })
+    if (data.code !== 0) {
+      if (init.auth !== false && retry && (res.status === 401 || [99991661, 99991663, 99991664, 99991668].includes(data.code))) {
+        this.tenantToken.reset()
+        return this.json<T>(path, init, false)
+      }
+      throw new ChannelError(`飞书 ${path.split('?')[0]}: ${data.msg ?? data.code}`, { status: res.status >= 400 ? res.status : data.code, gone: [230002, 230006, 230011].includes(data.code), fatal: [10003, 10014, 99991663].includes(data.code) })
+    }
     return data
   }
 
@@ -249,7 +282,7 @@ export function feishuKind(deps: { fetch?: typeof fetch; socket?: (url: string) 
       const ep = await api.endpoint()
       const service = Number(new URL(ep.URL).searchParams.get('service_id') ?? 0)
       const pingMs = Math.max(10, ep.ClientConfig?.PingInterval ?? 120) * 1000
-      const parts = new Map<string, Uint8Array[]>()
+      const parts = new Map<string, { chunks: (Uint8Array | undefined)[]; count: number; size: number }>()
       const ws = open(ep.URL, io)
       let timer: ReturnType<typeof setInterval> | undefined
       const ping = () => { try { ws.send(encodeFrame({ seqId: 0n, logId: 0n, service, method: 0, headers: [{ key: 'type', value: 'ping' }] })) } catch { /* closing */ } }
@@ -263,14 +296,35 @@ export function feishuKind(deps: { fetch?: typeof fetch; socket?: (url: string) 
             const started = Date.now()
             const id = header(frame, 'message_id') ?? ''
             const sum = Number(header(frame, 'sum') ?? 1)
+            const seq = Number(header(frame, 'seq') ?? 0)
             let payload = frame.payload ?? new Uint8Array()
+            if (!id || !Number.isInteger(sum) || sum < 1 || sum > MAX_PARTS || !Number.isInteger(seq) || seq < 0 || seq >= sum) {
+              io.log('忽略无法识别的消息帧')
+              return
+            }
+            if (payload.length > MAX_EVENT_BYTES) {
+              io.log('忽略过大的消息帧')
+              return
+            }
             if (sum > 1) {
-              const got = parts.get(id) ?? new Array(sum)
-              got[Number(header(frame, 'seq') ?? 0)] = payload
-              parts.set(id, got)
-              if (got.filter(Boolean).length < sum) return
+              let entry = parts.get(id)
+              if (!entry) {
+                if (parts.size >= MAX_PARTIAL_MESSAGES) {
+                  const oldest = parts.keys().next().value
+                  if (oldest !== undefined) parts.delete(oldest)
+                }
+                entry = { chunks: new Array(sum), count: 0, size: 0 }
+                parts.set(id, entry)
+              }
+              if (entry.chunks.length !== sum) { parts.delete(id); return }
+              if (!entry.chunks[seq]) { entry.chunks[seq] = payload; entry.count++; entry.size += payload.length }
+              if (entry.size > MAX_EVENT_BYTES) { parts.delete(id); io.log('忽略过大的消息'); return }
+              if (entry.count < sum) return
               parts.delete(id)
-              payload = Uint8Array.from(got.flatMap(p => [...p]))
+              const joined = new Uint8Array(entry.size)
+              let offset = 0
+              for (const chunk of entry.chunks) { if (!chunk) continue; joined.set(chunk, offset); offset += chunk.length }
+              payload = joined
             }
             let result: unknown
             let code = 200

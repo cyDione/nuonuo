@@ -55,7 +55,6 @@ export const STAGE_LABEL: Record<TicketStage, string> = {
 }
 
 export const webchatThread = (conversationId: string) => `webchat:${conversationId}`
-export const conversationOf = (threadId: string) => (threadId.startsWith('webchat:') ? threadId.slice('webchat:'.length) : undefined)
 export const sourceOfThread = (threadId: string) => threadId.split(':')[0] ?? 'webchat'
 
 /** An event from an external source, already translated by its Source kind. */

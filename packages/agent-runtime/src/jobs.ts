@@ -27,7 +27,7 @@ export class Jobs {
   recover(): { id: string; sessionId: string; command: string }[] {
     const rows = this.store.db.select().from(schema.jobs).where(eq(schema.jobs.status, 'running')).all()
     for (const row of rows) {
-      if (row.pid && stillOurs(row.id, row.pid, row.startedAt)) killGroup(row.pid, 'SIGKILL')
+      if (row.pid && stillOurs(row.id, row.pid, row.startedAt, row.command)) killGroup(row.pid, 'SIGKILL')
       this.store.db.update(schema.jobs).set({ status: 'killed', endedAt: Date.now(), output: `${row.output}\n[服务重启，任务被终止]` })
         .where(eq(schema.jobs.id, row.id)).run()
     }
@@ -160,10 +160,24 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
  * Whether `pid` is still the job a previous run started, so a restart never stops an unrelated process that reused the id:
  * it must have started since the machine booted and, where /proc exists, carry the job's own id in its environment.
  */
-function stillOurs(jobId: string, pid: number, startedAt: number): boolean {
+function stillOurs(jobId: string, pid: number, startedAt: number, command = ''): boolean {
   if (startedAt < Date.now() - uptime() * 1000) return false
   if (process.platform === 'win32') { try { process.kill(pid, 0); return true } catch { return false } }
   try { process.kill(-pid, 0) } catch { return false }
+  // macOS has no /proc: check the process start time and command line so a reused PID is never killed.
+  if (process.platform === 'darwin') {
+    const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'command='], { encoding: 'utf8', windowsHide: true })
+    // If ps itself cannot run (sandbox, missing binary), trust the group check above rather than skipping recovery.
+    if (out.error || out.status === null) return true
+    if (out.status !== 0) return false
+    const line = out.stdout.trim()
+    const match = line.match(/^(.+?\d{4})\s+([\s\S]*)$/)
+    if (!match) return false
+    const startMs = Date.parse(match[1]!.replace(/\s+/g, ' '))
+    if (!Number.isFinite(startMs) || Math.abs(startMs - startedAt) > 15_000) return false
+    const needle = command.trim().replace(/\s+/g, ' ').slice(0, 60)
+    return !needle || match[2]!.replace(/\s+/g, ' ').includes(needle)
+  }
   if (process.platform !== 'linux') return true
   // The group leader may be gone while its children run on; any of them carries the marker.
   const marker = `NUONUO_JOB=${jobId}`

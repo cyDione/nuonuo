@@ -4,7 +4,7 @@ import { isSecretEnvName } from '@nuonuo/models'
 export function workerEnv(extra: Record<string, string> = {}, base: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(base)) {
-    if (value !== undefined && !isSecretEnvName(key)) env[key] = value
+    if (value !== undefined && !isSecretEnvName(key, value)) env[key] = value
   }
   return { ...env, ...extra, NUONUO_WORKER: '1' }
 }

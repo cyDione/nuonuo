@@ -15,20 +15,6 @@ import { summarizeSurfaceResolution, SurfaceValidationError, validateSurface, ty
 
 export const ROUTER_SESSION = 'ses_router'
 
-export type EngineEvent =
-  | { type: 'message.created'; conversationId: string; messageId: string }
-  | { type: 'message.updated'; conversationId: string; messageId: string }
-  | { type: 'conversation.updated'; conversationId: string }
-  | { type: 'ticket.updated'; ticketId: string }
-  | { type: 'activity.updated' }
-  | { type: 'persona.updated' }
-  | { type: 'goals.updated' }
-  | { type: 'skills.updated' }
-  | { type: 'feed.updated' }
-  | { type: 'ideas.updated' }
-  | { type: 'settings.updated'; keys: string[] }
-  | { type: 'prefs.updated'; patch: Record<string, unknown> }
-
 const TECHNICAL_BUBBLE_RE = /```|^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s)|https?:\/\/|www\./m
 const STAGE_PAREN_START_RE = /^[（(]\s*(?:笑|微笑|轻笑|苦笑|干笑|偷笑|抿嘴笑|叹气|轻叹|叹息|挠头|歪头|点头|摇头|耸肩|拍拍|小声|嘀咕|轻声|低声|捂脸|扶额|擦汗|挑眉|眨眼|吐舌|伸懒腰|打哈欠|清嗓|顿了顿|想了想|思考|沉默|看向你|看着你)[^）)]{0,12}[）)]\s*/u
 const STAGE_PAREN_END_RE = /\s*[（(]\s*(?:笑|微笑|轻笑|苦笑|干笑|偷笑|抿嘴笑|叹气|轻叹|叹息|挠头|歪头|点头|摇头|耸肩|拍拍|小声|嘀咕|轻声|低声|捂脸|扶额|擦汗|挑眉|眨眼|吐舌|伸懒腰|打哈欠|清嗓|顿了顿|想了想|思考|沉默|看向你|看着你)[^）)]{0,12}[）)]$/u
@@ -143,8 +129,6 @@ export interface EngineOptions {
 /** What an agent message carries when it delivers a finished task: the full result and the files. */
 export interface Delivery { ticketId: string; title: string; summary: string; files: { id: string; name: string; size: number }[] }
 
-type Row = typeof schema.tickets.$inferSelect
-
 export class Engine {
   private now: () => number
   private lastStamp = 0
@@ -254,6 +238,14 @@ export class Engine {
     if (!t || !t.human) return false
     if (t.source === 'webchat' || t.source === 'cron') return t.actor === 'owner'
     return Boolean(this.opts.sources?.isChannel?.(t.source)) && this.allowed(t.source, t.actor)
+  }
+
+  /** Whether a ticket came from anything other than the owner's own chat (or has no origin): its context may hold other people's words. */
+  externalOrigin(ticket: Pick<Ticket, 'origin' | 'mandate'>): boolean {
+    if ((ticket.mandate as Mandate | undefined)?.strength === 'proactive') return true
+    const ids = ticket.origin?.triggerIds ?? []
+    const rows = ids.length ? this.store.db.select({ id: schema.triggers.id }).from(schema.triggers).where(inArray(schema.triggers.id, ids)).all() : []
+    return !rows.length || rows.some(r => !this.isOwnerChat(r.id))
   }
 
   /** Whether a trigger is a live foreground owner chat message (excludes scheduled `cron` routines). */
@@ -715,7 +707,8 @@ export class Engine {
     const matchingMessages = this.store.db.select().from(schema.messages)
       .where(sql`json_extract(${schema.messages.meta}, '$.surface.surfaceId') = ${surfaceId}`)
       .all()
-    const matchingTickets = this.tickets().filter(t => t.attention?.surface?.surfaceId === surfaceId)
+    const matchingTickets = this.store.db.select().from(schema.tickets)
+      .where(sql`json_extract(${schema.tickets.attention}, '$.surface.surfaceId') = ${surfaceId}`).all() as unknown as Ticket[]
     const baseSurface = (matchingMessages[0]?.meta as { surface?: NuonuoSurface } | undefined)?.surface
       ?? matchingTickets[0]?.attention?.surface
     if (!baseSurface) throw new DomainError('missing', `找不到卡片 ${surfaceId}`)
@@ -875,7 +868,15 @@ export class Engine {
     const row = this.store.db.select().from(schema.artifacts).where(eq(schema.artifacts.id, id)).get()
     if (!row) throw new DomainError('missing', `没有文件 ${id}`)
     const ticket = this.ticket(row.ticketId)
-    return { ...row, absolute: join(ticket.directory, row.path) }
+    const root = realish(ticket.directory)
+    let real: string
+    try { real = realpathSync(resolve(ticket.directory, row.path)) } catch { throw new DomainError('missing', `没有文件 ${id}`) }
+    if (real !== root && !real.startsWith(root + sep)) throw new DomainError('invalid', '文件不在任务的工作目录内')
+    try { if (!statSync(real).isFile()) throw new DomainError('missing', `没有文件 ${id}`) } catch (error) {
+      if (error instanceof DomainError) throw error
+      throw new DomainError('missing', `没有文件 ${id}`)
+    }
+    return { ...row, absolute: real }
   }
 
   /** Resolves explicit artifact IDs (`art_…`) or deliverable file paths/names from the task or conversation's recent tasks. */
@@ -916,11 +917,14 @@ export class Engine {
   private registerFiles(ticket: Ticket, files: string[]): { accepted: string[]; rejected: string[] } {
     const accepted: string[] = []
     const rejected: string[] = []
+    const root = realish(ticket.directory)
     for (const f of files) {
       const abs = isAbsolute(f) ? resolve(f) : resolve(ticket.directory, f)
-      const rel = relative(ticket.directory, abs)
+      let real: string
+      try { real = realpathSync(abs) } catch { rejected.push(f); continue }
+      const rel = relative(root, real)
       let size = -1
-      try { const st = statSync(abs); if (st.isFile()) size = st.size } catch { /* missing */ }
+      try { const st = statSync(real); if (st.isFile()) size = st.size } catch { /* missing */ }
       if (!rel || rel.startsWith('..') || isAbsolute(rel) || size < 0) { rejected.push(f); continue }
       this.store.db.insert(schema.artifacts).values({ id: newId('art'), ticketId: ticket.id, path: rel, name: basename(rel), size, createdAt: this.now() })
         .onConflictDoUpdate({ target: [schema.artifacts.ticketId, schema.artifacts.path], set: { size, createdAt: this.now() } }).run()
@@ -1056,9 +1060,10 @@ export class Engine {
     const settings = proactiveSettings(this.store)
     // Speculative work costs compute: a budget the owner sets, except when the owner asked for it from the activity page.
     if (!input.byOwner) {
-      const silent = this.tickets().filter(t => (t.mandate as Mandate).strength === 'proactive')
-      if (silent.filter(t => !t.ended).length >= settings.budget.concurrent) throw new DomainError('conflict', `已有 ${settings.budget.concurrent} 件静默工作在进行（主动预算上限）`)
-      if (silent.filter(t => this.now() - t.createdAt < 86_400_000).length >= settings.budget.daily) throw new DomainError('conflict', `过去 24 小时已开始 ${settings.budget.daily} 件静默工作（主动预算上限）`)
+      const open = Number((this.store.sqlite.prepare(`SELECT count(*) n FROM tickets WHERE ended IS NULL AND json_extract(mandate, '$.strength') = 'proactive'`).get() as { n: number }).n)
+      if (open >= settings.budget.concurrent) throw new DomainError('conflict', `已有 ${settings.budget.concurrent} 件静默工作在进行（主动预算上限）`)
+      const recent = Number((this.store.sqlite.prepare(`SELECT count(*) n FROM tickets WHERE created_at > ? AND json_extract(mandate, '$.strength') = 'proactive'`).get(this.now() - 86_400_000) as { n: number }).n)
+      if (recent >= settings.budget.daily) throw new DomainError('conflict', `过去 24 小时已开始 ${settings.budget.daily} 件静默工作（主动预算上限）`)
     }
     const id = newId('tkt')
     const name = `auto-${id.slice(-6)}`
@@ -1083,7 +1088,9 @@ export class Engine {
 
   /** Turning proactive work off withdraws the strategy's mandate: silent work still running stops (prototype: weakening a rule revokes acceptance). */
   revokeProactive(reason: string): string[] {
-    const open = this.tickets({ open: true }).filter(t => (t.mandate as Mandate).strength === 'proactive' && (t.mandate as Mandate).by === 'policy')
+    const open = this.store.db.select().from(schema.tickets)
+      .where(sql`${schema.tickets.ended} IS NULL AND json_extract(${schema.tickets.mandate}, '$.strength') = 'proactive' AND json_extract(${schema.tickets.mandate}, '$.by') = 'policy'`)
+      .all() as unknown as Ticket[]
     for (const t of open) this.stopTask(t.id, 'system', reason)
     return open.map(t => t.id)
   }
@@ -1308,7 +1315,6 @@ function realish(path: string): string {
 
 export const clip = (text: string, n: number) => (text.length > n ? `${text.slice(0, n)}…` : text)
 const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every(x => b.includes(x))
-export type TicketRow = Row
 
 
 /** How attachments appear in the text the agent reads: it opens them by path (the file tools reach the uploads folder). */

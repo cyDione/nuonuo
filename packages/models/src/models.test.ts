@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from '
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { isSecretEnvName } from './env'
 import type { ModelFactory } from './factory'
 import { guessModelKind, ModelHub } from './hub'
 import { resolveRole, ROLE_IDS, RoleConfigSchema } from './roles'
@@ -118,6 +119,24 @@ describe('ModelHub', () => {
     expect(hub.usageToday('router').tokens).toBe(0)
   })
 
+  it('refuses to send a stored key to a new origin unless a new key is supplied', () => {
+    const { hub } = setup({})
+    const p = hub.createProvider({ kind: 'openai-compatible', name: 'GW', baseUrl: 'https://gw.example/v1', apiKey: 'sk-old' })
+    expect(() => hub.updateProvider(p.id, { baseUrl: 'https://evil.example/v1' })).toThrow(/重新填写 API Key/)
+    expect(hub.getProvider(p.id).baseUrl).toBe('https://gw.example/v1')
+    // Same origin (even a different path) keeps the key.
+    expect(hub.updateProvider(p.id, { baseUrl: 'https://gw.example/v2' }).hasKey).toBe(true)
+    // Changing the origin together with a fresh key is allowed and stores the new key.
+    expect(hub.updateProvider(p.id, { baseUrl: 'https://gw2.example/v1', apiKey: 'sk-new' }).hasKey).toBe(true)
+    // Adding a decisions endpoint on another origin would leak the key there too.
+    expect(() => hub.updateProvider(p.id, { options: { decisionsUrl: 'https://other.example/decisions' } })).toThrow(/重新填写 API Key/)
+    expect(hub.updateProvider(p.id, { options: { decisionsUrl: 'https://gw2.example/decisions' } }).hasKey).toBe(true)
+    // Removing the decisions endpoint falls back to the base origin, which already receives the key.
+    expect(hub.updateProvider(p.id, { options: {} }).hasKey).toBe(true)
+    // Removing the key altogether is never blocked.
+    expect(hub.updateProvider(p.id, { apiKey: null, baseUrl: 'https://third.example/v1' }).hasKey).toBe(false)
+  })
+
   it('drops a deleted provider from every layer chain', () => {
     const { hub } = setup({})
     const a = hub.createProvider({ kind: 'openai', name: 'A', apiKey: 'k' })
@@ -138,6 +157,34 @@ describe('FileSecrets', () => {
     expect(reopened.get('provider:x')).toBe('sk-plaintext-value')
     reopened.delete('provider:x')
     expect(new FileSecrets(dir).get('provider:x')).toBeUndefined()
+  })
+
+  it('keeps the secrets directory private, avoids prototype keys, and caches decrypted values across writes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sa-secrets-'))
+    const store = new FileSecrets(dir)
+    expect(statSync(dir).mode & 0o777).toBe(0o700)
+    expect(store.get('constructor')).toBeUndefined()
+    expect(store.get('__proto__')).toBeUndefined()
+    store.set('provider:a', 'one')
+    expect(store.get('provider:a')).toBe('one')
+    store.set('provider:a', 'two')
+    expect(store.get('provider:a')).toBe('two')
+    store.delete('provider:a')
+    expect(store.get('provider:a')).toBeUndefined()
+    // The in-memory cache agrees with what a fresh process would read from disk.
+    expect(new FileSecrets(dir).get('provider:a')).toBeUndefined()
+  })
+})
+
+describe('isSecretEnvName', () => {
+  it('strips token-bearing names, agent sockets and URLs that embed credentials', () => {
+    expect(isSecretEnvName('SSH_AUTH_SOCK')).toBe(true)
+    expect(isSecretEnvName('GITHUB_COOKIE')).toBe(true)
+    expect(isSecretEnvName('DB_PASSPHRASE')).toBe(true)
+    expect(isSecretEnvName('DATABASE_URL', 'postgres://app:hunter2@db.internal:5432/app')).toBe(true)
+    expect(isSecretEnvName('SOME_URL', 'https://user:pass@example.com/path')).toBe(true)
+    expect(isSecretEnvName('PUBLIC_URL', 'https://example.com/@team')).toBe(false)
+    expect(isSecretEnvName('HOME', '/Users/me')).toBe(false)
   })
 })
 
@@ -597,16 +644,6 @@ describe('Jev through a multi-provider gateway', () => {
     expect(['BAAI/bge-reranker-v2-m3', 'jev-latest', 'whisper-1', 'dall-e-3', 'sora-2'].map(m => typeFromId(m))).toEqual(['rerank', 'decision', 'audio', 'image', 'video'])
     expect(jevIdsIn('name the provider before it, like typesafe/jev-latest.')).toEqual(['typesafe/jev-latest'])
     expect(jevIdsIn('unknown model gpt-x')).toEqual([])
-  })
-
-  it('reads model lists in the shapes gateways send', async () => {
-    const { parseModelList } = await import('./factory')
-    expect(parseModelList({ object: 'list', data: [{ id: 'b' }, { id: 'a' }, { id: 'a' }] })).toEqual(['a', 'b'])
-    expect(parseModelList({ models: [{ name: 'models/gemini-x' }] })).toEqual(['gemini-x'])
-    expect(parseModelList([{ id: 'jev-latest' }, 'plain'])).toEqual(['jev-latest', 'plain'])
-    expect(parseModelList({ success: true, data: { models: [{ model: 'm1' }] } })).toEqual(['m1'])
-    expect(parseModelList({ data: ['x', null, { id: '' }] })).toEqual(['x'])
-    expect(parseModelList({ error: 'nope' })).toEqual([])
   })
 })
 

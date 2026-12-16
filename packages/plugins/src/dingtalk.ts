@@ -27,13 +27,17 @@ export class DingTalkApi {
   })
   constructor(private base: string, private clientId: string, private clientSecret: string, private fetchImpl: typeof fetch = fetch) {}
 
-  async call<T>(path: string, body: unknown, auth = true): Promise<T> {
+  async call<T>(path: string, body: unknown, auth = true, retry = true): Promise<T> {
     const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json' }
     if (auth) headers['x-acs-dingtalk-access-token'] = await this.accessToken()
     const res = await this.fetchImpl(`${this.base.replace(/\/$/, '')}${path}`, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) })
     const data = await res.json().catch(() => ({})) as T & { code?: string; message?: string }
     if (!res.ok) {
       const code = String(data.code ?? res.status)
+      if (auth && retry && (res.status === 401 || code === '40014' || code === '42001' || /access.?token/i.test(code))) {
+        this.accessToken.reset()
+        return this.call<T>(path, body, true, false)
+      }
       throw new ChannelError(`钉钉 ${path}: ${data.message ?? code}`, { status: res.status, fatal: res.status === 401 || code === 'invalidClientIdOrSecret', gone: /resource\.not\.found|robot\.not\.in\.group|chatbot.*not.*exist/i.test(code) })
     }
     return data
