@@ -3,7 +3,7 @@
  * newest first, a handful per group: the box is for finding something you half remember, not for browsing.
  */
 import { schema, type Store } from '@nuonuo/db'
-import { and, desc, eq, inArray, sql, type SQLWrapper } from 'drizzle-orm'
+import { and, desc, eq, inArray, ne, sql, type SQLWrapper } from 'drizzle-orm'
 
 export interface SearchHit { id: string; text: string; at: number; conversationId?: string | null; conversation?: string; main?: boolean; ticketId?: string; kind?: string }
 export interface SearchResults { messages: SearchHit[]; artifacts: SearchHit[]; memories: SearchHit[] }
@@ -20,14 +20,20 @@ export function around(text: string, q: string, width = 60): string {
   return `${start ? '…' : ''}${flat.slice(start, start + width)}${start + width < flat.length ? '…' : ''}`
 }
 
-export function search(store: Store, raw: string): SearchResults {
+export function search(store: Store, raw: string, opts: { includeWatchdog?: boolean } = {}): SearchResults {
   const q = raw.trim().slice(0, 80)
   if (!q) return { messages: [], artifacts: [], memories: [] }
   const { db } = store
+  const messageConds = [
+    inArray(schema.messages.role, ['user', 'assistant']),
+    eq(schema.conversations.archived, false),
+    contains(schema.messages.content, q),
+    ...(opts.includeWatchdog ? [] : [ne(schema.conversations.source, 'watchdog')]),
+  ]
   const messages = db.select({ id: schema.messages.id, content: schema.messages.content, at: schema.messages.createdAt, conversationId: schema.messages.conversationId,
     title: schema.conversations.title, meta: schema.conversations.meta })
     .from(schema.messages).innerJoin(schema.conversations, eq(schema.conversations.id, schema.messages.conversationId))
-    .where(and(inArray(schema.messages.role, ['user', 'assistant']), eq(schema.conversations.archived, false), contains(schema.messages.content, q)))
+    .where(and(...messageConds))
     .orderBy(desc(schema.messages.createdAt)).limit(PER_GROUP).all()
     .map(m => ({ id: m.id, text: around(m.content, q), at: m.at, conversationId: m.conversationId, conversation: m.title, main: m.meta?.main === true }))
   const artifacts = db.select().from(schema.artifacts).where(contains(schema.artifacts.name, q)).orderBy(desc(schema.artifacts.createdAt)).limit(PER_GROUP).all()

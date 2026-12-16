@@ -1,14 +1,21 @@
 /** Environment checks shown by `nuonuo doctor` and Settings → System. */
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
+import { promisify } from 'node:util'
 import type { Runtime } from './runtime'
 import { findDockerHost } from './shell-env'
 
+const execFileAsync = promisify(execFile)
+
 export interface Check { id: string; label: string; status: 'ok' | 'warn' | 'error'; detail: string; fix?: string }
 
-function version(cmd: string, args: string[] = ['--version']): string | undefined {
-  try { return execFileSync(cmd, args, { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim().split('\n')[0] }
-  catch { return undefined }
+async function version(cmd: string, args: string[] = ['--version']): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync(cmd, args, { encoding: 'utf8', timeout: 5_000 })
+    return stdout.trim().split('\n')[0] || undefined
+  } catch {
+    return undefined
+  }
 }
 
 export async function runDoctor(rt: Runtime): Promise<Check[]> {
@@ -39,12 +46,12 @@ export async function runDoctor(rt: Runtime): Promise<Check[]> {
   for (const health of rt.effects.health().filter(h => h.failing > 0)) {
     checks.push({ id: `effects:${health.kind}`, label: `后台队列 ${health.kind}`, status: 'error', detail: health.lastError ?? `${health.failing} 项失败` })
   }
-  const git = version('git')
-  checks.push({ id: 'git', label: 'git', status: git ? 'ok' : 'warn', detail: git ?? '未安装', fix: 'M1 起任务工作目录依赖 git' })
+  const gitPromise = version('git')
   // Docker Desktop may be started after the service: look for its socket again on every check.
   await findDockerHost()
-  const docker = version('docker', ['version', '--format', '{{.Server.Version}}'])
-  const cli = docker ? undefined : version('docker')
+  const [git, docker] = await Promise.all([gitPromise, version('docker', ['version', '--format', '{{.Server.Version}}'])])
+  checks.push({ id: 'git', label: 'git', status: git ? 'ok' : 'warn', detail: git ?? '未安装', fix: 'M1 起任务工作目录依赖 git' })
+  const cli = docker ? undefined : await version('docker')
   const sandbox = rt.engine.execution().sandbox
   checks.push({ id: 'docker', label: 'Docker', status: docker ? 'ok' : sandbox.mode === 'off' ? 'warn' : 'error',
     detail: docker ? `server ${docker}${sandbox.mode !== 'off' ? `，沙箱：${sandbox.image}` : ''}`

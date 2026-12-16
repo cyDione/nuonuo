@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Stages the daemon for packaging: the bundled CLI and web UI plus its production node_modules,
 # laid out as <out>/{cli.mjs,web,node_modules,package.json}.
-# Usage: scripts/stage-daemon.sh [out]   (default: apps/desktop/.stage/daemon)
+# Usage: scripts/stage-daemon.sh [out]   (default: dist/stage/daemon)
 # Run `pnpm build` at the repository root first.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-out="${1:-$root/apps/desktop/.stage/daemon}"
+out="${1:-$root/dist/stage/daemon}"
 
 if [ ! -f "$root/apps/daemon/dist/cli.mjs" ]; then
   echo "apps/daemon/dist/cli.mjs is missing; run pnpm build at the repository root first." >&2

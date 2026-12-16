@@ -10,10 +10,9 @@ import { AuthedImage, openAuthedLink } from './AuthedMedia'
 import { setPaneTab, type PaneTab } from './RightPane'
 import { go } from './route'
 import { openPane } from './Sidebar'
-import { cx } from './ui'
+import { cx, fmtSize } from './ui'
 import { tx } from './i18n'
 
-export const fmtSize = (n: number) => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`
 const isImage = (mime: string, name = '') => /^image\/(png|jpeg|gif|webp|svg\+xml)$/i.test(mime) || /\.(png|jpe?g|gif|webp|svg)$/i.test(name)
 const fileResourcePath = (id: string) => id.startsWith('art_') ? `/artifacts/${id}` : `/uploads/${id}`
 const KIND: [RegExp, string][] = [[/pdf/, 'PDF'], [/sheet|excel|csv/, tx('表格')], [/word|document/, tx('文档')], [/presentation|powerpoint/, tx('幻灯片')], [/^text\//, tx('文本')], [/zip|compressed/, tx('压缩包')], [/^audio\//, tx('音频')], [/^video\//, tx('视频')]]

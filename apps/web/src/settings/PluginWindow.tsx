@@ -6,7 +6,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Power, Puzzle, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { api, type FieldSpec, type PluginInfo, type PluginWindow as WindowInfo } from '../api'
+import { api, safeExternalUrl, type FieldSpec, type PluginInfo, type PluginWindow as WindowInfo } from '../api'
 import { getConnection } from '../connection'
 import { tx } from '../i18n'
 import { cx, Seg } from '../ui'
@@ -93,14 +93,22 @@ export function PluginWindow({ plugin, onClose, onEnable }: { plugin: PluginInfo
 function PluginPage({ plugin, win, hidden, onClose }: { plugin: PluginInfo; win: WindowInfo; hidden: boolean; onClose(): void }) {
   const frame = useRef<HTMLIFrameElement>(null)
   const theme = useTheme()
-  const url = useQuery({ queryKey: ['plugin-window', plugin.id], queryFn: () => api.get<{ window: WindowInfo & { url: string } }>(`/plugins/${plugin.id}/window`), staleTime: Infinity }).data?.window.url
+  const themeRef = useRef(theme)
+  themeRef.current = theme
+  const url = useQuery({ queryKey: ['plugin-window', plugin.id], queryFn: () => api.get<{ window: WindowInfo & { url: string } }>(`/plugins/${plugin.id}/window`), staleTime: 60_000 }).data?.window.url
   const [src, setSrc] = useState<string>()
   useEffect(() => {
-    if (url && !src) {
-      const base = getConnection().baseUrl
-      const full = /^https?:\/\//i.test(url) ? url : `${base}${url}`
-      setSrc(`${full}?theme=${theme}`)
+    if (!url) { setSrc(undefined); return }
+    const base = getConnection().baseUrl
+    let full: string | null = null
+    if (url.startsWith('/')) {
+      full = `${base}${url}`
+    } else {
+      full = safeExternalUrl(url)
     }
+    if (!full) { setSrc(undefined); return }
+    const sep = full.includes('?') ? '&' : '?'
+    setSrc(`${full}${sep}theme=${encodeURIComponent(themeRef.current)}`)
   }, [url])
   useEffect(() => { frame.current?.contentWindow?.postMessage({ nuonuo: 'answer', type: 'theme', theme }, '*') }, [theme])
   const closeRef = useRef(onClose)

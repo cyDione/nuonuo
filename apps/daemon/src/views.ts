@@ -11,6 +11,15 @@ import {
   type StepIconKind,
 } from './activity-runs'
 
+const ENDED_STEP_CACHE_MAX = 500
+const endedStepCache = new Map<string, {
+  updatedAt: number
+  stage: string
+  stepCount: number
+  currentStep: CurrentStep | null
+  iconKind: StepIconKind
+}>()
+
 export function ticketView(
   engine: Engine,
   t: Ticket,
@@ -19,14 +28,35 @@ export function ticketView(
 ) {
   const stage = engine.stage(t)
   const rtAgents = agents ?? (engine as unknown as { runtime?: AgentRuntime }).runtime
-  const items = rtAgents ? transcript(rtAgents, t.sessionId) : []
-  const { stepCount, currentStep, iconKind } = summarizeTranscriptSteps(items, {
-    workDir: t.directory,
-    stage,
-    endedOutcome: t.ended?.outcome ?? null,
-    isSessionRunning: rtAgents ? rtAgents.isRunning(t.sessionId) : false,
-  })
-  const runningJobs = rtAgents ? rtAgents.jobs.running(t.sessionId).length : 0
+  const isSessionRunning = rtAgents ? rtAgents.isRunning(t.sessionId) : false
+  let stepCount: number
+  let currentStep: CurrentStep | null
+  let iconKind: StepIconKind
+  const cached = t.ended && !isSessionRunning ? endedStepCache.get(t.id) : undefined
+  if (cached && cached.updatedAt === t.updatedAt && cached.stage === stage) {
+    stepCount = cached.stepCount
+    currentStep = cached.currentStep
+    iconKind = cached.iconKind
+  } else {
+    const items = rtAgents ? transcript(rtAgents, t.sessionId) : []
+    const summary = summarizeTranscriptSteps(items, {
+      workDir: t.directory,
+      stage,
+      endedOutcome: t.ended?.outcome ?? null,
+      isSessionRunning,
+    })
+    stepCount = summary.stepCount
+    currentStep = summary.currentStep
+    iconKind = summary.iconKind
+    if (t.ended && !isSessionRunning && rtAgents) {
+      if (endedStepCache.size >= ENDED_STEP_CACHE_MAX && !endedStepCache.has(t.id)) {
+        const oldest = endedStepCache.keys().next().value
+        if (oldest !== undefined) endedStepCache.delete(oldest)
+      }
+      endedStepCache.set(t.id, { updatedAt: t.updatedAt, stage, stepCount, currentStep, iconKind })
+    }
+  }
+  const runningJobs = rtAgents && (!t.ended || isSessionRunning) ? rtAgents.jobs.running(t.sessionId).length : 0
   return {
     approvals: approvals.map(a => ({ id: a.id, command: String(a.input.command ?? ''), reason: a.reason, risk: a.risk, createdAt: a.createdAt, card: (a.input.card as object | undefined) ?? null, standing: canGrant(a) })),
     id: t.id,
@@ -62,8 +92,15 @@ export type TicketView = ReturnType<typeof ticketView>
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…（共 ${s.length} 字符）` : s)
 
 /** A worker session's events as display items; tool outputs are clipped (the full text stays in the session log). */
-export function transcript(agents: AgentRuntime, sessionId: string) {
-  const rawEvents = agents.events(sessionId)
+export function transcript(agents: AgentRuntime, sessionId: string, opts?: { store?: Store; recentLimit?: number }) {
+  const rawEvents = opts?.store && opts.recentLimit
+    ? opts.store.db.select().from(schema.sessionEvents)
+        .where(eq(schema.sessionEvents.sessionId, sessionId))
+        .orderBy(desc(schema.sessionEvents.id))
+        .limit(opts.recentLimit)
+        .all()
+        .reverse()
+    : agents.events(sessionId)
   const endedMarkerIds = new Set<number>()
   const messageCallIds = new Set<string>()
   for (const event of rawEvents) {

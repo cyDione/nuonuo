@@ -2,7 +2,7 @@
  * How the window looks on this device: light, dark or following the system, the theme colour, and whether task details
  * show the raw tool calls. Kept in localStorage and applied to <html> as data-theme / data-accent.
  */
-import { useSyncExternalStore } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { authedFetch, getConnection } from './connection'
 import { tx } from './i18n'
 
@@ -25,7 +25,7 @@ export interface Keys { search: string; newChat: string; mainChat: string; pane:
 export const DEFAULT_KEYS: Keys = { search: 'Mod+K', newChat: 'Mod+N', mainChat: 'Mod+1', pane: 'Mod+I', settings: 'Mod+,' }
 
 export interface Prefs {
-  theme: Theme; accent: AccentId; showRaw: boolean
+  theme: Theme; accent: AccentId
   /** 设置 → 通用 */
   text: TextSize; reduceMotion: boolean
   /** 设置 → 语音 */
@@ -33,7 +33,7 @@ export interface Prefs {
   keys: Keys
 }
 const DEFAULTS: Prefs = {
-  theme: 'system', accent: 'berry', showRaw: false, text: 'normal', reduceMotion: false,
+  theme: 'system', accent: 'berry', text: 'normal', reduceMotion: false,
   voiceInput: true, voiceLang: 'zh-CN', autoSend: false, readAloud: false, voiceName: '', voiceRate: 'normal', keys: DEFAULT_KEYS,
 }
 const KEY = 'sa-prefs'
@@ -66,6 +66,34 @@ export function applyPrefs(p: Prefs = prefs) {
   else root.dataset.text = p.text
   if (p.reduceMotion) root.dataset.motion = 'reduce'
   else delete root.dataset.motion
+}
+
+/** Subscribes to the effective dark-mode state (`data-theme`, `.dark`, user pref, and OS `prefers-color-scheme`). */
+export function useIsDark(): boolean {
+  const { theme } = usePrefs()
+  const compute = () => {
+    if (typeof document === 'undefined') return false
+    const root = document.documentElement
+    if (root.dataset.theme === 'light') return false
+    if (root.dataset.theme === 'dark' || root.classList.contains('dark')) return true
+    if (theme === 'dark') return true
+    if (theme === 'light') return false
+    return typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches
+  }
+  const [dark, setDark] = useState(compute)
+  useEffect(() => {
+    setDark(compute())
+    const mq = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null
+    const update = () => setDark(compute())
+    mq?.addEventListener?.('change', update)
+    const obs = typeof MutationObserver !== 'undefined' ? new MutationObserver(update) : null
+    obs?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] })
+    return () => {
+      mq?.removeEventListener?.('change', update)
+      obs?.disconnect()
+    }
+  }, [theme])
+  return dark
 }
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
@@ -102,12 +130,24 @@ export function setPrefs(patch: Partial<Prefs>, opts?: { fromServer?: boolean })
   try { localStorage.setItem(KEY, JSON.stringify(prefs)) } catch { /* private mode */ }
   applyPrefs()
   for (const l of listeners) l()
-  if (!opts?.fromServer && typeof window !== 'undefined' && typeof fetch === 'function' && getConnection().status === 'ready') {
-    void authedFetch('/settings/client-prefs', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ...patch, broadcast: false }),
-    }).catch(() => {})
+  if (!opts?.fromServer && typeof window !== 'undefined' && typeof fetch === 'function' && getConnection().status === 'ready' && getConnection().scopes.includes('admin')) {
+    const syncable: Record<string, unknown> = { broadcast: false }
+    if (patch.theme !== undefined) syncable.theme = patch.theme
+    if (patch.accent !== undefined) syncable.accent = patch.accent
+    if (patch.text !== undefined) syncable.text = patch.text
+    if (patch.reduceMotion !== undefined) syncable.reduceMotion = patch.reduceMotion
+    if (patch.voiceInput !== undefined) syncable.voiceInput = patch.voiceInput
+    if (patch.voiceLang !== undefined) syncable.voiceLang = patch.voiceLang
+    if (patch.autoSend !== undefined) syncable.autoSend = patch.autoSend
+    if (patch.readAloud !== undefined) syncable.readAloud = patch.readAloud
+    if (patch.voiceRate !== undefined) syncable.voiceRate = patch.voiceRate
+    if (Object.keys(syncable).length > 1) {
+      void authedFetch('/settings/client-prefs', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(syncable),
+      }).catch(() => {})
+    }
   }
 }
 

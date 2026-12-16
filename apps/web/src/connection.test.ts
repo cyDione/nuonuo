@@ -576,3 +576,69 @@ describe('SSE instant message cache upsert (live.ts)', () => {
     })).toBe(false)
   })
 })
+
+describe('connection generation guard & cache reset callbacks (connection.ts)', () => {
+  it('fires onConnectionReset on disconnect and discards stale in-flight refresh results after switching/logging out', async () => {
+    const localStore = new FakeStorage()
+    const sessionStore = new FakeStorage()
+    vi.stubGlobal('localStorage', localStore)
+    vi.stubGlobal('sessionStorage', sessionStore)
+    vi.stubGlobal('location', { origin: 'http://127.0.0.1:7420', protocol: 'http:', hash: '#/', href: 'http://127.0.0.1:7420/#/' })
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Macintosh)', platform: 'MacIntel' })
+
+    let resolveSlowRefresh!: (res: Response) => void
+    let callCount = 0
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/auth/refresh')) {
+        callCount += 1
+        if (callCount === 1) {
+          return Promise.resolve(new Response(JSON.stringify({
+            accessToken: 'nna_initial',
+            expiresAt: Date.now() + 60_000,
+            refreshToken: 'nnr_initial',
+            refreshExpiresAt: Date.now() + 86_400_000,
+            device: { id: 'dev_a', name: 'A', kind: 'web', scopes: ['admin'] },
+            session: { id: 'ses_a' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } }))
+        }
+        return new Promise<Response>(resolve => { resolveSlowRefresh = resolve })
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    }))
+
+    vi.resetModules()
+    const conn = await import('./connection')
+    let resetCount = 0
+    const off = conn.onConnectionReset(() => { resetCount += 1 })
+    try {
+      await conn.bootstrapConnection()
+      expect(conn.getConnection().status).toBe('ready')
+      expect(conn.getConnection().accessToken).toBe('nna_initial')
+
+      // Start an in-flight refresh, then disconnect BEFORE it resolves.
+      const slowRefreshP = conn.refreshSession(undefined, { staleToken: 'nna_initial' })
+      await new Promise(r => setTimeout(r, 10))
+      await conn.disconnectCurrent(false)
+      expect(resetCount).toBeGreaterThanOrEqual(1)
+      expect(conn.getConnection().status).toBe('unauthenticated')
+
+      // Even when the stale in-flight refresh eventually resolves with a token, generation mismatch MUST discard it!
+      resolveSlowRefresh(new Response(JSON.stringify({
+        accessToken: 'nna_zombie_from_old_server',
+        expiresAt: Date.now() + 60_000,
+        refreshToken: 'nnr_zombie',
+        refreshExpiresAt: Date.now() + 86_400_000,
+        device: { id: 'dev_a', name: 'A', kind: 'web', scopes: ['admin'] },
+        session: { id: 'ses_a' },
+      }), { status: 200, headers: { 'content-type': 'application/json' } }))
+      const result = await slowRefreshP
+      expect(result).toBeNull()
+      expect(conn.getConnection().status).toBe('unauthenticated')
+      expect(conn.getConnection().accessToken).toBe('')
+    } finally {
+      off()
+      vi.unstubAllGlobals()
+    }
+  })
+})

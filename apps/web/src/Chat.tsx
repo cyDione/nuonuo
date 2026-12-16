@@ -11,8 +11,8 @@ import { SplittingText } from '@animate-ui/react/primitives/texts/splitting'
 import { AlarmClock, AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Check, ChevronDown, ChevronLeft, Copy, ExternalLink, FileText, Layers, Mic, Paperclip, Pencil, Plane, Plus, Reply, RotateCcw, Scale, Square, Tag, Undo2, Upload as UploadIcon, type LucideIcon } from 'lucide-react'
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { getPrefs, usePrefs } from './prefs'
-import { api, ApiError, upload, type Artifact, type Conversation, type Message, type NuonuoSurface, type RolesResponse, type Upload } from './api'
-import { filterVisibleMessages, INITIAL_VISIBLE_MESSAGES, LOAD_MORE_STEP, MemoMarkdown, sliceMessageWindow } from './chat-perf'
+import { api, ApiError, safeExternalUrl, upload, type Artifact, type Conversation, type Message, type NuonuoSurface, type RolesResponse, type Upload } from './api'
+import { computeAwaitingDelivery, filterVisibleMessages, INITIAL_VISIBLE_MESSAGES, LOAD_MORE_STEP, MemoMarkdown, sliceMessageWindow } from './chat-perf'
 import { ChatCard, Compacted, FindBar, OpenChip, PendingFiles, QuoteBar, QuoteInBubble, SentFiles, type Pending } from './chatparts'
 import { SurfaceView } from './surface'
 import { getLiveState, pendingReplyPollInterval, useLive } from './live'
@@ -25,8 +25,6 @@ import { SourceIcon, SourceName } from './icons'
 import { cx } from './ui'
 import { locale, tx } from './i18n'
 
-/** A message typed on the empty screen, sent once the new conversation's page mounts. */
-let pendingSend: { id: string; content: string } | undefined
 /** Text to put in the main conversation's input bar (a new goal starts as 「我想」), taken once the main chat shows. */
 let pendingPrefill: string | undefined
 /** ⌘K's 「在当前对话里找」 opens the find bar of whichever conversation is on screen. */
@@ -108,10 +106,15 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     [messages],
   )
   const last = said.at(-1)
-  const awaitingDelivery = useMemo(
-    () => all.some(t => t.ended && Date.now() - t.ended.at < 60_000 && !messages.some(m => (m.ticketId === t.id && m.meta?.result) || m.meta?.result?.ticketId === t.id)),
-    [all, messages],
-  )
+  const [deliveryTick, setDeliveryTick] = useState(0)
+  const deliveryState = useMemo(() => computeAwaitingDelivery(all, messages), [all, messages, deliveryTick])
+  const awaitingDelivery = deliveryState.awaiting
+  useEffect(() => {
+    if (deliveryState.expiresAt === null) return
+    const waitMs = Math.max(50, deliveryState.expiresAt - Date.now() + 50)
+    const timer = setTimeout(() => setDeliveryTick(n => n + 1), waitMs)
+    return () => clearTimeout(timer)
+  }, [deliveryState.expiresAt])
   workingRef.current = working.length > 0
   awaitingDeliveryRef.current = awaitingDelivery
   const thinking = routerBusy && (last?.role === 'user' || awaitingDelivery)
@@ -157,22 +160,41 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     setWindowState({ id, limit: Number.POSITIVE_INFINITY })
   }
 
+  const filesRef = useRef(files)
+  filesRef.current = files
+  useEffect(() => () => {
+    for (const f of filesRef.current) if (f.preview) URL.revokeObjectURL(f.preview)
+  }, [])
+
   async function send(content: string, replyTo?: string) {
     setError(null)
     if (files.some(f => !f.upload && !f.error)) { setError(tx('附件还在传，等一下再发')); return }
     const attachments = files.filter(f => f.upload).map(f => f.upload!.id)
+    const payload = {
+      content,
+      ...(replyTo ? { replyTo } : {}),
+      ...(attachments.length ? { attachments } : {}),
+      ...(quote ? { quote: quote.id } : {}),
+    }
     if (!id) {
       try {
         const { conversation } = await api.post<{ conversation: Conversation }>('/conversations')
-        pendingSend = { id: conversation.id, content }
+        const { message } = await api.post<{ message: Message }>(`/conversations/${conversation.id}/messages`, payload)
+        for (const f of files) if (f.preview) URL.revokeObjectURL(f.preview)
+        setFiles([]); setQuote(null)
+        qc.setQueryData<{ conversation: Conversation; messages: Message[] }>(['messages', conversation.id], {
+          conversation,
+          messages: [message],
+        })
         qc.invalidateQueries({ queryKey: ['conversations'] })
         go(`/c/${conversation.id}`)
-      } catch (e) { setError((e as Error).message) }
+      } catch (e) {
+        setError(e instanceof ApiError ? e.message : tx('发送失败：{0}', (e as Error).message))
+      }
       return
     }
     try {
-      const { message } = await api.post<{ message: Message }>(`/conversations/${id}/messages`, { content, ...(replyTo ? { replyTo } : {}),
-        ...(attachments.length ? { attachments } : {}), ...(quote ? { quote: quote.id } : {}) })
+      const { message } = await api.post<{ message: Message }>(`/conversations/${id}/messages`, payload)
       for (const f of files) if (f.preview) URL.revokeObjectURL(f.preview)
       setFiles([]); setQuote(null)
       atBottom.current = true
@@ -269,11 +291,19 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     return () => { removeEventListener('keydown', onKey); removeEventListener(FIND_EVENT, openFind) }
   }, [id])
 
-  // Seen: mark the conversation read while it is on screen.
+  // Seen: mark the conversation read while it is on screen, including when returning from a background tab.
   useEffect(() => {
-    if (!id || document.visibilityState !== 'visible') return
-    if ((current?.unread ?? 0) > 0 || messages.length) void api.post(`/conversations/${id}/read`).then(() => qc.invalidateQueries({ queryKey: ['conversations'] }))
-  }, [id, messages.length])
+    if (!id) return
+    const markRead = () => {
+      if (document.visibilityState !== 'visible') return
+      if ((current?.unread ?? 0) > 0 || messages.length) {
+        void api.post(`/conversations/${id}/read`).then(() => qc.invalidateQueries({ queryKey: ['conversations'] })).catch(() => {})
+      }
+    }
+    markRead()
+    document.addEventListener('visibilitychange', markRead)
+    return () => document.removeEventListener('visibilitychange', markRead)
+  }, [id, messages.length, current?.unread, qc])
 
   useEffect(() => {
     if (!main) return
@@ -287,10 +317,6 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     addEventListener('sa-prefill', take)
     return () => removeEventListener('sa-prefill', take)
   }, [main])
-
-  useEffect(() => {
-    if (id && pendingSend?.id === id) { const { content } = pendingSend; pendingSend = undefined; void send(content) }
-  }, [id])
 
   const empty = !id || (thread.isSuccess && said.length === 0)
   const sideStatus = asks.length ? tx('等你点头') : working.length ? tx('在做') : ended?.ended ? tx('{0}.{1} 做完', new Date(ended.ended.at).getMonth() + 1, new Date(ended.ended.at).getDate()) : ''
@@ -334,7 +360,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
         {external && <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-card text-muted shadow-2xs"><SourceIcon source={current!.source} size={13} /></span>}
         <h1 className="min-w-0 shrink truncate font-display text-[15px] font-semibold">{title}</h1>
         <span className="min-w-0 flex-1 truncate text-xs text-faint">{external ? <SourceName source={current!.source} /> : [tx('侧聊'), sideStatus].filter(Boolean).join(' · ')}</span>
-        {current?.meta.url ? <a href={current.meta.url} target="_blank" rel="noreferrer" className="press flex shrink-0 items-center gap-1 rounded-full border border-line bg-card/90 px-3 py-1 text-xs text-muted hover:text-fg"> {tx('在')} <SourceName source={current.source} /> {tx('打开')} <ExternalLink size={12} /></a>
+        {safeExternalUrl(current?.meta.url) ? <a href={safeExternalUrl(current?.meta.url)!} target="_blank" rel="noopener noreferrer" className="press flex shrink-0 items-center gap-1 rounded-full border border-line bg-card/90 px-3 py-1 text-xs text-muted hover:text-fg"> {tx('在')} <SourceName source={current!.source} /> {tx('打开')} <ExternalLink size={12} /></a>
           : !external && made > 0 && <a href="#/library" className="shrink-0 text-xs text-muted hover:text-fg">{tx('{0} 个成果 ›', made)}</a>}
       </div>
     </div>}
@@ -611,7 +637,7 @@ function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { 
         <span className="font-medium text-fg">{m.meta.source === 'cron' ? tx('定时任务') : m.meta.actor}</span>
         {m.meta.human === false && <span className="rounded-full bg-sunken px-1.5 text-[10px]">bot</span>}
         <span className="text-faint tabular-nums">{new Date(m.createdAt).toLocaleString()}</span>
-        {m.meta.url && <a href={m.meta.url} target="_blank" rel="noreferrer" className="text-accent" aria-label={tx('打开原文')}><ExternalLink size={12} /></a>}
+        {safeExternalUrl(m.meta.url) && <a href={safeExternalUrl(m.meta.url)!} target="_blank" rel="noopener noreferrer" className="text-accent" aria-label={tx('打开原文')}><ExternalLink size={12} /></a>}
       </div>
       <MemoMarkdown content={m.content} className="prose-chat text-sm" />
     </div>
@@ -643,7 +669,7 @@ function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { 
     {m.meta.error && <div className="flex items-center gap-1 text-xs text-danger"><AlertTriangle size={12} />{m.meta.error}</div>}
     {m.meta.via && <div className="flex items-center gap-1 text-[11px] text-faint">
       <SourceIcon source={m.meta.via} size={11} />
-      {m.meta.delivery === 'sent' ? <>{tx('已发到')} <SourceName source={m.meta.via} />{m.meta.url && <a href={m.meta.url} target="_blank" rel="noreferrer" className="text-accent" aria-label={tx('打开')}><ArrowUpRight size={11} /></a>}</>
+      {m.meta.delivery === 'sent' ? <>{tx('已发到')} <SourceName source={m.meta.via} />{safeExternalUrl(m.meta.url) && <a href={safeExternalUrl(m.meta.url)!} target="_blank" rel="noopener noreferrer" className="text-accent" aria-label={tx('打开')}><ArrowUpRight size={11} /></a>}</>
         : m.meta.delivery === 'pending' ? tx('发送中…')
         : <span className="text-danger">{m.meta.delivery === 'dropped' ? tx('没能发出去') : tx('发送失败，稍后重试')}{m.meta.deliveryError ? `：${m.meta.deliveryError}` : ''}</span>}
     </div>}

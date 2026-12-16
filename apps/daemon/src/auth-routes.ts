@@ -13,7 +13,7 @@ import { Hono } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import QRCode from 'qrcode'
 import { z } from 'zod'
-import { clientIp, isTrustedCookieOrigin, REFRESH_COOKIE, requireAuth, type AuthEnv } from './auth'
+import { clientIp, isSocketLoopback, isTrustedCookieOrigin, REFRESH_COOKIE, requireAuth, type AuthEnv } from './auth'
 import {
   AuthError,
   buildPairUri,
@@ -90,9 +90,15 @@ async function parseJson<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
   return parsed.data
 }
 
+const PasswordClearSchema = z.object({
+  currentPassword: z.string().max(256).optional(),
+}).optional().default({})
+
 function isSecureRequest(c: Context): boolean {
-  const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
-  if (proto) return proto === 'https'
+  if (isSocketLoopback(c)) {
+    const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+    if (proto) return proto === 'https'
+  }
   return c.req.url.startsWith('https://')
 }
 
@@ -150,7 +156,7 @@ export function mountAuthRoutes(v1: Hono<AuthEnv>, rt: Runtime, localAdminKey: s
 
   v1.post('/auth/password/login', async c => {
     const input = await parseJson(c, PasswordLoginSchema)
-    const bundle = auth.loginWithPassword(input.password, input.device, requestMeta(c))
+    const bundle = await auth.loginWithPassword(input.password, input.device, requestMeta(c))
     maybeSetRefreshCookie(c, bundle, input.cookie)
     rt.bus.emit({ type: 'activity.updated' })
     return c.json({ ...bundle, protocol: PROTOCOL_VERSION })
@@ -236,7 +242,6 @@ export function mountAuthRoutes(v1: Hono<AuthEnv>, rt: Runtime, localAdminKey: s
   }
 
   v1.post('/auth/pair/codes', adminOnly, createPairHandler)
-  v1.post('/devices/pair', adminOnly, createPairHandler)
 
   v1.get('/auth/status', adminOnly, c => c.json({
     hasPassword: auth.hasPassword(),
@@ -249,16 +254,18 @@ export function mountAuthRoutes(v1: Hono<AuthEnv>, rt: Runtime, localAdminKey: s
     const input = await parseJson(c, PasswordSetSchema)
     const principal = c.get('principal')
     if (auth.hasPassword() && !principal.isLocalAdmin) {
-      if (!input.currentPassword || !auth.verifyPassword(input.currentPassword)) {
-        throw new AuthError(401, 'invalid_credentials', '当前密码不正确')
-      }
+      await auth.assertCurrentPassword(input.currentPassword, requestMeta(c))
     }
-    auth.setPassword(input.password, { deviceId: principal.deviceId, ip: clientIp(c) })
+    await auth.setPassword(input.password, { deviceId: principal.deviceId, ip: clientIp(c) })
     return c.json({ ok: true, hasPassword: true })
   })
 
-  v1.delete('/auth/password', adminOnly, c => {
+  v1.delete('/auth/password', adminOnly, async c => {
+    const input = await parseJson(c, PasswordClearSchema)
     const principal = c.get('principal')
+    if (auth.hasPassword() && !principal.isLocalAdmin) {
+      await auth.assertCurrentPassword(input.currentPassword, requestMeta(c))
+    }
     auth.clearPassword({ deviceId: principal.deviceId, ip: clientIp(c) })
     return c.json({ ok: true, hasPassword: false })
   })

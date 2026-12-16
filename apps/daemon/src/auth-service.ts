@@ -8,12 +8,19 @@
  * - Short-lived single-path resource tickets (`nnrt_…`, 30s) for sandboxed iframes / media downloads
  * - Security audit log (`auth_audit`)
  */
-import { createHash, createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt, scrypt, timingSafeEqual } from 'node:crypto'
+import { promisify } from 'node:util'
 import { kvGet, kvSet, newId, schema, type Store } from '@nuonuo/db'
 import { desc, eq, isNull } from 'drizzle-orm'
 
 export const PROTOCOL_VERSION = '2.0'
-export const API_BASE = '/v1'
+
+const scryptAsync = promisify(scrypt) as (
+  password: string,
+  salt: string,
+  keylen: number,
+  options: { N: number; r: number; p: number },
+) => Promise<Buffer>
 
 export const DEVICE_KINDS = ['phone', 'tablet', 'watch', 'speaker', 'car', 'tv', 'glasses', 'desktop', 'web', 'cli', 'bot', 'other'] as const
 export type DeviceKind = (typeof DEVICE_KINDS)[number]
@@ -36,6 +43,7 @@ export const RESOURCE_TICKET_TTL_MS = 30_000
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 const MAX_PAIR_FAILURES = 10
 const MAX_PASSWORD_FAILURES = 8
+const MAX_PASSWORD_FAILURE_BUCKETS = 1_000
 const PASSWORD_WINDOW_MS = 15 * 60_000
 const SIGNING_KEY_KV = 'auth:signing-key'
 const PASSWORD_KV = 'auth:password'
@@ -236,6 +244,9 @@ export class AuthService {
   createPairingCode(opts: { scopes?: Scope[]; admin?: boolean; name?: string } = {}): { code: string; expiresAt: number; scopes: Scope[] } {
     const t = this.now()
     this.codes = this.codes.filter(c => c.expiresAt > t)
+    // Generating a fresh code on the server after a brute-force lockout clears the lockout so the new code is usable.
+    this.pairFailures = this.pairFailures.filter(f => t - f < PAIRING_CODE_TTL_MS)
+    if (this.pairFailures.length >= MAX_PAIR_FAILURES) this.pairFailures = []
     const raw = Array.from({ length: 8 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('')
     const code = `${raw.slice(0, 4)}-${raw.slice(4)}`
     const scopes = normalizeScopes(opts.scopes, opts.admin)
@@ -275,7 +286,7 @@ export class AuthService {
     return Boolean(stored?.hash && stored.salt)
   }
 
-  setPassword(password: string, actor?: { deviceId?: string; ip?: string }): void {
+  async setPassword(password: string, actor?: { deviceId?: string; ip?: string }): Promise<void> {
     const trimmed = String(password ?? '')
     if (trimmed.length < 8) throw new AuthError(400, 'weak_password', '密码长度至少需要 8 位')
     if (trimmed.length > 256) throw new AuthError(400, 'invalid', '密码长度不能超过 256 位')
@@ -283,7 +294,7 @@ export class AuthService {
     const N = 16384
     const r = 8
     const p = 1
-    const hash = scryptSync(trimmed, salt, 64, { N, r, p }).toString('base64url')
+    const hash = (await scryptAsync(trimmed, salt, 64, { N, r, p })).toString('base64url')
     kvSet(this.store, PASSWORD_KV, { algo: 'scrypt', N, r, p, salt, hash, updatedAt: this.now() } satisfies StoredPassword)
     this.passwordFailures.clear()
     this.audit('password_set', { deviceId: actor?.deviceId, ip: actor?.ip })
@@ -295,35 +306,49 @@ export class AuthService {
     this.audit('password_cleared', { deviceId: actor?.deviceId, ip: actor?.ip })
   }
 
-  verifyPassword(password: string): boolean {
+  async verifyPassword(password: string): Promise<boolean> {
     const stored = kvGet<StoredPassword>(this.store, PASSWORD_KV)
     if (!stored?.hash || !stored.salt) return false
-    const derived = scryptSync(password, stored.salt, 64, { N: stored.N, r: stored.r, p: stored.p }).toString('base64url')
+    const derived = (await scryptAsync(password, stored.salt, 64, { N: stored.N, r: stored.r, p: stored.p })).toString('base64url')
     return safeEqual(derived, stored.hash)
   }
 
-  resetRateLimits(): void {
-    this.pairFailures = []
-    this.passwordFailures.clear()
+  private prunePasswordFailures(t: number): void {
+    for (const [k, list] of this.passwordFailures) {
+      const kept = list.filter(ts => t - ts < PASSWORD_WINDOW_MS)
+      if (kept.length === 0) this.passwordFailures.delete(k)
+      else if (kept.length !== list.length) this.passwordFailures.set(k, kept)
+    }
+    while (this.passwordFailures.size >= MAX_PASSWORD_FAILURE_BUCKETS) {
+      const oldest = this.passwordFailures.keys().next().value
+      if (oldest === undefined) break
+      this.passwordFailures.delete(oldest)
+    }
   }
 
-  loginWithPassword(password: string, info: DeviceInfo, meta: RequestMeta = {}): AuthTokenBundle {
-    if (!this.hasPassword()) {
-      throw new AuthError(400, 'password_not_configured', '服务端未启用密码登录，请使用配对码或在服务端设置密码')
-    }
+  /** Rate-limited current-password check used by password change/clear and login. */
+  async assertCurrentPassword(password: string | undefined, meta: RequestMeta = {}, wrongMessage = '当前密码不正确'): Promise<void> {
     const t = this.now()
     const bucketKey = meta.ip || 'unknown'
     const recent = (this.passwordFailures.get(bucketKey) ?? []).filter(ts => t - ts < PASSWORD_WINDOW_MS)
     if (recent.length >= MAX_PASSWORD_FAILURES) {
       throw new AuthError(429, 'too_many_attempts', '密码错误次数过多，请 15 分钟后再试或在服务端重置锁定')
     }
-    if (!this.verifyPassword(password)) {
+    if (!password || !(await this.verifyPassword(password))) {
       recent.push(t)
+      if (!this.passwordFailures.has(bucketKey)) this.prunePasswordFailures(t)
       this.passwordFailures.set(bucketKey, recent)
       this.audit('password_failed', { ip: meta.ip })
-      throw new AuthError(401, 'invalid_credentials', '密码错误')
+      throw new AuthError(401, 'invalid_credentials', wrongMessage)
     }
     this.passwordFailures.delete(bucketKey)
+  }
+
+  async loginWithPassword(password: string, info: DeviceInfo, meta: RequestMeta = {}): Promise<AuthTokenBundle> {
+    if (!this.hasPassword()) {
+      throw new AuthError(400, 'password_not_configured', '服务端未启用密码登录，请使用配对码或在服务端设置密码')
+    }
+    await this.assertCurrentPassword(password, meta, '密码错误')
     return this.issueDeviceSession(info, FULL_ADMIN_SCOPES, meta, 'password_login')
   }
 

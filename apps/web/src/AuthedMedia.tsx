@@ -28,7 +28,7 @@ export function AuthedPdfFrame({ path, title, className }: { path: string; title
     return () => { active = false }
   }, [path])
   if (!url) return null
-  return <iframe src={url} title={title} className={className} />
+  return <iframe src={url} title={title} referrerPolicy="no-referrer" className={className} />
 }
 
 export async function openAuthedLink(path: string, opts: { download?: boolean } = {}): Promise<void> {

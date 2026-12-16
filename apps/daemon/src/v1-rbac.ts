@@ -31,6 +31,13 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
 
   if (v1SubPath === '/hello' || v1SubPath === '/health' || v1SubPath === '/events') return null
 
+  // Destructive bulk chat clear and client-prefs writes require admin.
+  if (v1SubPath === '/conversations' && m === 'DELETE') return 'admin'
+  if (v1SubPath === '/settings/client-prefs') return isRead ? 'chat' : 'admin'
+  if (v1SubPath === '/instructions' || v1SubPath.startsWith('/instructions/')) {
+    return isRead ? 'tasks:read' : 'admin'
+  }
+
   // Chat surface
   if (
     v1SubPath === '/conversations' ||
@@ -42,8 +49,7 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
     v1SubPath === '/speech' ||
     v1SubPath === '/transcribe' ||
     v1SubPath === '/surfaces/catalog' ||
-    v1SubPath.startsWith('/surfaces/') ||
-    v1SubPath === '/settings/client-prefs'
+    v1SubPath.startsWith('/surfaces/')
   ) {
     return 'chat'
   }
@@ -52,7 +58,7 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
   // Approvals surface
   if (v1SubPath === '/approvals' || v1SubPath.startsWith('/approvals/')) return 'approvals'
 
-  // Tasks / workspace / memory / goals / feed / ideas / skills / instructions surface
+  // Tasks / workspace / memory / goals / feed / ideas / skills surface
   if (
     v1SubPath === '/tickets' ||
     v1SubPath.startsWith('/tickets/') ||
@@ -73,8 +79,6 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
     v1SubPath.startsWith('/memories/') ||
     v1SubPath === '/skills' ||
     v1SubPath.startsWith('/skills/') ||
-    v1SubPath === '/instructions' ||
-    v1SubPath.startsWith('/instructions/') ||
     v1SubPath === '/persona' ||
     v1SubPath === '/mood' ||
     v1SubPath.startsWith('/mood/')

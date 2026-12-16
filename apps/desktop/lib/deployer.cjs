@@ -191,6 +191,62 @@ async function startLocal(opts = {}, onLog = () => {}) {
   return { ok: true, serverUrl, pairCode }
 }
 
+function isNuonuoProcess(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false
+  if (process.platform === 'win32') return true
+  try {
+    const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 2_000 }).trim()
+    return /nuonuo|cli\.mjs/i.test(cmd)
+  } catch {
+    return false
+  }
+}
+
+function buildDockerRunArgs({
+  port = 7420,
+  web = false,
+  dataDir = homeDir(),
+  image = DOCKER_IMAGE,
+  platform = process.platform,
+  uid = typeof process.getuid === 'function' ? process.getuid() : undefined,
+  gid = typeof process.getgid === 'function' ? process.getgid() : undefined,
+} = {}) {
+  const args = [
+    'run', '-d',
+    '--name', DOCKER_CONTAINER,
+    '--restart', 'unless-stopped',
+    '-p', `127.0.0.1:${port}:7420`,
+    '-v', `${dataDir}:/data`,
+    '-e', `NUONUO_WEB=${web ? '1' : '0'}`,
+    '-e', 'NUONUO_HOST=0.0.0.0',
+  ]
+  if (platform === 'linux' && typeof uid === 'number' && typeof gid === 'number') {
+    args.push('--user', `${uid}:${gid}`)
+  }
+  args.push(image)
+  return args
+}
+
+function issueDockerPairCode(dockerPath, container, serverUrl, runExec) {
+  const execArgs = ['exec', container, 'node', '/app/cli.mjs', 'pair', '--admin', '--no-qr', '--json', '--server', serverUrl]
+  const raw = runExec
+    ? runExec(dockerPath, execArgs)
+    : execFileSync(dockerPath, execArgs, { encoding: 'utf8', timeout: 10_000, windowsHide: true })
+  const text = String(raw || '').trim()
+  let data = {}
+  try {
+    // Tolerate any leading log lines before the final JSON payload.
+    const jsonLine = text.split(/\r?\n/).reverse().find(line => line.trim().startsWith('{')) ?? text
+    data = JSON.parse(jsonLine)
+  } catch {
+    throw new Error(`容器内签发配对码失败：无法解析输出（${text.slice(0, 120)}）`)
+  }
+  if (!data || typeof data.code !== 'string' || !data.code) {
+    throw new Error(data?.error?.message || '容器内签发配对码失败：未返回配对码')
+  }
+  return data.code
+}
+
 async function startDocker(opts = {}, onLog = () => {}) {
   const port = Number(opts.port) || 7420
   const web = Boolean(opts.web)
@@ -203,16 +259,7 @@ async function startDocker(opts = {}, onLog = () => {}) {
   // Stop & remove previous container with same name if present.
   await runStream(docker, ['rm', '-f', DOCKER_CONTAINER], {}, () => {})
 
-  const runArgs = [
-    'run', '-d',
-    '--name', DOCKER_CONTAINER,
-    '--restart', 'unless-stopped',
-    '-p', `${port}:7420`,
-    '-v', `${dataDir}:/data`,
-    '-e', `NUONUO_WEB=${web ? '1' : '0'}`,
-    '-e', 'NUONUO_HOST=0.0.0.0',
-    DOCKER_IMAGE,
-  ]
+  const runArgs = buildDockerRunArgs({ port, web, dataDir })
   const code = await runStream(docker, runArgs, {}, onLog)
   if (code !== 0) return { ok: false, error: `Docker 启动失败（退出码 ${code}）。如尚未拉取镜像，可先在仓库根目录运行 docker build -t ${DOCKER_IMAGE} .` }
 
@@ -220,20 +267,43 @@ async function startDocker(opts = {}, onLog = () => {}) {
   if (!(await waitForServer(serverUrl, 30_000))) {
     return { ok: false, error: `容器启动后未在 ${serverUrl} 响应` }
   }
-  const pairCode = await issueLocalPairCode(serverUrl)
+  const pairCode = issueDockerPairCode(docker, DOCKER_CONTAINER, serverUrl)
   onLog('Docker 服务已就绪，正在自动完成安全配对…')
   return { ok: true, serverUrl, pairCode }
 }
 
 function stopLocal() {
+  let stopped = false
   const lock = readLock()
-  if (!lock) return { ok: false }
-  try {
-    process.kill(lock.pid, 'SIGTERM')
-    return { ok: true }
-  } catch {
-    return { ok: false }
+  if (lock && isNuonuoProcess(lock.pid)) {
+    try {
+      process.kill(lock.pid, 'SIGTERM')
+      stopped = true
+    } catch { /* ignore */ }
   }
+  if (!stopped) {
+    const docker = findExecutable(['docker'], ['/usr/local/bin/docker', '/opt/homebrew/bin/docker', '/usr/bin/docker'])
+    if (docker) {
+      try {
+        const running = execFileSync(docker, ['inspect', '-f', '{{.State.Running}}', DOCKER_CONTAINER], { encoding: 'utf8', timeout: 3_000, windowsHide: true }).trim()
+        if (running === 'true') {
+          execFileSync(docker, ['stop', DOCKER_CONTAINER], { encoding: 'utf8', timeout: 10_000, windowsHide: true })
+          stopped = true
+        }
+      } catch { /* container not present */ }
+    }
+  }
+  return { ok: stopped }
 }
 
-module.exports = { detect, startLocal, startDocker, stopLocal, homeDir, readLock }
+module.exports = {
+  detect,
+  startLocal,
+  startDocker,
+  stopLocal,
+  homeDir,
+  readLock,
+  buildDockerRunArgs,
+  issueDockerPairCode,
+  isNuonuoProcess,
+}

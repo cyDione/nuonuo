@@ -34,6 +34,31 @@ export function rotateLocalAdminKey(home: string): string {
   return loadLocalAdminKey(home)
 }
 
+const PROXY_FORWARD_HEADERS = [
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-forwarded-port',
+  'forwarded',
+  'x-real-ip',
+  'cf-connecting-ip',
+] as const
+
+function hasProxyHeaders(c: Context): boolean {
+  return PROXY_FORWARD_HEADERS.some(h => Boolean(c.req.header(h)))
+}
+
+/**
+ * True when the immediate TCP peer is a loopback interface (or in socketless in-memory unit tests).
+ * Used to decide whether reverse-proxy headers (`X-Forwarded-*`) may be trusted at all.
+ */
+export function isSocketLoopback(c: Context): boolean {
+  const raw = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress
+  if (!raw) return true
+  const normalized = raw.replace(/^::ffff:/, '')
+  return isLoopback(normalized)
+}
+
 /**
  * Extracts peer IP from Node server incoming socket.
  * `X-Forwarded-For` is trusted ONLY when the immediate TCP peer is loopback (e.g., local Caddy/Nginx/Cloudflared)
@@ -42,31 +67,35 @@ export function rotateLocalAdminKey(home: string): string {
 export function clientIp(c: Context): string {
   const raw = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress
   const normalized = raw?.replace(/^::ffff:/, '')
-  if (!normalized || isLoopback(normalized)) {
+  if (isSocketLoopback(c)) {
     const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim()
     if (forwarded) return forwarded
   }
   return normalized || '127.0.0.1'
 }
 
+/**
+ * True ONLY for direct local-machine connections (loopback TCP peer with NO reverse-proxy forwarding headers).
+ * Requests arriving through a local reverse proxy (Caddy/Nginx/Cloudflared) carry forwarding headers and MUST
+ * return false so `x-nuonuo-local-admin` is never exposed to proxied remote traffic.
+ */
 export function isLoopbackSocket(c: Context): boolean {
-  const raw = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress
-  // In-memory Hono app.request() unit tests have no TCP socket; treat as loopback only when no x-forwarded-for is set.
-  if (!raw) return !c.req.header('x-forwarded-for')
-  const normalized = raw.replace(/^::ffff:/, '')
-  return isLoopback(normalized)
+  if (hasProxyHeaders(c)) return false
+  return isSocketLoopback(c)
 }
 
 /**
  * Checks whether `Origin` matches the server's own HTTP origin or configured Vite `devOrigins`.
  * Prevents cross-port `SameSite` origins (e.g. `http://127.0.0.1:3000` -> `http://127.0.0.1:7420`) from reading
  * or redeeming the `HttpOnly` `nuonuo_refresh` cookie.
+ * `X-Forwarded-Proto` / `X-Forwarded-Host` are honored ONLY when the immediate TCP peer is loopback.
  */
 export function isTrustedCookieOrigin(c: Context, config?: Pick<DaemonConfig, 'devOrigins'>): boolean {
   const origin = c.req.header('origin')
   if (!origin) return true
-  const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
-  const host = c.req.header('x-forwarded-host')?.split(',')[0]?.trim() || c.req.header('host')
+  const trustProxy = isSocketLoopback(c)
+  const proto = trustProxy ? c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase() : undefined
+  const host = (trustProxy ? c.req.header('x-forwarded-host')?.split(',')[0]?.trim() : undefined) || c.req.header('host')
   const selfOrigin = host
     ? `${proto || (c.req.url.startsWith('https://') ? 'https' : 'http')}://${host}`
     : new URL(c.req.url).origin
@@ -88,7 +117,7 @@ export function v1Cors(config?: Pick<DaemonConfig, 'devOrigins'>): MiddlewareHan
     const headers: Record<string, string> = {
       'access-control-allow-origin': credentialed && origin ? origin : '*',
       'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-      'access-control-allow-headers': `authorization, content-type, last-event-id, x-http-method-override, ${LOCAL_ADMIN_HEADER}, x-nuonuo-client`,
+      'access-control-allow-headers': 'authorization, content-type, last-event-id, x-http-method-override, x-nuonuo-client',
       'access-control-expose-headers': 'x-nuonuo-protocol',
       'access-control-max-age': '86400',
       ...(credentialed ? { 'access-control-allow-credentials': 'true', vary: 'Origin' } : {}),
@@ -178,12 +207,5 @@ export function requireAuth(
     }
     c.set('principal', principal)
     await next()
-  }
-}
-
-export function assertScope(c: Context<AuthEnv>, scope: Scope): void {
-  const principal = c.get('principal')
-  if (!principal || !hasScope(principal.scopes, scope)) {
-    throw new AuthError(403, 'forbidden', `当前设备没有「${scope}」权限`)
   }
 }

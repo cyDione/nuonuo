@@ -5,7 +5,7 @@
 import { createElement, memo } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { Message } from './api'
+import type { Message, Ticket } from './api'
 
 export const INITIAL_VISIBLE_MESSAGES = 80
 export const LOAD_MORE_STEP = 80
@@ -86,4 +86,30 @@ export function sliceMessageWindow<T>(
     startIndex,
     visible: items.slice(startIndex),
   }
+}
+
+export const DELIVERY_WAIT_MS = 60_000
+
+/**
+ * Checks whether any recently completed ticket in this conversation is still awaiting its delivery message.
+ * - Stopped / dropped tickets never produce a delivery bubble, so they are excluded immediately.
+ * - Returns `expiresAt` so the UI can schedule a single one-shot timer to stop polling once the 60s window closes,
+ *   even when `/messages` returns structurally identical data (avoiding an infinite 3.5s poll loop).
+ */
+export function computeAwaitingDelivery(
+  tickets: readonly Pick<Ticket, 'id' | 'ended'>[],
+  messages: readonly Pick<Message, 'ticketId' | 'meta'>[],
+  now = Date.now(),
+): { awaiting: boolean; expiresAt: number | null } {
+  let latestExpiry: number | null = null
+  for (const t of tickets) {
+    if (!t.ended || t.ended.outcome !== 'completed') continue
+    const expiry = t.ended.at + DELIVERY_WAIT_MS
+    if (now >= expiry) continue
+    const delivered = messages.some(m => (m.ticketId === t.id && m.meta?.result) || m.meta?.result?.ticketId === t.id)
+    if (!delivered) {
+      if (latestExpiry === null || expiry > latestExpiry) latestExpiry = expiry
+    }
+  }
+  return { awaiting: latestExpiry !== null, expiresAt: latestExpiry }
 }

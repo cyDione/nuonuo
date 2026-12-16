@@ -44,12 +44,11 @@ interface DesktopBridge {
   isDesktop: true
   platform: string
   setBadge?(n: number): void
-  on?(event: string, fn: (value: unknown) => void): void
+  on?(event: string, fn: (value: unknown) => void): (() => void) | void
   quick?(action: 'hide' | 'open', hash?: string): void
   prefs?: { get(): Promise<DesktopPrefs>; set(patch: Partial<Omit<DesktopPrefs, 'registered'>>): Promise<DesktopPrefs> }
   reveal?(path: string): Promise<string>
   pickFolder?(): Promise<string | undefined>
-  update?: { install(): Promise<string> }
   vault?: {
     list(): Promise<{ profiles: any[]; activeId: string | null; encryptionAvailable: boolean; backend?: 'safeStorage' | 'aes-256-gcm' }>
     save(profile: any, refreshToken?: string): Promise<void>
@@ -323,43 +322,13 @@ export function useDesktopChrome() {
     if (!desktop) return
     const root = document.documentElement
     root.classList.add('desktop', `desktop-${desktop.platform}`)
-    desktop.on?.('focus', v => root.classList.toggle('blurred', !v))
-    desktop.on?.('fullscreen', v => root.classList.toggle('fullscreen', Boolean(v)))
+    const offFocus = desktop.on?.('focus', v => root.classList.toggle('blurred', !v))
+    const offFullscreen = desktop.on?.('fullscreen', v => root.classList.toggle('fullscreen', Boolean(v)))
+    return () => {
+      offFocus?.()
+      offFullscreen?.()
+    }
   }, [])
-}
-
-// ── Pointer tilt ────────────────────────────────────────────────────────────
-const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches || matchMedia('(hover: none)').matches
-/** Leans a card toward the pointer (at most `max` degrees) and moves a soft light under it. Pair with the `tilt` class. */
-export function useTilt<T extends HTMLElement>(max = 3) {
-  const ref = useRef<T>(null)
-  useEffect(() => {
-    const el = ref.current
-    if (!el || still()) return
-    let frame = 0
-    const move = (e: PointerEvent) => {
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        const r = el.getBoundingClientRect()
-        const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height
-        el.dataset.hover = ''
-        el.style.setProperty('--mx', `${x * 100}%`)
-        el.style.setProperty('--my', `${y * 100}%`)
-        el.style.setProperty('--ry', `${(x - 0.5) * 2 * max}deg`)
-        el.style.setProperty('--rx', `${(0.5 - y) * 2 * max * 0.7}deg`)
-        el.style.setProperty('--ty', '-2px')
-      })
-    }
-    const leave = () => {
-      cancelAnimationFrame(frame)
-      delete el.dataset.hover
-      for (const k of ['--rx', '--ry', '--ty']) el.style.removeProperty(k)
-    }
-    el.addEventListener('pointermove', move)
-    el.addEventListener('pointerleave', leave)
-    return () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerleave', leave); cancelAnimationFrame(frame) }
-  }, [max])
-  return ref
 }
 
 /**

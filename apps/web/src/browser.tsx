@@ -10,6 +10,7 @@ import { ArrowUpRight, Globe, LoaderCircle, Lock, RotateCw, X } from 'lucide-rea
 import { useEffect, useRef, useState } from 'react'
 import {
   api,
+  safeExternalUrl,
   type BrowserHandoffResult,
   type BrowserInputAction,
   type BrowserInputResult,
@@ -19,31 +20,11 @@ import {
 } from './api'
 import { authedFetch } from './connection'
 import { tx } from './i18n'
+import { useIsDark } from './prefs'
 import { cx } from './ui'
 
 const VIEWPORT_W = 1280
 const VIEWPORT_H = 800
-
-const checkDark = () => {
-  if (typeof document === 'undefined') return false
-  const root = document.documentElement
-  if (root.dataset.theme === 'light') return false
-  if (root.dataset.theme === 'dark' || root.classList.contains('dark')) return true
-  return typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches
-}
-
-function useIsDark(): boolean {
-  const [dark, setDark] = useState(checkDark)
-  useEffect(() => {
-    const update = () => setDark(checkDark())
-    const mo = new MutationObserver(update)
-    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] })
-    const mq = matchMedia('(prefers-color-scheme: dark)')
-    mq.addEventListener('change', update)
-    return () => { mo.disconnect(); mq.removeEventListener('change', update) }
-  }, [])
-  return dark
-}
 
 export const domainOf = (u: string) => {
   if (!u || u === 'about:blank') return ''
@@ -633,7 +614,7 @@ export function BrowserTakeoverModal({
     requestCloudDesktop(computerId, false)
       .then(res => {
         if (cancelled) return
-        setDesktopStreamUrl(res.url ?? null)
+        setDesktopStreamUrl(safeExternalUrl(res.url))
         void qc.invalidateQueries({ queryKey: ['computers'] })
       })
       .catch(() => {

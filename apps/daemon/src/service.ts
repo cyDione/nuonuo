@@ -16,25 +16,41 @@ const legacyFiles = () => ({
 /** The data directory goes into the unit only when it is not a default one, so that a later move of the default is followed. */
 const customHome = (home: string) => ![defaultHome(), legacyHome()].some(d => resolve(d) === resolve(home))
 
-export function serviceFiles(entry: string, home: string) {
+const escapeXml = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+
+const quoteSystemdArg = (s: string) => {
+  const safe = s.replace(/[\r\n]/g, '')
+  if (!/[\s"'\\%;]/.test(safe)) return safe
+  return `"${safe.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`
+}
+
+const formatSystemdEnv = (key: string, value: string) => {
+  const clean = value.replace(/[\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')
+  return `Environment="${key}=${clean}"`
+}
+
+export function serviceFiles(entry: string, home: string, platform: NodeJS.Platform = process.platform) {
   const node = process.execPath
   const args = entry.endsWith('.ts') ? [node, '--import', 'tsx', entry, 'start', '--no-open'] : [node, entry, 'start', '--no-open']
-  if (process.platform === 'darwin') {
+  const pathVal = process.env.PATH ?? ''
+  if (platform === 'darwin') {
     const file = join(homedir(), 'Library/LaunchAgents', `${LABEL}.plist`)
+    const logPath = escapeXml(`${home}/logs/daemon.log`)
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>${LABEL}</string>
-  <key>ProgramArguments</key><array>${args.map(a => `<string>${a}</string>`).join('')}</array>
-  <key>EnvironmentVariables</key><dict>${customHome(home) ? `<key>NUONUO_HOME</key><string>${home}</string>` : ''}<key>PATH</key><string>${process.env.PATH}</string></dict>
+  <key>ProgramArguments</key><array>${args.map(a => `<string>${escapeXml(a)}</string>`).join('')}</array>
+  <key>EnvironmentVariables</key><dict>${customHome(home) ? `<key>NUONUO_HOME</key><string>${escapeXml(home)}</string>` : ''}<key>PATH</key><string>${escapeXml(pathVal)}</string></dict>
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>${home}/logs/daemon.log</string>
-  <key>StandardErrorPath</key><string>${home}/logs/daemon.log</string>
+  <key>StandardOutPath</key><string>${logPath}</string>
+  <key>StandardErrorPath</key><string>${logPath}</string>
 </dict></plist>
 `
     return { file, content: plist, enable: ['launchctl', ['load', '-w', file]] as const, disable: ['launchctl', ['unload', '-w', file]] as const }
   }
-  if (process.platform === 'linux') {
+  if (platform === 'linux') {
     const file = join(homedir(), '.config/systemd/user/nuonuo.service')
     const unit = `[Unit]
 Description=Nuonuo personal daemon
@@ -44,10 +60,10 @@ Conflicts=${LEGACY_UNIT}
 After=${LEGACY_UNIT}
 
 [Service]
-ExecStart=${args.map(a => (a.includes(' ') ? `"${a}"` : a)).join(' ')}
-${customHome(home) ? `Environment=NUONUO_HOME=${home}\n` : ''}# Tells the updater that systemd restarts this process after an update.
+ExecStart=${args.map(quoteSystemdArg).join(' ')}
+${customHome(home) ? `${formatSystemdEnv('NUONUO_HOME', home)}\n` : ''}# Tells the updater that systemd restarts this process after an update.
 Environment=NUONUO_SERVICE=1
-Environment=PATH=${process.env.PATH}
+${formatSystemdEnv('PATH', pathVal)}
 Restart=on-failure
 RestartSec=5
 # A shutdown that hangs must not stall a systemctl restart for the 90s default.
@@ -59,12 +75,13 @@ WantedBy=default.target
     return { file, content: unit, enable: ['systemctl', ['--user', 'enable', '--now', 'nuonuo.service']] as const,
       disable: ['systemctl', ['--user', 'disable', '--now', 'nuonuo.service']] as const }
   }
-  throw new Error(`不支持的平台：${process.platform}（目前支持 macOS 与 Linux）`)
+  throw new Error(`不支持的平台：${platform}（目前支持 macOS 与 Linux）`)
 }
 
 export function installService(entry: string, home: string, dryRun: boolean): string {
   const s = serviceFiles(entry, home)
   if (dryRun) return `${s.file}\n\n${s.content}`
+  mkdirSync(join(home, 'logs'), { recursive: true })
   mkdirSync(join(s.file, '..'), { recursive: true })
   writeFileSync(s.file, s.content)
   const legacy = legacyFiles()

@@ -9,7 +9,7 @@
  *   and refresh serialization (`navigator.locks`), fetch-based SSE (`fetchSSE`), blob-backed image loading,
  *   ephemeral single-path resource tickets, and native WebAuthn Passkey helpers.
  */
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { desktop } from './shell'
 
 export type AuthStatus = 'booting' | 'ready' | 'unauthenticated' | 'offline'
@@ -161,7 +161,7 @@ export function isHttpWebOrigin(): boolean {
   return location.protocol === 'http:' || location.protocol === 'https:'
 }
 
-function isSameOriginUrl(baseUrl: string): boolean {
+export function isSameOriginUrl(baseUrl: string): boolean {
   if (!isHttpWebOrigin()) return false
   if (!baseUrl) return true
   try {
@@ -197,8 +197,28 @@ let conn: ConnectionState = {
 }
 let accessExpiresAt = 0
 let lastRotatedAt = 0
+let connGeneration = 0
 
 const listeners = new Set<() => void>()
+const resetListeners = new Set<() => void>()
+
+/** Registers a callback fired whenever the active server changes or the session disconnects (e.g. `queryClient.clear()`). */
+export function onConnectionReset(fn: () => void): () => void {
+  resetListeners.add(fn)
+  return () => { resetListeners.delete(fn) }
+}
+
+function notifyConnectionReset(): void {
+  for (const fn of resetListeners) {
+    try { fn() } catch { /* ignore */ }
+  }
+}
+
+function bumpGeneration(clearCaches: boolean): number {
+  connGeneration++
+  if (clearCaches) notifyConnectionReset()
+  return connGeneration
+}
 function update(patch: Partial<ConnectionState>) {
   conn = { ...conn, ...patch }
   for (const l of listeners) l()
@@ -614,9 +634,12 @@ async function applyAuthBundle(baseUrl: string, bundle: AuthBundle, opts: { prof
   ensureNetworkListeners()
   resetRefreshRetry()
   const normalized = normalizeServerUrl(baseUrl)
+  const prevServerKey = conn.baseUrl || conn.activeProfileId ? canonicalServerKey(conn.baseUrl) : null
+  const nextServerKey = canonicalServerKey(normalized)
+  const prevProfileId = conn.activeProfileId
   const existing = opts.existingId
     ? conn.profiles.find(p => p.id === opts.existingId)
-    : conn.profiles.find(p => canonicalServerKey(p.baseUrl) === canonicalServerKey(normalized))
+    : conn.profiles.find(p => canonicalServerKey(p.baseUrl) === nextServerKey)
   const now = Date.now()
   const fallbackHost = typeof location !== 'undefined' && location.host ? location.host : 'localhost'
   const label = opts.profileName?.trim() || existing?.name || (normalized ? new URL(normalized).host : fallbackHost)
@@ -632,6 +655,9 @@ async function applyAuthBundle(baseUrl: string, bundle: AuthBundle, opts: { prof
     lastConnectedAt: now,
   }
   await saveProfileToStorage(profile, bundle.refreshToken)
+  if (prevServerKey !== null && (prevServerKey !== nextServerKey || (prevProfileId && prevProfileId !== profile.id))) {
+    notifyConnectionReset()
+  }
   const profiles = [profile, ...conn.profiles.filter(p => p.id !== profile.id)]
   accessExpiresAt = bundle.expiresAt
   lastRotatedAt = now
@@ -818,6 +844,8 @@ export async function registerPasskey(name: string): Promise<{ id: string; name:
 // ── Single-flight refresh & session lifecycle ────────────────────────────────
 
 let refreshing: Promise<string | null> | null = null
+let refreshingServerKey: string | null = null
+let refreshingGen = -1
 
 function canReuseLiveToken(serverKey: string, opts: RefreshOptions): boolean {
   if (conn.status !== 'ready' || !conn.accessToken) return false
@@ -836,12 +864,16 @@ function canReuseLiveToken(serverKey: string, opts: RefreshOptions): boolean {
 }
 
 export async function refreshSession(profileOverride?: ServerProfile, opts: RefreshOptions = {}): Promise<string | null> {
-  if (refreshing) return refreshing
   ensureSyncChannel()
   ensureNetworkListeners()
   const profile = profileOverride ?? conn.profiles.find(p => p.id === conn.activeProfileId)
   const baseUrl = profile ? profile.baseUrl : conn.baseUrl
   const serverKey = canonicalServerKey(baseUrl)
+  const myGen = connGeneration
+
+  if (refreshing && refreshingServerKey === serverKey && refreshingGen === myGen) {
+    return refreshing
+  }
 
   // Fast path before waiting on any lock: a peer tab already pushed a newer valid token.
   if (canReuseLiveToken(serverKey, opts)) {
@@ -854,11 +886,14 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
   const hadSession = conn.status === 'ready' || Boolean(conn.sessionId || conn.accessToken)
   const prevSessionId = conn.sessionId
 
-  const run = (async () => {
+  let run: Promise<string | null> | null = null
+  run = (async () => {
     const useCookie = isSameOriginUrl(baseUrl)
     const sharedStore = isSharedRefreshStore(baseUrl)
     try {
       return await withCrossTabRefreshLock(serverKey, async lockWaitMs => {
+        if (myGen !== connGeneration) return null
+
         // Re-check after acquiring the cross-tab lock: a peer may have broadcast a fresh token while we waited.
         if (canReuseLiveToken(serverKey, opts)) {
           resetRefreshRetry()
@@ -882,15 +917,18 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
               timeoutMs: PEER_LOCK_TIMEOUT_MS,
               ...(opts.staleToken ? { excludeToken: opts.staleToken } : {}),
             })
+            if (myGen !== connGeneration) return null
             if (peerToken) return peerToken
           }
         }
 
         // Read refresh token INSIDE the cross-tab lock (critical for Electron vault shared between win & quick).
         const storedRefresh = profile ? await getStoredRefreshToken(profile.id) : undefined
+        if (myGen !== connGeneration) return null
         if (!storedRefresh && !useCookie) {
           resetRefreshRetry()
           update({ status: 'unauthenticated', accessToken: '', error: null, networkError: null })
+          notifyConnectionReset()
           return null
         }
 
@@ -900,6 +938,7 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ ...(storedRefresh ? { refreshToken: storedRefresh } : {}), cookie: useCookie }),
         })
+        if (myGen !== connGeneration) return null
         if (res.status === 401 || res.status === 403) {
           // On non-secure origins without navigator.locks, a peer may have just rotated; check peers once before logging out.
           if (!hasWebLocks() && sharedStore && hasBroadcastChannel()) {
@@ -907,21 +946,25 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
               timeoutMs: PEER_LOCK_TIMEOUT_MS,
               ...(opts.staleToken ? { excludeToken: opts.staleToken } : {}),
             })
+            if (myGen !== connGeneration) return null
             if (peerToken) return peerToken
           }
           clearProactiveRefresh()
           resetRefreshRetry()
           accessExpiresAt = 0
           const data = await res.json().catch(() => ({}))
+          if (myGen !== connGeneration) return null
           const message = data?.error?.message ?? null
           if (sharedStore) clearSyncMeta(serverKey)
           update({ status: 'unauthenticated', accessToken: '', deviceId: null, sessionId: null, scopes: [], error: message, networkError: null })
+          notifyConnectionReset()
           if (hadSession && sharedStore) broadcastAuthLogout(baseUrl, prevSessionId, message)
           await notifyDesktopActive(null, '')
           return null
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const bundle = (await res.json()) as AuthBundle
+        if (myGen !== connGeneration) return null
         await applyAuthBundle(baseUrl, bundle, { existingId: profile?.id })
         // Briefly hold the cross-tab lock after posting `auth-sync` so queued peer tabs receive the BroadcastChannel message before entering.
         if (sharedStore && hasBroadcastChannel() && hasWebLocks()) {
@@ -930,6 +973,7 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
         return bundle.accessToken
       })
     } catch (error) {
+      if (myGen !== connGeneration) return null
       const message = (error as Error)?.message || 'Network error'
       if (hadSession || conn.status === 'ready') {
         // Sleep/wake draft-preserving self-healing: keep `status: 'ready'` so `<Shell>` and Composer drafts stay mounted.
@@ -942,11 +986,17 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
       }
       return null
     } finally {
-      refreshing = null
+      if (refreshing === run) {
+        refreshing = null
+        refreshingServerKey = null
+        refreshingGen = -1
+      }
     }
   })()
   refreshing = run
-  return run
+  refreshingServerKey = serverKey
+  refreshingGen = myGen
+  return run!
 }
 
 let booted = false
@@ -1001,6 +1051,7 @@ export async function bootstrapConnection(): Promise<void> {
 export async function switchProfile(profileId: string): Promise<void> {
   const target = conn.profiles.find(p => p.id === profileId)
   if (!target) return
+  bumpGeneration(true)
   if (desktop?.vault) await desktop.vault.setActive(profileId)
   else try { localStorage.setItem(ACTIVE_KEY, profileId) } catch { /* ignore */ }
   clearProactiveRefresh()
@@ -1016,26 +1067,29 @@ export async function switchProfile(profileId: string): Promise<void> {
 }
 
 export async function disconnectCurrent(revokeRemote = true): Promise<void> {
+  bumpGeneration(true)
   clearProactiveRefresh()
   resetRefreshRetry()
   const prevBaseUrl = conn.baseUrl
   const prevSessionId = conn.sessionId
+  const prevAccessToken = conn.accessToken
+  const prevProfileId = conn.activeProfileId
   const prevShared = isSharedRefreshStore(prevBaseUrl)
-  if (revokeRemote && conn.accessToken) {
+  if (revokeRemote && prevAccessToken) {
     const useCookie = isSameOriginUrl(prevBaseUrl)
-    await fetch(apiUrl('/auth/logout'), {
+    await fetch(apiUrl('/auth/logout', prevBaseUrl), {
       method: 'POST',
       credentials: useCookie ? 'include' : 'omit',
-      headers: { authorization: `Bearer ${conn.accessToken}` },
+      headers: { authorization: `Bearer ${prevAccessToken}` },
     }).catch(() => {})
   }
-  if (conn.activeProfileId) {
-    await removeProfileFromStorage(conn.activeProfileId)
+  if (prevProfileId) {
+    await removeProfileFromStorage(prevProfileId)
   }
   if (prevShared) clearSyncMeta(canonicalServerKey(prevBaseUrl))
   accessExpiresAt = 0
   lastRotatedAt = 0
-  const remaining = conn.profiles.filter(p => p.id !== conn.activeProfileId)
+  const remaining = conn.profiles.filter(p => p.id !== prevProfileId)
   update({
     status: 'unauthenticated',
     profiles: remaining,
@@ -1066,6 +1120,8 @@ export async function removeSavedProfile(profileId: string): Promise<void> {
 }
 
 export function openConnectionCenter(): void {
+  bumpGeneration(false)
+  clearProactiveRefresh()
   resetRefreshRetry()
   update({ status: 'unauthenticated', error: null, networkError: null })
 }
@@ -1073,6 +1129,7 @@ export function openConnectionCenter(): void {
 // ── Authenticated fetch, SSE, blobs & ephemeral resource tickets ─────────────
 
 export async function authedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const reqGen = connGeneration
   const url = apiUrl(path)
   const run = (token: string) => {
     const headers = new Headers(init.headers)
@@ -1081,22 +1138,22 @@ export async function authedFetch(path: string, init: RequestInit = {}): Promise
   }
   const tokenUsed = conn.accessToken
   let res = await run(tokenUsed)
-  if (res.status === 401 && !init.signal?.aborted) {
+  if (res.status === 401 && !init.signal?.aborted && reqGen === connGeneration) {
     // If another tab synced a fresher token while our request was in flight, retry with it immediately without refreshing.
     let nextToken: string | null =
       conn.status === 'ready' && conn.accessToken && conn.accessToken !== tokenUsed
         ? conn.accessToken
         : await refreshSession(undefined, { staleToken: tokenUsed })
-    if (nextToken && !init.signal?.aborted) {
+    if (nextToken && !init.signal?.aborted && reqGen === connGeneration) {
       const retryToken = nextToken
       res = await run(retryToken)
       // Safety net: if a peer still rotated mid-retry, adopt/refresh once more so transient 401 never drops a UI refetch.
-      if (res.status === 401 && !init.signal?.aborted) {
+      if (res.status === 401 && !init.signal?.aborted && reqGen === connGeneration) {
         nextToken =
           conn.status === 'ready' && conn.accessToken && conn.accessToken !== retryToken
             ? conn.accessToken
             : await refreshSession(undefined, { staleToken: retryToken })
-        if (nextToken && nextToken !== retryToken && !init.signal?.aborted) {
+        if (nextToken && nextToken !== retryToken && !init.signal?.aborted && reqGen === connGeneration) {
           res = await run(nextToken)
         }
       }
@@ -1121,31 +1178,40 @@ export async function signedResourceUrl(v1Path: string, opts: { download?: boole
   return `${apiUrl(cleanPath)}${sep}ticket=${encodeURIComponent(ticket)}${dl}`
 }
 
-/** Fetches a protected image/media path with Bearer auth and returns a managed `blob:` URL. */
+/** Fetches a protected image/media path with Bearer auth and returns a managed `blob:` URL without flickering between updates. */
 export function useAuthedBlobUrl(v1Path: string | null | undefined): { url: string | null; error: boolean } {
   const [state, setState] = useState<{ url: string | null; error: boolean }>({ url: null, error: false })
+  const urlRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!v1Path) { setState({ url: null, error: false }); return }
-    let revoked = false
-    let objectUrl: string | null = null
+    if (!v1Path) {
+      if (urlRef.current) { URL.revokeObjectURL(urlRef.current); urlRef.current = null }
+      setState({ url: null, error: false })
+      return
+    }
+    let cancelled = false
     const ctrl = new AbortController()
     void authedFetch(v1Path, { signal: ctrl.signal })
       .then(async res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const blob = await res.blob()
-        if (revoked) return
-        objectUrl = URL.createObjectURL(blob)
-        setState({ url: objectUrl, error: false })
+        if (cancelled) return
+        const nextUrl = URL.createObjectURL(blob)
+        const prevUrl = urlRef.current
+        urlRef.current = nextUrl
+        setState({ url: nextUrl, error: false })
+        if (prevUrl) URL.revokeObjectURL(prevUrl)
       })
       .catch(() => {
-        if (!revoked) setState({ url: null, error: true })
+        if (!cancelled) setState(prev => ({ url: prev.url, error: true }))
       })
     return () => {
-      revoked = true
+      cancelled = true
       ctrl.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
   }, [v1Path])
+  useEffect(() => () => {
+    if (urlRef.current) { URL.revokeObjectURL(urlRef.current); urlRef.current = null }
+  }, [])
   return state
 }
 
@@ -1199,5 +1265,6 @@ export async function streamAuthedSSE(
     }
   } finally {
     signal.removeEventListener('abort', onAbort)
+    void reader.cancel().catch(() => {})
   }
 }

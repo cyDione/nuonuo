@@ -4,13 +4,13 @@
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check as CheckIcon, Copy, Download, Fingerprint, KeyRound, LogOut, QrCode, RefreshCw, Server, Trash2 } from 'lucide-react'
+import QRCode from 'qrcode'
 import { useEffect, useRef, useState } from 'react'
 import { api, type AccessStatus, type Check, type Health, type UpdatePrefs, type UpdateStatus } from '../api'
 import { disconnectCurrent, isPasskeyBrowserSupported, openConnectionCenter, registerPasskey, useConnection } from '../connection'
 import { BRAND, Mascot } from '../persona'
 import { Btn, Choice, Foot, NumberInput, Page, Row, Section, TextInput, Toggle } from './kit'
 import { tx } from '../i18n'
-import { desktop } from '../shell'
 
 const REPO = 'https://github.com/cyDione/nuonuo'
 const uptime = (ms: number) => { const m = Math.round(ms / 60_000); return m < 60 ? tx('{0} 分钟', m) : m < 1440 ? tx('{0} 小时', Math.floor(m / 60)) : tx('{0} 天', Math.floor(m / 1440)) }
@@ -49,16 +49,25 @@ function AuthSecuritySection() {
 
   const [pairAdmin, setPairAdmin] = useState(true)
   const [pairName, setPairName] = useState('')
-  const [pairResult, setPairResult] = useState<{ code: string; uri: string; qrSvg: string; expiresAt: number } | null>(null)
+  const [pairResult, setPairResult] = useState<{ code: string; uri: string; expiresAt: number } | null>(null)
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
   const [copiedUri, setCopiedUri] = useState(false)
   const makePair = useMutation({
-    mutationFn: () => api.post<{ code: string; uri: string; qrSvg: string; expiresAt: number }>('/auth/pair/codes', {
+    mutationFn: () => api.post<{ code: string; uri: string; expiresAt: number }>('/auth/pair/codes', {
       admin: pairAdmin,
       ...(!pairAdmin ? { scopes: ['chat', 'notices', 'approvals'] } : {}),
       ...(pairName.trim() ? { name: pairName.trim() } : {}),
     }),
     onSuccess: data => setPairResult(data),
   })
+  useEffect(() => {
+    if (!pairResult?.uri) { setQrDataUrl(null); return }
+    let cancelled = false
+    void QRCode.toDataURL(pairResult.uri, { width: 220, margin: 1 })
+      .then(url => { if (!cancelled) setQrDataUrl(url) })
+      .catch(() => { if (!cancelled) setQrDataUrl(null) })
+    return () => { cancelled = true }
+  }, [pairResult?.uri])
 
   const [pw, setPw] = useState('')
   const [curPw, setCurPw] = useState('')
@@ -68,8 +77,8 @@ function AuthSecuritySection() {
     onSuccess: () => { setPw(''); setCurPw(''); setPwMsg(tx('密码已保存')); void qc.invalidateQueries({ queryKey: ['auth-status'] }) },
   })
   const clearPw = useMutation({
-    mutationFn: () => api.del('/auth/password'),
-    onSuccess: () => { setPwMsg(tx('已关闭密码登录')); void qc.invalidateQueries({ queryKey: ['auth-status'] }) },
+    mutationFn: () => api.del('/auth/password', { currentPassword: curPw }),
+    onSuccess: () => { setCurPw(''); setPwMsg(tx('已关闭密码登录')); void qc.invalidateQueries({ queryKey: ['auth-status'] }) },
   })
 
   const [pkName, setPkName] = useState('')
@@ -105,7 +114,11 @@ function AuthSecuritySection() {
         <Btn tone="ink" onClick={() => makePair.mutate()} disabled={makePair.isPending}><QrCode size={13} />{tx('生成配对码')}</Btn>
       </Row>
       {pairResult && <div className="flex flex-col items-center gap-3 px-4 py-4 sm:flex-row sm:items-start">
-        <div className="shrink-0 overflow-hidden rounded-2xl border border-line bg-white p-2" dangerouslySetInnerHTML={{ __html: pairResult.qrSvg }} />
+        <div className="shrink-0 overflow-hidden rounded-2xl border border-line bg-white p-2">
+          {qrDataUrl
+            ? <img src={qrDataUrl} alt={tx('配对二维码')} className="block size-[204px]" />
+            : <div className="flex size-[204px] items-center justify-center text-xs text-faint">…</div>}
+        </div>
         <div className="min-w-0 flex-1 space-y-2 text-center sm:text-left">
           <div className="font-mono text-2xl font-bold tracking-[0.18em]">{pairResult.code}</div>
           <p className="font-mono text-[11px] break-all text-muted">{pairResult.uri}</p>
@@ -118,7 +131,7 @@ function AuthSecuritySection() {
       </div>}
     </Section>
 
-    <Section title={tx('密码与 Passkey 登录')} foot={savePw.error ? <span className="text-danger">{(savePw.error as Error).message}</span> : pkErr ? <span className="text-danger">{pkErr}</span> : pwMsg ?? undefined}>
+    <Section title={tx('密码与 Passkey 登录')} foot={(savePw.error || clearPw.error) ? <span className="text-danger">{((savePw.error ?? clearPw.error) as Error).message}</span> : pkErr ? <span className="text-danger">{pkErr}</span> : pwMsg ?? undefined}>
       <div className="space-y-2.5 px-4 py-3">
         <div className="min-w-0">
           <div className="text-[13px] font-medium text-fg">{tx('Owner 登录密码')}</div>
@@ -131,7 +144,7 @@ function AuthSecuritySection() {
           {status?.hasPassword && <TextInput id="nuonuo-current-password" name="current-password" autoComplete="current-password" type="password" value={curPw} onChange={e => setCurPw(e.target.value)} placeholder={tx('当前密码')} className="w-40" />}
           <TextInput id="nuonuo-new-password" name="new-password" autoComplete="new-password" type="password" value={pw} onChange={e => setPw(e.target.value)} placeholder={tx('新密码（≥8位）')} className="w-44" />
           <Btn type="submit" tone="ink" disabled={pw.length < 8 || savePw.isPending}><KeyRound size={13} />{tx('保存')}</Btn>
-          {status?.hasPassword && <Btn type="button" onClick={() => clearPw.mutate()} disabled={clearPw.isPending}>{tx('关闭')}</Btn>}
+          {status?.hasPassword && <Btn type="button" onClick={() => clearPw.mutate()} disabled={!curPw || clearPw.isPending}>{tx('关闭')}</Btn>}
         </form>
       </div>
       <Row label="Passkey" sub={isPasskeyBrowserSupported() ? tx('使用指纹、面容或安全密钥无密码登录（需 HTTPS 或 localhost）') : tx('当前来源不支持 WebAuthn Passkey')}>
@@ -157,33 +170,18 @@ function Updates() {
   const qc = useQueryClient()
   const [updating, setUpdating] = useState<{ from: string; target: string } | null>(null)
   const [lost, setLost] = useState(false)
-  // Desktop app: 立即更新 downloads in the background, then installs through the app (which quits and comes back).
-  const [wantInstall, setWantInstall] = useState(false)
-  const [installError, setInstallError] = useState<string | null>(null)
   const status = useQuery({ queryKey: ['update'], queryFn: () => api.get<UpdateStatus>('/update'), retry: false,
-    refetchInterval: q => (updating || q.state.data?.download?.state === 'downloading' ? 1500 : false) })
+    refetchInterval: () => (updating ? 1500 : false) })
   const check = useMutation({ mutationFn: () => api.post<UpdateStatus>('/update/check'), onSuccess: data => qc.setQueryData(['update'], data) })
   const setPrefs = useMutation({ mutationFn: (patch: Partial<UpdatePrefs>) => api.put<UpdateStatus>('/update/settings', patch), onSuccess: data => qc.setQueryData(['update'], data) })
   const start = useMutation({
     mutationFn: () => api.post<UpdateStatus>('/update'),
     onSuccess: data => {
       qc.setQueryData(['update'], data)
-      if (data.install === 'desktop') { setWantInstall(true); return }
       setLost(false); setUpdating({ from: data.current, target: data.run?.target ?? '' })
     },
   })
   const s = status.data
-  const installApp = async () => {
-    setInstallError(null)
-    const result = await desktop?.update?.install().catch((error: Error) => error.message)
-    if (result && result !== 'ok') setInstallError(result)
-  }
-  const dl = s?.install === 'desktop' && s.available ? s.download : null
-  useEffect(() => {
-    if (!wantInstall || !dl || dl.state === 'downloading') return
-    setWantInstall(false)
-    if (dl.state === 'ready') void installApp()
-  }, [wantInstall, dl?.state])
   // The service restarts mid-update: requests fail for a moment, then the new version answers.
   const reloaded = useRef(false)
   useEffect(() => {
@@ -201,10 +199,7 @@ function Updates() {
   if (!s) return null
   const running = Boolean(updating) || s.run?.state === 'running'
   const stuck = running && slow && Boolean(updating)
-  const pct = dl?.size ? Math.min(99, Math.floor(dl.received / dl.size * 100)) : 0
-  const state = dl?.state === 'downloading' ? tx('正在下载 {0}… {1}%', dl.tag, pct)
-    : dl?.state === 'ready' ? (s.prefs?.install ? tx('{0} 已下载好，退出时自动安装', dl.tag) : tx('{0} 已下载好', dl.tag))
-    : running ? (stuck ? (lost ? tx('服务没有回来：在终端运行 nuonuo start 看看') : tx('装好了，但服务没有重启：请手动重启')) : lost ? tx('正在重启服务…') : tx('正在安装 {0}…', updating?.target || s.run?.target))
+  const state = running ? (stuck ? (lost ? tx('服务没有回来：在终端运行 nuonuo start 看看') : tx('装好了，但服务没有重启：请手动重启')) : lost ? tx('正在重启服务…') : tx('正在安装 {0}…', updating?.target || s.run?.target))
     : s.checkError ? tx('检查失败') : s.available ? tx('{0} 可以更新了', s.latest?.tag) : s.latest ? tx('已是最新') : tx('还没检查过')
   const prefs = s.prefs
   return <>
@@ -214,21 +209,17 @@ function Updates() {
         <div className="text-[17px] font-semibold">nuonuo</div>
         <div className="mt-0.5 flex flex-wrap gap-x-1.5 text-xs text-muted">
           <span>v{s.current.replace(/^v/, '')}</span>·<span className={s.available ? 'text-accent' : s.checkError ? 'text-danger' : ''}>{state}</span>·
-          <a href={REPO} target="_blank" rel="noreferrer" className="hover:text-fg">GitHub</a>·
-          <a href={s.latest?.url ?? `${REPO}/releases`} target="_blank" rel="noreferrer" className="hover:text-fg">{tx('更新日志')}</a>·<span>{tx('MIT 开源')}</span>
+          <a href={REPO} target="_blank" rel="noopener noreferrer" className="hover:text-fg">GitHub</a>·
+          <a href={s.latest?.url ?? `${REPO}/releases`} target="_blank" rel="noopener noreferrer" className="hover:text-fg">{tx('更新日志')}</a>·<span>{tx('MIT 开源')}</span>
         </div>
       </div>
-      {dl?.state === 'ready' && desktop?.update
-        ? <Btn tone="ink" onClick={() => void installApp()}><Download size={13} />{tx('重启并更新')}</Btn>
-        : s.available && s.canUpdate
-        ? <Btn tone="ink" onClick={() => start.mutate()} disabled={start.isPending || running || dl?.state === 'downloading'}><Download size={13} />{tx('立即更新')}</Btn>
+      {s.available && s.canUpdate
+        ? <Btn tone="ink" onClick={() => start.mutate()} disabled={start.isPending || running}><Download size={13} />{tx('立即更新')}</Btn>
         : <Btn onClick={() => check.mutate()} disabled={check.isPending || running}><RefreshCw size={13} className={check.isPending ? 'animate-spin' : ''} />{tx('检查更新')}</Btn>}
     </div>
-    {(s.checkError || start.error || installError || dl?.state === 'failed' || s.run?.state === 'failed' || (s.available && !s.canUpdate)) && <Foot>
+    {(s.checkError || start.error || s.run?.state === 'failed' || (s.available && !s.canUpdate)) && <Foot>
       {s.checkError && <span className="block text-danger">{tx('检查失败：{0}', s.checkError)}</span>}
       {start.error && <span className="block text-danger">{(start.error as Error).message}</span>}
-      {installError && <span className="block text-danger">{tx('没能自动安装：{0}', installError)}</span>}
-      {dl?.state === 'failed' && <span className="block text-danger">{tx('下载失败：{0}', dl.error)}</span>}
       {s.run?.state === 'failed' && !running && <span className="block text-danger">{tx('更新失败：{0}', s.run.error)}</span>}
       {s.available && !s.canUpdate && <span className="block">{s.hint}</span>}
     </Foot>}
@@ -238,7 +229,7 @@ function Updates() {
       <Row label={tx('更新渠道')} sub={prefs.channel === 'beta' ? tx('测试版更早拿到新东西，也可能不太稳') : undefined}>
         <Choice label={tx('更新渠道')} value={prefs.channel} onChange={channel => setPrefs.mutate({ channel })} options={[{ id: 'stable', label: tx('正式版') }, { id: 'beta', label: tx('测试版') }]} />
       </Row>
-      {s.canUpdate && <Row label={tx('自动下载并安装')} sub={s.install === 'desktop' ? tx('在后台下载好，退出应用时装上') : tx('找到新版就装好，服务自己重启')}><Toggle label={tx('自动下载并安装')} checked={prefs.install} disabled={!prefs.auto} onChange={install => setPrefs.mutate({ install })} /></Row>}
+      {s.canUpdate && <Row label={tx('自动下载并安装')} sub={tx('找到新版就装好，服务自己重启')}><Toggle label={tx('自动下载并安装')} checked={prefs.install} disabled={!prefs.auto} onChange={install => setPrefs.mutate({ install })} /></Row>}
     </Section>}
   </>
 }

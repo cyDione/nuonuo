@@ -1,9 +1,13 @@
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 // @ts-expect-error CommonJS module
 import { createVault } from './vault.cjs'
+// @ts-expect-error CommonJS module
+import { isSafeExternalUrl, isSafeRevealDir } from './security.cjs'
+// @ts-expect-error CommonJS module
+import { buildDockerRunArgs, issueDockerPairCode } from './deployer.cjs'
 
 describe('desktop encrypted vault', () => {
   it('encrypts refresh tokens on disk when safeStorage is available and supports multi-profile management', () => {
@@ -100,5 +104,77 @@ describe('desktop encrypted vault', () => {
     expect(mainSource).toContain("app.commandLine.appendSwitch('use-mock-keychain')")
     expect(mainSource).toContain("process.env.NUONUO_MAC_KEYCHAIN === '1'")
     expect(mainSource).not.toContain('createVault(vaultFile(), safeStorage)')
+  })
+
+  it('falls back to AES-256-GCM on Linux when Electron safeStorage reports basic_text backend', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nuonuo-vault-linux-basic-'))
+    const file = join(dir, 'vault.json')
+    const linuxBasicSafeStorage = {
+      isEncryptionAvailable: () => true,
+      getSelectedStorageBackend: () => 'basic_text',
+      encryptString: () => { throw new Error('must not use basic_text safeStorage') },
+      decryptString: () => { throw new Error('must not use basic_text safeStorage') },
+    }
+    const vault = createVault(file, linuxBasicSafeStorage)
+    expect(vault.list().backend).toBe('aes-256-gcm')
+    vault.save({ id: 'srv_linux', name: 'Linux', baseUrl: 'http://127.0.0.1:7420', createdAt: 1 }, 'nnr_linux_token')
+    expect(readFileSync(file, 'utf8')).toContain('"enc": "aes-256-gcm"')
+    expect(vault.getRefreshToken('srv_linux')).toBe('nnr_linux_token')
+  })
+})
+
+describe('desktop security & deployer hardening', () => {
+  it('allows only http/https/mailto in isSafeExternalUrl and rejects files/.app bundles in isSafeRevealDir', () => {
+    expect(isSafeExternalUrl('https://nuonuo.ai/docs')).toBe(true)
+    expect(isSafeExternalUrl('http://127.0.0.1:7420')).toBe(true)
+    expect(isSafeExternalUrl('mailto:hi@example.com')).toBe(true)
+    expect(isSafeExternalUrl('file:///etc/passwd')).toBe(false)
+    expect(isSafeExternalUrl('javascript:alert(1)')).toBe(false)
+    expect(isSafeExternalUrl('smb://evil.local/share')).toBe(false)
+    expect(isSafeExternalUrl('data:text/html,<h1>x</h1>')).toBe(false)
+
+    const dir = mkdtempSync(join(tmpdir(), 'nuonuo-reveal-'))
+    const normalDir = join(dir, 'workspace')
+    const appBundle = join(dir, 'Evil.app')
+    const regularFile = join(dir, 'script.sh')
+    mkdirSync(normalDir)
+    mkdirSync(appBundle)
+    writeFileSync(regularFile, '#!/bin/sh\n')
+
+    expect(isSafeRevealDir(normalDir)).toBe(true)
+    expect(isSafeRevealDir(appBundle)).toBe(false)
+    expect(isSafeRevealDir(regularFile)).toBe(false)
+    expect(isSafeRevealDir('relative/path')).toBe(false)
+    expect(isSafeRevealDir(join(dir, 'missing'))).toBe(false)
+  })
+
+  it('binds Docker deployment to 127.0.0.1, passes --user on Linux, and mints pair code via docker exec', () => {
+    const linuxArgs = buildDockerRunArgs({ port: 7420, web: true, dataDir: '/home/u/.nuonuo', platform: 'linux', uid: 1000, gid: 1000 })
+    expect(linuxArgs).toContain('127.0.0.1:7420:7420')
+    expect(linuxArgs).not.toContain('7420:7420')
+    expect(linuxArgs).toContain('--user')
+    expect(linuxArgs).toContain('1000:1000')
+
+    const macArgs = buildDockerRunArgs({ port: 8000, web: false, dataDir: '/Users/u/.nuonuo', platform: 'darwin', uid: 501, gid: 20 })
+    expect(macArgs).toContain('127.0.0.1:8000:7420')
+    expect(macArgs).not.toContain('--user')
+
+    let capturedArgs: string[] = []
+    const code = issueDockerPairCode('/usr/bin/docker', 'nuonuo-server', 'http://127.0.0.1:7420', (_bin: string, args: string[]) => {
+      capturedArgs = args
+      return JSON.stringify({ code: 'ABCD-1234', uri: 'nuonuo://pair?server=http%3A%2F%2F127.0.0.1%3A7420&code=ABCD-1234' })
+    })
+    expect(code).toBe('ABCD-1234')
+    expect(capturedArgs).toEqual(['exec', 'nuonuo-server', 'node', '/app/cli.mjs', 'pair', '--admin', '--no-qr', '--json', '--server', 'http://127.0.0.1:7420'])
+  })
+
+  it('enforces quick-window will-navigate and removes disable-library-validation from macOS entitlements', () => {
+    const mainSource = readFileSync(join(__dirname, '..', 'main.cjs'), 'utf8')
+    expect(mainSource).toContain("quick.webContents.on('will-navigate'")
+    expect(mainSource).toContain('safeOpenExternal(url)')
+    expect(mainSource).toContain('isSafeRevealDir(target)')
+
+    const entitlements = readFileSync(join(__dirname, '..', 'signing', 'entitlements.mac.plist'), 'utf8')
+    expect(entitlements).not.toContain('com.apple.security.cs.disable-library-validation')
   })
 })

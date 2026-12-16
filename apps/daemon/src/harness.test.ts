@@ -92,6 +92,34 @@ describe('harness guardrails', () => {
       }
       expect(mismatches).toEqual([])
     })
+
+    it('keeps apps/web/src/i18n.en.ts free of unreferenced orphan keys', () => {
+      // Dynamic backend strings rendered via `tx(variable)` in icons.tsx / mood.tsx / onboarding.tsx / Providers.tsx.
+      const dynamicBackendKeys = new Set([
+        '自己的网关',
+        '没有可以留空',
+        'OpenAI 兼容',
+        '飞书',
+        '企业微信',
+        '钉钉',
+        '刚被凶过或一直被敷衍，耐心见底：回答简短、就事论事。',
+        '之前的不愉快还没过去：礼貌但保持距离，不主动热络。',
+        '你又急又要把事办成：先一句话说中卡点，再直接给办法。',
+        '你主要是想说说：先回应感受，不急着给建议。',
+        '你要把事办成：直接给结论和步骤，不寒暄。',
+        '心情好，也信得过你：会开玩笑，看到你逻辑有漏洞会直接说。',
+        '心境平稳：客观、真诚、平等地聊。',
+      ])
+      const txRe = /\btx\(\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`$\\])*`)/g
+      const used = new Set<string>()
+      for (const file of walkSourceFiles(WEB_SRC)) {
+        const src = readFileSync(file, 'utf8')
+        let m: RegExpExecArray | null
+        while ((m = txRe.exec(src))) used.add(unquoteJsString(m[1]!))
+      }
+      const orphans = [...en.keys()].filter(k => !used.has(k) && !dynamicBackendKeys.has(k))
+      expect(orphans).toEqual([])
+    })
   })
 
   describe('monorepo dependency direction', () => {

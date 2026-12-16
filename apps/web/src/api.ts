@@ -26,7 +26,22 @@ export const api = {
   post: <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {}),
   patch: <T>(path: string, body: unknown) => request<T>('PATCH', path, body),
   put: <T>(path: string, body: unknown) => request<T>('PUT', path, body),
-  del: <T = void>(path: string) => request<T>('DELETE', path),
+  del: <T = void>(path: string, body?: unknown) => request<T>('DELETE', path, body),
+}
+
+/** Validates an external URL against an explicit protocol allowlist (`https:`, `http:`, optional `mailto:`). */
+export function safeExternalUrl(raw: string | null | undefined, opts: { allowMailto?: boolean } = {}): string | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.toString()
+    if (opts.allowMailto && parsed.protocol === 'mailto:') return parsed.toString()
+    return null
+  } catch {
+    return null
+  }
 }
 
 /** A file the owner attached (+ 添加文件, dropped or pasted into the chat). */
@@ -61,11 +76,9 @@ export interface Message { id: string; conversationId: string; role: 'user' | 'a
 export interface UsageRow { role: RoleId; providerId: string; model: string; calls: number; failures: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; reasoningTokens: number; costUsd: number | null }
 export interface Check { id: string; label: string; status: 'ok' | 'warn' | 'error'; detail: string; fix?: string }
 export interface Release { tag: string; version: string; url: string; notes: string; publishedAt: string | null; hasPackage: boolean }
-export interface UpdateStatus { current: string; install: 'package' | 'source' | 'desktop' | 'other'; canUpdate: boolean; checkedAt: number | null; latest: Release | null
+export interface UpdateStatus { current: string; install: 'package' | 'source' | 'other'; canUpdate: boolean; checkedAt: number | null; latest: Release | null
   available: boolean; checkError: string | null; hint: string
-  run: { state: 'running' | 'installed' | 'failed'; target: string; startedAt: number; log: string; error?: string } | null; prefs?: UpdatePrefs
-  /** Desktop app: the new version the service downloaded (installed by the app). */
-  download?: { state: 'downloading' | 'ready' | 'failed'; tag: string; version: string; received: number; size: number; error?: string } | null }
+  run: { state: 'running' | 'installed' | 'failed'; target: string; startedAt: number; log: string; error?: string } | null; prefs?: UpdatePrefs }
 export interface AccessStatus {
   running: { host: string; port: number; web: boolean }
   saved: { host: string; port: number; web: boolean }
@@ -129,7 +142,6 @@ export interface Artifact { id: string; ticketId: string; path: string; name: st
 export interface ActivityEvent { id: string; source: string; actor: string; human: boolean; at: number; text: string; url: string | null; conversationId: string | null; thread: string
   proactive: { act: boolean; reason: string; mode: string; title?: string; goal?: string } | null; feedback: { useful: boolean } | null; ticketId: string | null; outcome: { tone: 'ok' | 'muted' | 'warn' | 'accent'; text: string } }
 export interface ProactiveSettings { mode: 'off' | 'observe' | 'auto'; strategy: string; sources: string[]; ignoreActors: string[]; budget: { concurrent: number; daily: number }; version: number; by?: string; at?: number }
-export interface AttentionStats { days: number; approvals: number; questions: number; screened: number; picked: number; silent: number; told: number; useful: number; useless: number }
 export interface InstructionsVersion { version: number; body: string; at: number; by: string; note?: string }
 export interface InstructionsState { current: InstructionsVersion; history: InstructionsVersion[] }
 export type TranscriptItem =

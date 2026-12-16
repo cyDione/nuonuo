@@ -12,7 +12,7 @@ import { Hono } from 'hono'
 import { openStore } from '@nuonuo/db'
 import { describe, expect, it } from 'vitest'
 import { AuthError, AuthService, buildPairUri, FULL_ADMIN_SCOPES } from './auth-service'
-import { clientIp, isTrustedCookieOrigin, REFRESH_COOKIE, v1Cors, type AuthEnv } from './auth'
+import { clientIp, isLoopbackSocket, isTrustedCookieOrigin, REFRESH_COOKIE, v1Cors, type AuthEnv } from './auth'
 import { mountAuthRoutes } from './auth-routes'
 import { PasskeyService, resolveWebAuthnContext } from './passkey'
 import { allowsResourceTicket, eventAllowedForScopes, requiredScopeFor } from './v1-rbac'
@@ -100,22 +100,22 @@ describe('AuthService security guarantees', () => {
     }
   })
 
-  it('hashes owner passwords with scrypt, enforces minimum length, and rate-limits failed logins per IP', () => {
+  it('hashes owner passwords with scrypt, enforces minimum length, and rate-limits failed logins per IP', async () => {
     const store = openStore(':memory:')
     try {
       const auth = new AuthService(store)
       expect(auth.hasPassword()).toBe(false)
-      expect(() => auth.setPassword('short')).toThrow(/8 位/)
-      auth.setPassword('correct-horse-battery-staple')
+      await expect(auth.setPassword('short')).rejects.toThrow(/8 位/)
+      await auth.setPassword('correct-horse-battery-staple')
       expect(auth.hasPassword()).toBe(true)
 
-      const ok = auth.loginWithPassword('correct-horse-battery-staple', { name: 'Browser', kind: 'web' }, { ip: '127.0.0.1' })
+      const ok = await auth.loginWithPassword('correct-horse-battery-staple', { name: 'Browser', kind: 'web' }, { ip: '127.0.0.1' })
       expect(ok.device.scopes).toEqual(FULL_ADMIN_SCOPES)
 
       for (let i = 0; i < 8; i++) {
-        expect(() => auth.loginWithPassword('wrong-pass', { name: 'Attacker', kind: 'web' }, { ip: '198.51.100.5' })).toThrow(/密码错误/)
+        await expect(auth.loginWithPassword('wrong-pass', { name: 'Attacker', kind: 'web' }, { ip: '198.51.100.5' })).rejects.toThrow(/密码错误/)
       }
-      expect(() => auth.loginWithPassword('correct-horse-battery-staple', { name: 'Attacker', kind: 'web' }, { ip: '198.51.100.5' })).toThrow(/错误次数过多/)
+      await expect(auth.loginWithPassword('correct-horse-battery-staple', { name: 'Attacker', kind: 'web' }, { ip: '198.51.100.5' })).rejects.toThrow(/错误次数过多/)
 
       auth.clearPassword()
       expect(auth.hasPassword()).toBe(false)
@@ -313,5 +313,79 @@ describe('CORS credential isolation & X-Forwarded-For anti-spoofing', () => {
       headers: { 'x-forwarded-for': '203.0.113.5, 127.0.0.1' },
     }, { incoming: { socket: { remoteAddress: '127.0.0.1' } } })
     expect(await proxyRes.json()).toEqual({ ip: '203.0.113.5', trusted: true })
+  })
+
+  it('rejects reverse-proxy forwarded requests as loopback, ignores non-loopback X-Forwarded-Host/Proto, and hides x-nuonuo-local-admin from CORS', async () => {
+    const app = new Hono()
+    app.use('/cors/*', v1Cors())
+    app.get('/cors/ping', c => c.json({ ok: true }))
+    app.get('/check', c => c.json({
+      loopback: isLoopbackSocket(c),
+      trusted: isTrustedCookieOrigin(c),
+    }))
+
+    // Real loopback request without proxy headers -> loopback = true.
+    const direct = await app.request('http://127.0.0.1:7420/check', {}, { incoming: { socket: { remoteAddress: '127.0.0.1' } } })
+    expect(await direct.json()).toEqual({ loopback: true, trusted: true })
+
+    // Loopback TCP peer carrying proxy forwarding headers -> MUST NOT be treated as local loopback.
+    for (const [k, v] of [
+      ['x-forwarded-for', '203.0.113.10'],
+      ['cf-connecting-ip', '203.0.113.10'],
+      ['forwarded', 'for=203.0.113.10'],
+      ['x-real-ip', '203.0.113.10'],
+      ['x-forwarded-host', 'nuonuo.example.com'],
+      ['x-forwarded-proto', 'https'],
+    ] as const) {
+      const proxied = await app.request('http://127.0.0.1:7420/check', {
+        headers: { [k]: v },
+      }, { incoming: { socket: { remoteAddress: '127.0.0.1' } } })
+      expect((await proxied.json() as any).loopback, `header ${k} must disable loopback trust`).toBe(false)
+    }
+
+    // Non-loopback attacker spoofing Origin + X-Forwarded-Host/Proto cannot match cookie origin.
+    const spoofed = await app.request('http://192.168.1.10:7420/check', {
+      headers: {
+        host: '192.168.1.10:7420',
+        origin: 'https://evil.example',
+        'x-forwarded-host': 'evil.example',
+        'x-forwarded-proto': 'https',
+      },
+    }, { incoming: { socket: { remoteAddress: '192.168.1.99' } } })
+    expect(await spoofed.json()).toEqual({ loopback: false, trusted: false })
+
+    // CORS preflight must NOT advertise x-nuonuo-local-admin.
+    const preflight = await app.request('http://127.0.0.1:7420/cors/ping', {
+      method: 'OPTIONS',
+      headers: { origin: 'https://app.example.com' },
+    })
+    expect((preflight.headers.get('access-control-allow-headers') ?? '').toLowerCase()).not.toContain('x-nuonuo-local-admin')
+  })
+
+  it('clears pairing lockout when an operator mints a fresh pairing code and rate-limits current-password checks', async () => {
+    const store = openStore(':memory:')
+    try {
+      const auth = new AuthService(store)
+      for (let i = 0; i < 10; i++) {
+        expect(() => auth.exchangePairingCode('ZZZZ-ZZZZ', { name: 'attacker' })).toThrow()
+      }
+      // Locked out right after 10 failures.
+      expect(() => auth.exchangePairingCode('YYYY-YYYY', { name: 'attacker' })).toThrow(/错误次数过多/)
+
+      // Minting a brand-new pairing code lifts the lockout so the owner can pair immediately.
+      const fresh = auth.createPairingCode({ admin: true, name: 'Owner Phone' })
+      const exchanged = auth.exchangePairingCode(fresh.code, { name: 'Owner Phone', kind: 'phone' })
+      expect(exchanged.accessToken).toMatch(/^nna_/)
+
+      // assertCurrentPassword enforces password verification & rate limit.
+      await auth.setPassword('owner-strong-pass-123')
+      await expect(auth.assertCurrentPassword('owner-strong-pass-123', { ip: '10.0.0.5' })).resolves.toBeUndefined()
+      for (let i = 0; i < 8; i++) {
+        await expect(auth.assertCurrentPassword('wrong-password', { ip: '10.0.0.6' })).rejects.toThrow(/当前密码不正确/)
+      }
+      await expect(auth.assertCurrentPassword('owner-strong-pass-123', { ip: '10.0.0.6' })).rejects.toThrow(/错误次数过多/)
+    } finally {
+      store.close()
+    }
   })
 })

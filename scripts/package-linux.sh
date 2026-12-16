@@ -26,14 +26,38 @@ fi
 rm -rf "$pkg/lib/node_modules/better-sqlite3/build" "$pkg/lib/node_modules/better-sqlite3/deps" "$pkg/lib/node_modules/better-sqlite3/src"
 
 # Node.js runtime, the same version the package was built and tested with.
+verify_node_sha256() {
+  local file="$1" filename="$2" sums="$3"
+  local expected actual
+  expected="$(awk -v f="$filename" '$2 == f { print $1; exit }' "$sums")"
+  if [ -z "$expected" ]; then
+    echo "error: missing SHA-256 entry for $filename in SHASUMS256.txt" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "error: SHA-256 mismatch for $filename (expected $expected, got $actual)" >&2
+    exit 1
+  fi
+}
+
 mkdir -p "$pkg/runtime"
+curl -fsSL "https://nodejs.org/dist/v$node_version/SHASUMS256.txt" -o "$work/SHASUMS256.txt"
 if [ "$target_os" = "darwin" ]; then
-  curl -fsSL "https://nodejs.org/dist/v$node_version/node-v$node_version-darwin-$arch.tar.gz" -o "$work/node.tar.gz"
+  node_archive="node-v$node_version-darwin-$arch.tar.gz"
+  curl -fsSL "https://nodejs.org/dist/v$node_version/$node_archive" -o "$work/node.tar.gz"
+  verify_node_sha256 "$work/node.tar.gz" "$node_archive" "$work/SHASUMS256.txt"
   tar -xzf "$work/node.tar.gz" -C "$work"
   cp "$work/node-v$node_version-darwin-$arch/bin/node" "$pkg/runtime/node"
   cp "$work/node-v$node_version-darwin-$arch/LICENSE" "$pkg/runtime/LICENSE.node"
 else
-  curl -fsSL "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-$arch.tar.xz" -o "$work/node.tar.xz"
+  node_archive="node-v$node_version-linux-$arch.tar.xz"
+  curl -fsSL "https://nodejs.org/dist/v$node_version/$node_archive" -o "$work/node.tar.xz"
+  verify_node_sha256 "$work/node.tar.xz" "$node_archive" "$work/SHASUMS256.txt"
   tar -xJf "$work/node.tar.xz" -C "$work"
   cp "$work/node-v$node_version-linux-$arch/bin/node" "$pkg/runtime/node"
   cp "$work/node-v$node_version-linux-$arch/LICENSE" "$pkg/runtime/LICENSE.node"

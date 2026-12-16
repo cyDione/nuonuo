@@ -2,7 +2,7 @@
 import { newId, schema, type Store } from '@nuonuo/db'
 import type { ModelHub } from '@nuonuo/models'
 import { generateText } from 'ai'
-import { asc, eq } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, or } from 'drizzle-orm'
 
 export type Conversation = typeof schema.conversations.$inferSelect
 export type Message = typeof schema.messages.$inferSelect
@@ -48,7 +48,32 @@ export class Conversations {
     this.store.db.delete(schema.conversations).where(eq(schema.conversations.id, id)).run()
   }
 
-  messages(id: string): Message[] {
+  messages(id: string, opts?: { after?: string; limit?: number }): Message[] {
+    if (opts?.after) {
+      const anchor = this.message(opts.after)
+      if (!anchor || anchor.conversationId !== id) return []
+      const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200)
+      return this.store.db.select().from(schema.messages)
+        .where(and(
+          eq(schema.messages.conversationId, id),
+          or(
+            gt(schema.messages.createdAt, anchor.createdAt),
+            and(eq(schema.messages.createdAt, anchor.createdAt), gt(schema.messages.id, anchor.id)),
+          ),
+        ))
+        .orderBy(asc(schema.messages.createdAt), asc(schema.messages.id))
+        .limit(limit)
+        .all()
+    }
+    if (opts?.limit !== undefined) {
+      const limit = Math.min(Math.max(opts.limit, 1), 200)
+      return this.store.db.select().from(schema.messages)
+        .where(eq(schema.messages.conversationId, id))
+        .orderBy(desc(schema.messages.createdAt), desc(schema.messages.id))
+        .limit(limit)
+        .all()
+        .reverse()
+    }
     return this.store.db.select().from(schema.messages).where(eq(schema.messages.conversationId, id))
       .orderBy(asc(schema.messages.createdAt), asc(schema.messages.id)).all()
   }

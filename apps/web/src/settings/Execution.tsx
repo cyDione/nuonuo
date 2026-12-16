@@ -8,7 +8,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, Cloud, Globe, Puzzle } from 'lucide-react'
-import { api, type ComputerBrowser, type ComputerView, type ExecutionSettings, type ReviewSettings } from '../api'
+import { api, safeExternalUrl, type ComputerBrowser, type ComputerView, type ExecutionSettings, type ReviewSettings } from '../api'
 import { Area, Block, Btn, Choice, NumberInput, Page, Pill, Row, SaveBar, Section, TextInput } from './kit'
 import { tx } from '../i18n'
 
@@ -75,7 +75,7 @@ function Computer({ computer: c }: { computer: ComputerView }) {
   const wake = useMutation({ mutationFn: () => api.post(`/computers/${encodeURIComponent(c.id)}/wake`, {}), onSettled: () => qc.invalidateQueries({ queryKey: ['computers'] }) })
   const openDesktop = useMutation({
     mutationFn: () => api.post<{ ok: boolean; url: string | null }>(`/computers/${encodeURIComponent(c.id)}/desktop`, { viewOnly: false }),
-    onSuccess: r => { if (r.url) window.open(r.url, '_blank', 'noopener,noreferrer') },
+    onSuccess: r => { const safe = safeExternalUrl(r.url); if (safe) window.open(safe, '_blank', 'noopener,noreferrer') },
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ['computers'] })
       void qc.invalidateQueries({ queryKey: ['browsers'] })
