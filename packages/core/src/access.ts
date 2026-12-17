@@ -25,7 +25,7 @@ export interface AccessSettings {
 /** Locked: always in the never-touch list, shown with a lock in 权限. */
 export const LOCKED_NEVER = ['~/.ssh', '~/.gnupg', '~/Library/Keychains', '~/.aws', '~/.config/gcloud', '~/.kube', '~/.docker']
 
-const APP_SENSITIVE = ['secrets', 'local-admin.key', 'state.db', 'state.db-wal', 'state.db-shm', 'auth', 'auth.json']
+const APP_SENSITIVE = ['env', 'secrets', 'local-admin.key', 'state.db', 'state.db-wal', 'state.db-shm', 'auth', 'auth.json']
 const LOCKED_FILES = ['~/.config/gh', '~/.git-credentials', '~/.netrc', '~/.npmrc', '~/.pypirc']
 
 function lockedPaths(home: string): string[] {

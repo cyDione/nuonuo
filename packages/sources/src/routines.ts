@@ -5,7 +5,7 @@
  */
 import { newId, schema, type Store } from '@nuonuo/db'
 import { tool } from 'ai'
-import { asc, eq } from 'drizzle-orm'
+import { asc, count, eq } from 'drizzle-orm'
 import { z } from 'zod'
 import { lastRunBetween, nextRun, parseCron } from './cron'
 import type { SourceContext, SourceKind } from './kind'
@@ -15,6 +15,9 @@ export type Routine = typeof schema.routines.$inferSelect
 
 export class Routines {
   constructor(private store: Store) {}
+  enabledCount(): number {
+    return this.store.db.select({ total: count() }).from(schema.routines).where(eq(schema.routines.enabled, true)).get()!.total
+  }
   list(): (Routine & { next: number | null })[] {
     return this.store.db.select().from(schema.routines).orderBy(asc(schema.routines.createdAt)).all()
       .map(r => ({ ...r, next: r.enabled ? nextRun(parseCron(r.schedule), new Date())?.getTime() ?? null : null }))
@@ -29,9 +32,14 @@ export class Routines {
     return this.get(id)!
   }
   update(id: string, patch: Partial<Pick<Routine, 'name' | 'schedule' | 'prompt' | 'enabled'>>): Routine {
-    if (!this.get(id)) throw new Error(`没有定时任务 ${id}`)
-    if (patch.schedule) parseCron(patch.schedule)
-    this.store.db.update(schema.routines).set({ ...patch, updatedAt: Date.now() }).where(eq(schema.routines.id, id)).run()
+    const current = this.get(id)
+    if (!current) throw new Error(`没有定时任务 ${id}`)
+    const schedule = patch.schedule === undefined ? current.schedule : parseCron(patch.schedule).source
+    const reset = (!current.enabled && patch.enabled) || schedule !== current.schedule
+    const now = Date.now()
+    // Catch up after sleep, never for time spent paused or under another schedule.
+    this.store.db.update(schema.routines).set({ ...patch, schedule, ...(reset ? { lastFiredAt: now } : {}), updatedAt: now })
+      .where(eq(schema.routines.id, id)).run()
     return this.get(id)!
   }
   delete(id: string): void { this.store.db.delete(schema.routines).where(eq(schema.routines.id, id)).run() }
@@ -84,7 +92,7 @@ export function routinesKind(routines: Routines): SourceKind<Record<string, neve
     schema: z.object({}).strict() as unknown as z.ZodType<Record<string, never>>,
     fields: [],
     start(ctx) {
-      const tick = () => { try { routines.tick(fire(ctx)); ctx.health('ok', `${routines.list().filter(r => r.enabled).length} 个启用`) } catch (e) { ctx.health('error', String(e)) } }
+      const tick = () => { try { routines.tick(fire(ctx)); ctx.health('ok', `${routines.enabledCount()} 个启用`) } catch (e) { ctx.health('error', String(e)) } }
       tick()
       const timer = setInterval(tick, 20_000)
       return () => clearInterval(timer)

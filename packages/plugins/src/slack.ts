@@ -52,7 +52,7 @@ export function slackKind(deps: { fetch?: typeof fetch; socket?: (url: string) =
       { key: 'appToken', type: 'secret', label: 'App token（Socket Mode）', placeholder: 'xapp-…' },
       { key: 'apiUrl', type: 'text', label: 'API 地址', advanced: true },
     ],
-    idHint: '你的 Slack 成员 ID（U…）或用户名',
+    idHint: '你的 Slack 成员 ID（U…）',
     async connect(io) {
       if (!io.config.botToken || !io.config.appToken) throw new ChannelError('还没有填写 Bot token 和 App token', { fatal: true })
       const me = await api(io).call<{ user_id: string; user?: string; team?: string }>('auth.test', io.config.botToken)

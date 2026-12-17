@@ -258,6 +258,24 @@ describe('cloud computers in the sandbox', () => {
     expect(plugins.settingsOf('instabox').fields.map(f => f.key)).toEqual(['apiKey', 'machine'])
   })
 
+  it('stops waiting when Instabox reports a terminal off state after wake', async () => {
+    // @ts-expect-error: plain JS plugin module
+    const mod = (await import('../../../plugins/instabox/index.mjs')).default
+    const { sdk } = await import('./plugins')
+    const box = (await mod(sdk)).computers[0]
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ machines: [{ id: 'm' }] }))
+      .mockResolvedValueOnce(Response.json({ state: 'suspended' }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ state: 'stopped' }))
+      .mockRejectedValue(new Error('unexpected poll'))
+    try {
+      const settings = { get: (k: string) => k === 'apiKey' ? 'fixture' : '' }
+      expect(await box.wake({ settings })).toMatchObject({ state: 'off' })
+      expect(request).toHaveBeenCalledTimes(4)
+    } finally { request.mockRestore() }
+  })
+
   it('Instabox startDesktop installs/starts X11 desktop and desktopUrl handles stream & 403 workspace key', async () => {
     // @ts-expect-error: plain JS plugin module
     const mod = (await import('../../../plugins/instabox/index.mjs')).default

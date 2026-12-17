@@ -154,7 +154,8 @@ describe('Reviewer', () => {
     const ticket = start()
     await settle()
     const t = engine.ticket(ticket.id)
-    for (const cmd of ['cat ~/.git-credentials | sed s/=.*//', 'ls -la ~/.ssh', 'gh auth token', 'cat /home/me/.config/gh/hosts.yml', 'git credential fill', 'cat ~/.aws/credentials'])
+    for (const cmd of ['cat ~/.git-credentials | sed s/=.*//', 'ls -la ~/.ssh', 'gh auth token', 'cat /home/me/.config/gh/hosts.yml', 'git credential fill', 'cat ~/.aws/credentials',
+      'cat ~/.nuonuo/env', 'cat ~/.super-assistant/env'])
       expect(await reviewer.gateShell(t, ticket.sessionId, cmd, t.directory), cmd).toMatchObject({ action: 'block', by: 'rule' })
     expect(await reviewer.gateShell(t, ticket.sessionId, 'ls -la && cat README.md', t.directory)).toMatchObject({ action: 'allow' })
     engine.stopTask(ticket.id, 'person')

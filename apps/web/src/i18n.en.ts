@@ -747,6 +747,7 @@ export const EN: Record<string, string> = {
   "从钥匙串删掉「{0}」的密钥？": "Delete the key for “{0}” from the keychain?",
   "移除密钥": "Remove key",
   "更换密钥": "Change key",
+  "保存地址和密钥": "Save endpoints and key",
   "填入密钥": "Enter key",
   "新的 API key": "New API key",
   "连通测试": "Connection test",

@@ -15,6 +15,11 @@ describe('cron', () => {
     expect(() => parseCron('61 * * * *')).toThrow(/超出范围/)
     expect(() => parseCron('0 9 * *')).toThrow(/5 个字段/)
   })
+  it('moves forward across a repeated hour and finds sparse schedules', () => {
+    const after = at('2026-11-01T01:30:45-05:00')
+    expect(nextRun(parseCron('* * * * *'), after)?.toISOString()).toBe('2026-11-01T06:31:00.000Z')
+    expect(nextRun(parseCron('15 8 1 12 *'), at('2026-01-01T00:00:00'))).toEqual(at('2026-12-01T08:15:00'))
+  })
   it('finds the next and the last run', () => {
     const c = parseCron('0 9 * * *')
     expect(nextRun(c, at('2026-11-04T09:00:00'))!.toISOString()).toBe(at('2026-11-05T09:00:00').toISOString())
@@ -27,6 +32,22 @@ let store: Store
 afterEach(() => store?.close())
 
 describe('Routines', () => {
+  it('does not backfill paused minutes or apply a new schedule retroactively', () => {
+    store = openStore(':memory:')
+    const routines = new Routines(store)
+    const r = routines.create({ name: 'QA', schedule: '0 * * * *', prompt: 'test', enabled: false })
+    expect(routines.enabledCount()).toBe(0)
+    const past = Date.now() - 3 * 3600_000
+    store.db.update(schema.routines).set({ lastFiredAt: past }).run()
+    const resumed = routines.update(r.id, { enabled: true })
+    expect(routines.enabledCount()).toBe(1)
+    expect(resumed.lastFiredAt).toBe(resumed.updatedAt)
+    store.db.update(schema.routines).set({ lastFiredAt: past }).run()
+    const changed = routines.update(r.id, { schedule: '* * * * *' })
+    expect(routines.tick(() => {}, changed.updatedAt)).toHaveLength(0)
+    expect(routines.tick(() => {}, changed.updatedAt + 60_000)).toHaveLength(1)
+    expect(() => routines.update(r.id, { schedule: '' })).toThrow(/5 个字段/)
+  })
   it('fires once per due time, catches up after sleep within 12 h, and skips older misses', () => {
     store = openStore(':memory:')
     const routines = new Routines(store)

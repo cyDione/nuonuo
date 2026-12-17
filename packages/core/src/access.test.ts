@@ -53,6 +53,14 @@ describe('LocalAccess', () => {
     expect(access.shellTouchesNever('ls ~/.nuonuo/uploads')).toBeUndefined()
     expect(access.save({ never: ['~/.nuonuo/secrets', '~/.git-credentials'] }).never).toEqual([])
   })
+  it('protects the daemon env file even inside a writable home', () => {
+    access.save({ folders: [{ path: '~', write: true }] })
+    for (const dir of ['.nuonuo', '.super-assistant']) {
+      const file = join(home, dir, 'env')
+      for (const mode of ['read', 'write'] as const) expect(access.check(file, mode)).toMatch('永远不碰')
+      expect(access.shellTouchesNever(`cat ${file}`)).toBe(`~/${dir}/env`)
+    }
+  })
   it('locks the configured NUONUO_HOME secrets', () => {
     const prev = process.env.NUONUO_HOME
     const custom = join(home, 'custom-home')
@@ -61,6 +69,7 @@ describe('LocalAccess', () => {
       const configured = new LocalAccess(store, () => home)
       expect(configured.forbidden(join(custom, 'secrets/master.key'))).toBeDefined()
       expect(configured.forbidden(join(custom, 'local-admin.key'))).toBeDefined()
+      expect(configured.forbidden(join(custom, 'env'))).toBeDefined()
       expect(configured.forbidden(join(custom, 'state.db-wal'))).toBeDefined()
       expect(configured.forbidden(join(custom, 'uploads/upl_1/a.png'))).toBeUndefined()
     } finally {

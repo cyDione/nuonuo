@@ -187,7 +187,7 @@ export class ModelHub {
     let secretRef = current.secretRef
     if (input.apiKey !== undefined && secretRef?.startsWith(ENV_REF)) throw new ModelError('invalid', `这个供应商的密钥来自环境变量 ${secretRef.slice(ENV_REF.length)}，请修改环境变量`)
     // A stored key is only ever sent to the origin(s) the owner configured it for; moving the endpoint elsewhere requires a new key.
-    if (secretRef && !secretRef.startsWith(ENV_REF) && input.apiKey === undefined) this.assertKeyOrigin(current, input)
+    if (secretRef && input.apiKey === undefined) this.assertKeyOrigin(current, input)
     if (input.apiKey !== undefined) {
       if (input.apiKey) { secretRef = `provider:${id}`; this.secrets.set(secretRef, input.apiKey) }
       else { if (secretRef) this.secrets.delete(secretRef); secretRef = null }
@@ -212,6 +212,7 @@ export class ModelHub {
     const oldOrigins = new Set([originOf(oldBase), originOf(oldDecisions)].filter((origin): origin is string => origin !== null))
     const targets = [originOf(newBase), originOf(newDecisions)].filter((origin): origin is string => origin !== null)
     if (targets.some(origin => !oldOrigins.has(origin))) {
+      if (current.secretRef?.startsWith(ENV_REF)) throw new ModelError('invalid', '不能将环境变量中的 API Key 发往新的地址，请另建供应商')
       throw new ModelError('invalid', '修改接口地址会把已保存的 API Key 发往新的域名；请同时重新填写 API Key 后再保存')
     }
   }

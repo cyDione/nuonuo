@@ -51,7 +51,7 @@ const CREDENTIALS: [RegExp, string][] = [
   [/\.aws\/credentials\b|\.config\/gcloud\b|\.azure\/|\.kube\/config\b/, '云服务凭据'],
   [/\.docker\/config\.json\b|\.npmrc\b|\.pypirc\b/, '包仓库或镜像仓库凭据'],
   [/\bsecurity\s+(find|dump)-(generic|internet)-password\b|\bsecret-tool\s+lookup\b|\bgpg\b[^;&|]*--export-secret/, '系统钥匙串或私钥'],
-  [/\/etc\/(shadow|sudoers)\b|\.(nuonuo|super-assistant)\/(secrets|token|auth)\b|\blocal-admin\.key\b|\bstate\.db(?:-wal|-shm)?\b/, '系统或智能体自身的秘密'],
+  [/\/etc\/(shadow|sudoers)\b|\.(nuonuo|super-assistant)\/(env|secrets|token|auth)\b|\blocal-admin\.key\b|\bstate\.db(?:-wal|-shm)?\b/, '系统或智能体自身的秘密'],
 ]
 
 /**

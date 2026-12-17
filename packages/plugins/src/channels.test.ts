@@ -80,6 +80,11 @@ function telegramDriver(): Driver {
   }
 }
 
+it('rejects truncated Feishu frame headers and payloads', () => {
+  expect(() => decodeFrame(Uint8Array.of(42, 2, 10, 3))).toThrow(/帧头不完整/)
+  expect(() => decodeFrame(Uint8Array.of(66, 1))).toThrow(/帧不完整/)
+})
+
 function feishuDriver(): Driver {
   const fs = new FakeFeishu()
   let seq = 1

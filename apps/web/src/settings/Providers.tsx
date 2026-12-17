@@ -56,9 +56,18 @@ function ProviderDetail({ p }: { p: Provider }) {
   const [decisions, setDecisions] = useState(p.options.decisionsUrl ?? '')
   const [key, setKey] = useState<string | null>(null)
   const [prices, setPrices] = useState(false)
-  useEffect(() => { setName(p.name); setBaseUrl(p.baseUrl ?? ''); setDecisions(p.options.decisionsUrl ?? '') }, [p.name, p.baseUrl, p.options.decisionsUrl])
+  useEffect(() => setName(p.name), [p.name])
+  useEffect(() => setBaseUrl(p.baseUrl ?? ''), [p.baseUrl])
+  useEffect(() => setDecisions(p.options.decisionsUrl ?? ''), [p.options.decisionsUrl])
+  const baseChanged = baseUrl.trim() !== (p.baseUrl ?? '')
+  const decisionsChanged = decisions.trim() !== (p.options.decisionsUrl ?? '')
+  // When rotating a key, send the intended endpoints in the same request.
+  const endpoints = {
+    ...(baseChanged ? { baseUrl: baseUrl.trim() || null } : {}),
+    ...(decisionsChanged ? { options: { ...p.options, decisionsUrl: decisions.trim() || undefined } } : {}),
+  }
   const refresh = () => { qc.invalidateQueries({ queryKey: ['providers'] }); qc.invalidateQueries({ queryKey: ['models', p.id] }); qc.invalidateQueries({ queryKey: ['roles'] }) }
-  const patch = useMutation({ mutationFn: (body: Record<string, unknown>) => api.patch(`/providers/${p.id}`, body), onSuccess: () => { refresh(); setKey(null) } })
+  const patch = useMutation({ mutationFn: (body: Record<string, unknown>) => api.patch(`/providers/${p.id}`, body), onSuccess: (_, body) => { refresh(); if ('apiKey' in body) setKey(null) } })
   const remove = useMutation({ mutationFn: () => api.del(`/providers/${p.id}`), onSuccess: () => { refresh(); go('/settings/providers') } })
   const [tested, setTested] = useState<{ at: number; ok: boolean; latencyMs: number; error?: string } | null>(null)
   const test = useMutation({
@@ -71,7 +80,7 @@ function ProviderDetail({ p }: { p: Provider }) {
     <Section title={p.name} foot={patch.error || remove.error ? <span className="text-danger">{((patch.error ?? remove.error) as Error).message}</span> : undefined}>
       <Row label={tx('名称')}><TextInput value={name} onChange={e => setName(e.target.value)} onBlur={() => name.trim() && name.trim() !== p.name && patch.mutate({ name: name.trim() })} /></Row>
       {compatible && <Row label="Base URL" sub={tx('自动补上 /v1')}><TextInput className="w-[300px] font-mono" value={baseUrl} placeholder="https://…/v1"
-        onChange={e => setBaseUrl(e.target.value)} onBlur={() => baseUrl.trim() !== (p.baseUrl ?? '') && patch.mutate({ baseUrl: baseUrl.trim() || null })} /></Row>}
+        onChange={e => setBaseUrl(e.target.value)} onBlur={() => key === null && baseChanged && patch.mutate(endpoints)} /></Row>}
       {p.keyEnv ? <Row label="API key" sub={tx('从环境变量 {0} 读取{1}', p.keyEnv, p.hasKey ? ` · ${p.keyHint}` : tx('（现在没设置）'))} />
         : <Row label="API key" sub={p.hasKey ? tx('在钥匙串里 · {0}', p.keyHint) : tx('还没有密钥')}>
           {p.hasKey && <Btn tone="danger" onClick={() => { if (confirm(tx('从钥匙串删掉「{0}」的密钥？', p.name))) patch.mutate({ apiKey: null }) }}>{tx('移除密钥')}</Btn>}
@@ -79,7 +88,7 @@ function ProviderDetail({ p }: { p: Provider }) {
         </Row>}
       {key !== null && <Row label={tx('新的 API key')}>
         <TextInput type="password" autoComplete="off" autoFocus value={key} onChange={e => setKey(e.target.value)} placeholder="sk-…" />
-        <Btn tone="ink" disabled={!key || patch.isPending} onClick={() => patch.mutate({ apiKey: key })}>{tx('保存')}</Btn>
+        <Btn tone="ink" disabled={!key.trim() || patch.isPending} onClick={() => patch.mutate({ ...endpoints, apiKey: key.trim() })}>{baseChanged || decisionsChanged ? tx('保存地址和密钥') : tx('保存')}</Btn>
       </Row>}
       {p.kind !== 'typesafe' && <Row label={tx('连通测试')} sub={test.isPending || live.loading ? tx('在试…')
         : tested ? (tested.ok ? `${tx('刚刚 · {0}ms · 读到 {1} 个模型', tested.latencyMs, live.models.length)}${breakdown(live.types)}` : <span className="text-danger">{tested.error?.slice(0, 160)}</span>)
@@ -88,7 +97,7 @@ function ProviderDetail({ p }: { p: Provider }) {
       </Row>}
       {p.kind === 'openai-compatible' && <Row label={tx('决策接口')} sub={tx('网关上的 Jev 决策接口；留空会自动找 /systemone、/decisions 等常见路径')}>
         <TextInput className="w-[260px] font-mono" value={decisions} placeholder={tx('自动查找')} onChange={e => setDecisions(e.target.value)}
-          onBlur={() => decisions.trim() !== (p.options.decisionsUrl ?? '') && patch.mutate({ options: { ...p.options, decisionsUrl: decisions.trim() || undefined } })} />
+          onBlur={() => key === null && decisionsChanged && patch.mutate(endpoints)} />
       </Row>}
       <Row label={tx('价格')} sub={tx('美元 / 百万 token · {0}，用量页才算得出费用', priced ? tx('{0} 个模型填了价格', priced) : tx('还没填'))}><Btn onClick={() => setPrices(v => !v)}>{prices ? tx('收起') : tx('编辑价格')}</Btn></Row>
       {prices && <Prices p={p} onDone={() => setPrices(false)} />}

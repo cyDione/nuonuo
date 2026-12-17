@@ -207,7 +207,7 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
         },
       }),
       { routerPrompt: () => personaPrompt(store) },
-      settingsExtension({ store, hub: () => (agents as any).hub ?? hub, bus, engine, access, reviewer, skills, instructions, ideas, plugins, sources, mcp }),
+      settingsExtension({ store, hub: () => agents.hub, bus, engine, access, reviewer, skills, instructions, ideas, plugins, sources, mcp }),
       instructionsExtension(instructions),
       goalsExtension(goals),
       feedExtension(feed),

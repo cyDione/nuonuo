@@ -36,12 +36,18 @@ export function cronMatches(cron: Cron, d: Date): boolean {
 
 /** The next matching minute strictly after `after` (searches up to ~1 year). */
 export function nextRun(cron: Cron, after: Date): Date | undefined {
-  const base = new Date(after)
-  base.setSeconds(0, 0)
-  let t = base.getTime() + 60_000
-  for (let i = 0; i < 366 * 24 * 60; i++, t += 60_000) {
+  // Floor in epoch time. Local setSeconds can rewind to the first occurrence of a repeated hour.
+  const base = Math.floor(after.getTime() / 60_000) * 60_000
+  const end = base + 366 * 24 * 60 * 60_000
+  for (let t = base + 60_000; t <= end;) {
     const d = new Date(t)
     if (cronMatches(cron, d)) return d
+    // Skip impossible local hours unless a timezone transition falls inside the jump.
+    if (!cron.fields[1]!.has(d.getHours()) || !cron.fields[3]!.has(d.getMonth() + 1)) {
+      const next = t + (60 - d.getMinutes()) * 60_000
+      if (new Date(next).getTimezoneOffset() === d.getTimezoneOffset()) { t = next; continue }
+    }
+    t += 60_000
   }
   return undefined
 }

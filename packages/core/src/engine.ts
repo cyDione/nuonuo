@@ -95,7 +95,7 @@ export function deviceNote(device: SendingDevice): string {
 }
 
 export class DomainError extends Error {
-  constructor(readonly code: 'missing' | 'invalid' | 'conflict', message: string) { super(message) }
+  constructor(readonly code: 'missing' | 'invalid' | 'conflict' | 'forbidden', message: string) { super(message) }
 }
 
 export interface ExecutionSettings {
@@ -871,7 +871,7 @@ export class Engine {
     const root = realish(ticket.directory)
     let real: string
     try { real = realpathSync(resolve(ticket.directory, row.path)) } catch { throw new DomainError('missing', `没有文件 ${id}`) }
-    if (real !== root && !real.startsWith(root + sep)) throw new DomainError('invalid', '文件不在任务的工作目录内')
+    if (real !== root && !real.startsWith(root + sep)) throw new DomainError('forbidden', '文件不在任务的工作目录内')
     try { if (!statSync(real).isFile()) throw new DomainError('missing', `没有文件 ${id}`) } catch (error) {
       if (error instanceof DomainError) throw error
       throw new DomainError('missing', `没有文件 ${id}`)
@@ -902,8 +902,7 @@ export class Engine {
       }
       if (!row || seen.has(row.id)) continue
       try {
-        const full = this.artifact(row.id)
-        if (!existsSync(full.absolute) || !statSync(full.absolute).isFile()) continue
+        this.artifact(row.id) // Checks the resolved path and file type before attaching.
         seen.add(row.id)
         out.push({ id: row.id, name: row.name, size: row.size })
       } catch {

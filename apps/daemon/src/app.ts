@@ -5,7 +5,7 @@ import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { streamSSE } from 'hono/streaming'
 import { randomBytes } from 'node:crypto'
-import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, realpathSync } from 'node:fs'
 import { extname, relative, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
@@ -109,7 +109,8 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     if (error instanceof AuthError) return c.json({ error: { code: error.code, message: error.message } }, error.status)
     if (error instanceof HttpError) return c.json({ error: { code: error.code, message: error.message } }, error.status)
     if (error instanceof DomainError) {
-      return c.json({ error: { code: error.code, message: error.message } }, error.code === 'missing' ? 404 : error.code === 'conflict' ? 409 : 400)
+      const status = { invalid: 400, forbidden: 403, missing: 404, conflict: 409 } as const
+      return c.json({ error: { code: error.code, message: error.message } }, status[error.code])
     }
     if (error instanceof ModelError) {
       return c.json({ error: { code: error.code, message: error.message } }, error.code === 'unknown_provider' ? 404 : error.code === 'no_model' ? 409 : 400)
@@ -777,7 +778,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   })
   api.get('/artifacts/:id', c => {
     const a = rt.engine.artifact(c.req.param('id'))
-    if (!existsSync(a.absolute) || !statSync(a.absolute).isFile()) throw new HttpError(404, 'missing', '文件已不存在')
+    // Engine.artifact checks file type. Recheck containment just before streaming.
     let realFile: string
     let realRoot: string
     try {

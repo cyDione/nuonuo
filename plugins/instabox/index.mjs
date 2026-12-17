@@ -66,7 +66,7 @@ export default ({ definePlugin, defineComputer }) => {
     for (;;) {
       const m = await get(ctx)
       const v = view(m)
-      if (v.state === 'ready' || v.state === 'error' || Date.now() > until) return v
+      if (v.state === 'ready' || v.state === 'error' || v.state === 'off' || Date.now() > until) return v
       if (v.state === 'asleep' && v.retryAfterSeconds) return v
       await new Promise(r => setTimeout(r, 2_000))
     }

@@ -363,6 +363,17 @@ describe('macOS secrets', () => {
 })
 
 describe('environment providers', () => {
+  it('keeps environment keys bound to their configured origins', () => {
+    store = openStore(':memory:')
+    const hub = new ModelHub(store, new MemorySecrets())
+    const [id] = hub.syncEnvProviders({ OPENAI_API_KEY: 'fixture' })
+    const baseUrl = 'https://api.openai.com/v2'
+    expect(hub.updateProvider(id!, { baseUrl }).baseUrl).toBe(baseUrl)
+    expect(() => hub.updateProvider(id!, { baseUrl: 'https://other.example/v1' })).toThrow(/环境变量/)
+    expect(() => hub.updateProvider(id!, { options: { decisionsUrl: 'https://other.example/decisions' } })).toThrow(/环境变量/)
+    expect(hub.getProvider(id!)).toMatchObject({ baseUrl, options: {} })
+  })
+
   it('registers env keys as read-only providers without copying them, and sets a default model once', async () => {
     store = openStore(':memory:')
     const { EnvAwareSecrets } = await import('./env')

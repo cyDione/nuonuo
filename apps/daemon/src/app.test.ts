@@ -225,9 +225,31 @@ describe('attachments and folder access', () => {
     await rt.agents.idle()
   })
 
+  it('binds an image uploaded before #/new creates a conversation to its first message', async () => {
+    const provider = rt.hub.createProvider({ kind: 'openai', name: 'O', apiKey: 'k' })
+    rt.hub.saveRole('router', { chain: [{ providerId: provider.id, model: 'm' }] })
+    const form = new FormData()
+    form.set('file', new File([new Uint8Array([137, 80, 78, 71])], 'first.png', { type: 'image/png' }))
+    const up = await app.request(`${base}/v1/uploads`, { method: 'POST', body: form, headers: { authorization: `Bearer ${accessToken}` } })
+    expect(up.status).toBe(201)
+    const { upload } = await up.json() as { upload: { id: string } }
+    const created = await call('/v1/conversations', { method: 'POST', body: '{}' })
+    const { conversation } = await created.json() as { conversation: { id: string } }
+    const sent = await call(`/v1/conversations/${conversation.id}/messages`, {
+      method: 'POST', body: JSON.stringify({ content: '', attachments: [upload.id] }),
+    })
+    expect(sent.status).toBe(201)
+    const { message } = await sent.json() as { message: { id: string; attachments: unknown[] } }
+    expect(message.attachments).toEqual([upload])
+    expect(rt.store.db.select().from(schema.uploads).all()).toMatchObject([
+      { id: upload.id, conversationId: conversation.id, messageId: message.id },
+    ])
+    await rt.agents.idle()
+  })
+
   it('saves folder and app permissions, keeping the locked never-touch folders', async () => {
     const got = await (await call('/v1/settings/access')).json() as any
-    expect(got.settings.locked).toContain('~/.ssh')
+    expect(got.settings.locked).toEqual(expect.arrayContaining(['~/.ssh', '~/.nuonuo/env', join(rt.config.home, 'env')]))
     const put = await call('/v1/settings/access', { method: 'PUT', body: JSON.stringify({ folders: [{ path: '~/Documents', write: true }], never: ['~/.ssh', '~/Taxes'], apps: { calendar: 'auto' } }) })
     const { settings } = await put.json() as any
     expect(settings).toMatchObject({ folders: [{ path: '~/Documents', write: true }], never: ['~/Taxes'], apps: { calendar: 'auto', photos: 'off' } })
@@ -1491,7 +1513,7 @@ describe('Track B security hardening, RBAC, isolation & cleanup regressions', ()
     expect(regexPlugin.status).toBe(404)
   })
 
-  it('blocks symlink escape on /v1/artifacts/:id, sandboxes SVG artifacts, and deletes upload files on conversation removal', async () => {
+  it('distinguishes forbidden and missing artifacts and sandboxes SVG downloads', async () => {
     const fs = await import('node:fs')
     const path = await import('node:path')
     const cnv = rt.engine.mainConversation()
@@ -1534,8 +1556,17 @@ describe('Track B security hardening, RBAC, isolation & cleanup regressions', ()
 
     const escapeRes = await call(`/v1/artifacts/${escapeId}`)
     expect(escapeRes.status).toBe(403)
+    expect(await escapeRes.json()).toMatchObject({ error: { code: 'forbidden' } })
 
-    // Conversation deletion removes associated upload files on disk + DB rows.
+    fs.unlinkSync(linkPath)
+    const missing = await call(`/v1/artifacts/${escapeId}`)
+    expect(missing.status).toBe(404)
+    expect(await missing.json()).toMatchObject({ error: { code: 'missing' } })
+  })
+
+  it('deletes upload files and database records on conversation removal', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
     const { conversation: side } = await (await call('/v1/conversations', { method: 'POST', body: '{}' })).json() as { conversation: { id: string } }
     const form = new FormData()
     form.append('file', new Blob(['hello upload'], { type: 'text/plain' }), 'note.txt')
