@@ -15,6 +15,7 @@ import { desc, eq } from 'drizzle-orm'
 import { AuthError, FULL_ADMIN_SCOPES, type AuthService, type AuthTokenBundle, type DeviceInfo, type RequestMeta } from './auth-service'
 
 const CHALLENGE_TTL_MS = 5 * 60_000
+const MAX_PENDING_CHALLENGES = 500
 
 interface PendingChallenge {
   challenge: string
@@ -231,6 +232,11 @@ export class PasskeyService {
     const t = this.auth.now()
     for (const [k, v] of this.challenges) {
       if (v.expiresAt <= t) this.challenges.delete(k)
+    }
+    while (this.challenges.size >= MAX_PENDING_CHALLENGES) {
+      const oldest = this.challenges.keys().next().value
+      if (oldest === undefined) break
+      this.challenges.delete(oldest)
     }
   }
 }

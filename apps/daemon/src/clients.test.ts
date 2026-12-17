@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MockLanguageModelV4 } from 'ai/test'
 import { generateOf, lastUserText, streamOf, systemText } from '@nuonuo/agent-runtime/src/testing'
-import { NuonuoClient, parsePairUri, type ClientEvent } from '@nuonuo/client'
+import { NuonuoClient, parsePairUri, parseSSE, type ClientEvent, type Message } from '@nuonuo/client'
 import { ModelHub } from '@nuonuo/models'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createApp } from './app'
@@ -141,7 +141,7 @@ describe('unified /v1 client protocol & @nuonuo/client SDK', () => {
   })
 
   it('supports password login, ask/idempotency, and SSE streaming via @nuonuo/client', async () => {
-    rt.auth.setPassword('super-secure-password')
+    await rt.auth.setPassword('super-secure-password')
     const auth = await NuonuoClient.loginWithPassword(base, 'super-secure-password', { name: '客厅音箱', kind: 'speaker' }, { fetch: viaApp })
     const nuonuo = new NuonuoClient({ baseUrl: base, accessToken: auth.accessToken, refreshToken: auth.refreshToken, fetch: viaApp })
 
@@ -215,5 +215,83 @@ describe('unified /v1 client protocol & @nuonuo/client SDK', () => {
     }
     expect(resetEvents[0]).toMatchObject({ type: 'reset', bootId: snap.bootId, reason: 'stale_cursor' })
     expect(resetEvents[1]).toMatchObject({ type: 'ready', bootId: snap.bootId, replayed: false })
+  })
+
+  it('waitForReply handles surface-only replies, skips recalled rows, follows non-final -> final updates, and parseSSE cancels reader on break', async () => {
+    // 1. parseSSE cancels underlying reader on early consumer break.
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('event: ready\ndata: {"protocol":"2.0"}\n\nevent: message\ndata: {"type":"ping"}\n\n'))
+      },
+      cancel() { cancelled = true },
+    })
+    for await (const ev of parseSSE(stream)) {
+      expect(ev.event).toBe('ready')
+      break
+    }
+    expect(cancelled).toBe(true)
+
+    // 2. waitForReply tracks non-final assistant message IDs across polls and accepts surface-only final replies.
+    const baseMsg: Message = {
+      id: 'm_user_1',
+      conversationId: 'main',
+      role: 'user',
+      text: 'hi',
+      content: 'hi',
+      createdAt: 1,
+      attachments: [],
+      taskId: null,
+      task: null,
+      final: true,
+      device: null,
+      recalled: false,
+    }
+    let msgPollCount = 0
+    let singleGetCount = 0
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/conversations/main/messages')) {
+        msgPollCount += 1
+        if (msgPollCount === 1) {
+          return new Response(JSON.stringify({
+            messages: [
+              { ...baseMsg, id: 'm_recalled', role: 'assistant', text: 'oops', final: true, recalled: true },
+              { ...baseMsg, id: 'm_streaming', role: 'assistant', text: 'thinking...', final: false, recalled: false },
+            ],
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({ messages: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/v1/messages/m_streaming')) {
+        singleGetCount += 1
+        return new Response(JSON.stringify({
+          message: {
+            ...baseMsg,
+            id: 'm_streaming',
+            role: 'assistant',
+            text: '',
+            content: '',
+            surface: { version: '1.0', surfaceId: 'srf_1', catalogId: 'cat', root: 'c1', components: [], dataModel: {}, interactive: false },
+            final: true,
+            recalled: false,
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const client = new NuonuoClient({ baseUrl: 'http://127.0.0.1:7420', accessToken: 'nna_test', fetch: mockFetch })
+    const progress: string[] = []
+    const reply = await client.waitForReply(baseMsg, {
+      intervalMs: 10,
+      timeoutMs: 2_000,
+      onProgress: m => progress.push(m.text),
+    })
+    expect(progress).toEqual(['thinking...'])
+    expect(singleGetCount).toBe(1)
+    expect(reply.id).toBe('m_streaming')
+    expect(reply.final).toBe(true)
+    expect(reply.surface?.surfaceId).toBe('srf_1')
   })
 })

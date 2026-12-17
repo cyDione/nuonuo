@@ -2,15 +2,16 @@
 import { serveStatic } from '@hono/node-server/serve-static'
 import { defaultReasoningOf, describeError, KINDS, ModelError, PROVIDER_KINDS, PROVIDER_PRESETS, REASONING_LEVELS, ROLE_IDS, ROLES, type RoleId } from '@nuonuo/models'
 import { Hono, type Context } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { streamSSE } from 'hono/streaming'
 import { randomBytes } from 'node:crypto'
-import { createReadStream, existsSync, statSync } from 'node:fs'
-import { extname, relative } from 'node:path'
+import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs'
+import { extname, relative, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
 import { authenticateRequest, v1Cors, webUiGate, type AuthEnv } from './auth'
 import { mountAuthRoutes } from './auth-routes'
-import { AuthError, hasScope, PROTOCOL_VERSION } from './auth-service'
+import { AuthError, hasScope, PROTOCOL_VERSION, safeEqual } from './auth-service'
 import { connectHost, DEFAULT_HOST, DEFAULT_PORT, networkUrls, readSavedConfig, resolveConfig, validHost, VERSION, writeSavedConfig } from './config'
 import { Conversations, type Message } from './conversations'
 import { EventHub, type SseOutgoingFrame } from './events'
@@ -24,10 +25,19 @@ import { MOOD_PLUGIN_ID, moodView, pinDiary, removeDiary, resetMood, setMindConf
 import { runDoctor } from './doctor'
 import { MAX_UPLOAD, Uploads } from './uploads'
 import { search } from './search'
-import { clearChats, exportAll, PrivacySchema, privacySettings, savePrivacySettings, sideChats } from './data'
+import { clearChats, deleteConversationUploads, exportAll, PrivacySchema, privacySettings, savePrivacySettings, sideChats } from './data'
 import { DEFAULT_NOTIFY, NotifySettingsSchema, notifySettings, saveNotifySettings } from './notices'
 import type { Runtime } from './runtime'
-import { clientPrefs, saveClientPrefs } from './settings-tools'
+import {
+  CLIENT_ACCENTS,
+  CLIENT_CLOSE_ACTIONS,
+  CLIENT_TEXT_SIZES,
+  CLIENT_THEMES,
+  CLIENT_UI_LANGUAGES,
+  CLIENT_VOICE_RATES,
+  clientPrefs,
+  saveClientPrefs,
+} from './settings-tools'
 import type { Updater } from './update'
 import { allowsResourceTicket, eventAllowedForScopes, requiredScopeFor } from './v1-rbac'
 
@@ -39,8 +49,37 @@ const ProviderBody = z.object({
 })
 const ConversationPatch = z.object({ title: z.string().trim().min(1).max(80).optional(), pinned: z.boolean().optional(), archived: z.boolean().optional() }).strict()
 
+const ClientPrefsBody = z.object({
+  theme: z.enum(CLIENT_THEMES).optional(),
+  accent: z.enum(CLIENT_ACCENTS).optional(),
+  uiLanguage: z.enum(CLIENT_UI_LANGUAGES).optional(),
+  ui_language: z.enum(CLIENT_UI_LANGUAGES).optional(),
+  text: z.enum(CLIENT_TEXT_SIZES).optional(),
+  text_size: z.enum(CLIENT_TEXT_SIZES).optional(),
+  reduceMotion: z.boolean().optional(),
+  reduce_motion: z.boolean().optional(),
+  voiceInput: z.boolean().optional(),
+  voice_input: z.boolean().optional(),
+  voiceLang: z.string().trim().min(1).max(32).optional(),
+  voice_lang: z.string().trim().min(1).max(32).optional(),
+  autoSend: z.boolean().optional(),
+  auto_send: z.boolean().optional(),
+  readAloud: z.boolean().optional(),
+  read_aloud: z.boolean().optional(),
+  voiceRate: z.enum(CLIENT_VOICE_RATES).optional(),
+  voice_rate: z.enum(CLIENT_VOICE_RATES).optional(),
+  showRaw: z.boolean().optional(),
+  show_raw: z.boolean().optional(),
+  openAtLogin: z.boolean().optional(),
+  open_at_login: z.boolean().optional(),
+  tray: z.boolean().optional(),
+  close: z.enum(CLIENT_CLOSE_ACTIONS).optional(),
+  close_action: z.enum(CLIENT_CLOSE_ACTIONS).optional(),
+  broadcast: z.boolean().optional(),
+}).strict()
+
 export class HttpError extends Error {
-  constructor(readonly status: 400 | 404 | 409, readonly code: string, message: string) { super(message) }
+  constructor(readonly status: 400 | 403 | 404 | 409, readonly code: string, message: string) { super(message) }
 }
 
 async function body<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
@@ -82,6 +121,17 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
 
   const api = new Hono<AuthEnv>()
   api.use('*', v1Cors(rt.config))
+  const limitJson = bodyLimit({ maxSize: 2 * 1024 * 1024, onError: c => c.json({ error: { code: 'payload_too_large', message: '请求体超过 2MB 上限' } }, 413) })
+  const limitTranscribe = bodyLimit({ maxSize: 30 * 1024 * 1024, onError: c => c.json({ error: { code: 'payload_too_large', message: '录音请求体超过 30MB 上限' } }, 413) })
+  const limitUpload = bodyLimit({ maxSize: 55 * 1024 * 1024, onError: c => c.json({ error: { code: 'payload_too_large', message: '上传请求体超过 55MB 上限' } }, 413) })
+  api.use('*', (c, next) => {
+    const m = c.req.method
+    if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return next()
+    const subPath = c.req.path.startsWith('/v1') ? (c.req.path.slice(3) || '/') : c.req.path
+    if (subPath === '/uploads' && m === 'POST') return limitUpload(c, next)
+    if (subPath === '/transcribe' && m === 'POST') return limitTranscribe(c, next)
+    return limitJson(c, next)
+  })
   mountAuthRoutes(api, rt, localAdminKey, getPort)
 
   // Default-deny RBAC guard for every `/v1/*` endpoint outside `/v1/auth/*` (which handles its own public/admin guards).
@@ -101,7 +151,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
 
   const guard = <T>(fn: () => T): T => { try { return fn() } catch (error) { throw error instanceof HttpError || error instanceof AuthError ? error : new HttpError(400, 'invalid', (error as Error).message) } }
 
-  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'reply.delta', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
+  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
 
   api.get('/hello', c => {
     const p = persona(rt.store)
@@ -255,8 +305,27 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   })
 
   const resolveConversationId = (raw: string) => raw === 'main' ? rt.engine.mainConversation() : raw
-  const taskOf = (id: string) => { try { return rt.engine.ticket(id) } catch { return undefined } }
-  const enrichMessage = (m: Message) => {
+  const isAdminOf = (c: Context<AuthEnv>) => hasScope(c.get('principal').scopes, 'admin')
+  const requireVisibleConversation = (c: Context<AuthEnv>, id: string) => {
+    const conv = conversations.get(id)
+    if (!conv || (!isAdminOf(c) && conv.source === 'watchdog')) throw new HttpError(404, 'missing', 'no such conversation')
+    return conv
+  }
+  const requireVisibleMessage = (c: Context<AuthEnv>, messageId: string) => {
+    const msg = conversations.message(messageId)
+    if (!msg) throw new HttpError(404, 'missing', 'no such message')
+    const conv = conversations.get(msg.conversationId)
+    if (!conv || (!isAdminOf(c) && conv.source === 'watchdog')) throw new HttpError(404, 'missing', 'no such message')
+    return msg
+  }
+  const taskOf = (id: string, cache?: Map<string, ReturnType<typeof rt.engine.ticket> | undefined>) => {
+    if (cache?.has(id)) return cache.get(id)
+    let found: ReturnType<typeof rt.engine.ticket> | undefined
+    try { found = rt.engine.ticket(id) } catch { found = undefined }
+    cache?.set(id, found)
+    return found
+  }
+  const enrichMessage = (m: Message, ticketCache?: Map<string, ReturnType<typeof rt.engine.ticket> | undefined>) => {
     const meta = (m.meta ?? {}) as {
       attachments?: { id: string; name: string; mime?: string; size: number }[]
       device?: SendingDevice
@@ -267,7 +336,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     }
     const surface: NuonuoSurface | undefined = meta.surface ?? (meta.card && meta.card.type !== 'mac_permission' ? legacyCardToSurface(meta.card, m.id) : undefined)
     const nextMeta = surface && !meta.surface ? { ...meta, surface, card: undefined } : m.meta
-    const t = m.ticketId ? taskOf(m.ticketId) : undefined
+    const t = m.ticketId ? taskOf(m.ticketId, ticketCache) : undefined
     const task = m.ticketId ? { id: m.ticketId, title: t?.title ?? '', state: (!t || t.ended ? 'done' : t.attention ? 'waiting' : 'working') as 'working' | 'waiting' | 'done' } : null
     const seenAttachIds = new Set<string>()
     const mergedAttachments: { id: string; name: string; mime: string; size: number }[] = []
@@ -378,7 +447,9 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     return c.json({ conversation: { ...created, main: false } }, 201)
   })
   api.patch('/conversations/:id', async c => {
-    const updated = conversations.update(resolveConversationId(c.req.param('id')), await body(c, ConversationPatch))
+    const id = resolveConversationId(c.req.param('id'))
+    requireVisibleConversation(c, id)
+    const updated = conversations.update(id, await body(c, ConversationPatch))
     if (!updated) throw new HttpError(404, 'missing', 'no such conversation')
     return c.json({ conversation: updated })
   })
@@ -428,38 +499,40 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.delete('/conversations/:id', c => {
     const id = resolveConversationId(c.req.param('id'))
     if (id === rt.engine.mainConversation()) throw new HttpError(409, 'conflict', '主对话不能删除')
-    if (conversations.get(id)) for (const t of rt.engine.tickets({ threadId: rt.engine.threadOf(id), open: true })) rt.engine.stopTask(t.id, 'person', '对话已删除')
+    const conv = conversations.get(id)
+    if (conv) {
+      if (!isAdminOf(c) && conv.source === 'watchdog') throw new HttpError(404, 'missing', 'no such conversation')
+      if (conv.source === 'watchdog') throw new HttpError(409, 'conflict', '看护会话不能删除')
+      for (const t of rt.engine.tickets({ threadId: rt.engine.threadOf(id), open: true })) rt.engine.stopTask(t.id, 'person', '对话已删除')
+      deleteConversationUploads(rt.store, id, rt.uploadsDir)
+    }
     conversations.delete(id)
     return c.body(null, 204)
   })
   api.post('/conversations/:id/stop', c => {
     const id = resolveConversationId(c.req.param('id'))
-    const conv = conversations.get(id)
-    if (!conv) throw new HttpError(404, 'missing', 'no such conversation')
-    const principal = c.get('principal')
-    if (!hasScope(principal.scopes, 'admin') && conv.source === 'watchdog') throw new HttpError(404, 'missing', 'no such conversation')
+    requireVisibleConversation(c, id)
     const { stoppedTickets, cancelledRouter } = rt.engine.stopConversation(id, '主人在界面上停止')
     return c.json({ ok: true, stoppedTickets, cancelledRouter })
   })
   api.get('/conversations/:id/messages', c => {
     const id = resolveConversationId(c.req.param('id'))
-    const conversation = conversations.get(id)
-    if (!conversation) throw new HttpError(404, 'missing', 'no such conversation')
-    const isAdmin = hasScope(c.get('principal').scopes, 'admin')
-    if (!isAdmin && conversation.source === 'watchdog') throw new HttpError(404, 'missing', 'no such conversation')
-    let list = conversations.messages(conversation.id)
+    const conversation = requireVisibleConversation(c, id)
     const after = c.req.query('after')
     const rawLimit = c.req.query('limit')
+    const parsedLimit = rawLimit ? Math.min(Math.max(Number(rawLimit) || 50, 1), 200) : undefined
+    let list: Message[]
     if (after) {
-      const i = list.findIndex(m => m.id === after)
-      if (i < 0) throw new HttpError(404, 'missing', '`after` 不是这个对话里的消息')
-      const limit = Math.min(Math.max(Number(rawLimit) || 50, 1), 200)
-      list = list.slice(i + 1, i + 1 + limit)
-    } else if (rawLimit) {
-      const limit = Math.min(Math.max(Number(rawLimit) || 50, 1), 200)
-      list = list.slice(-limit)
+      const anchor = conversations.message(after)
+      if (!anchor || anchor.conversationId !== conversation.id) throw new HttpError(404, 'missing', '`after` 不是这个对话里的消息')
+      list = conversations.messages(conversation.id, { after, limit: parsedLimit ?? 50 })
+    } else if (parsedLimit !== undefined) {
+      list = conversations.messages(conversation.id, { limit: parsedLimit })
+    } else {
+      list = conversations.messages(conversation.id)
     }
-    return c.json({ conversationId: conversation.id, conversation, messages: list.map(enrichMessage) })
+    const ticketCache = new Map<string, ReturnType<typeof rt.engine.ticket> | undefined>()
+    return c.json({ conversationId: conversation.id, conversation, messages: list.map(m => enrichMessage(m, ticketCache)) })
   })
   /** The owner's message becomes a trigger; the router or the task's worker picks it up and answers over /v1/events. */
   api.post('/conversations/:id/messages', async c => {
@@ -565,7 +638,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   /** 「整理一下前面的」: the assistant's working memory of the chat is summarised now, and the chat shows where. */
   api.post('/conversations/:id/compact', async c => {
     const id = resolveConversationId(c.req.param('id'))
-    if (!conversations.get(id)) throw new HttpError(404, 'missing', 'no such conversation')
+    requireVisibleConversation(c, id)
     if (!rt.hub.resolve('summarizer') && !rt.hub.resolve('router')) throw new ModelError('no_model', '还没有配置模型')
     if (rt.agents.isRunning(ROUTER_SESSION)) throw new HttpError(409, 'conflict', '它正在回你，等它说完再整理')
     const session = rt.agents.session(ROUTER_SESSION)
@@ -579,24 +652,38 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     rt.bus.emit({ type: 'message.created', conversationId: id, messageId })
     return c.json({ compacted: true, messageId })
   })
-  api.post('/conversations/:id/read', c => { conversations.markRead(resolveConversationId(c.req.param('id'))); return c.json({ ok: true }) })
+  api.post('/conversations/:id/read', c => {
+    const id = resolveConversationId(c.req.param('id'))
+    requireVisibleConversation(c, id)
+    conversations.markRead(id)
+    return c.json({ ok: true })
+  })
   // Message actions: 撤回, 编辑 (take back and send the corrected text), 重新回答.
-  api.post('/messages/:id/recall', c => { rt.engine.recallMessage(c.req.param('id')); return c.json({ ok: true }) })
+  api.post('/messages/:id/recall', c => {
+    const msg = requireVisibleMessage(c, c.req.param('id'))
+    rt.engine.recallMessage(msg.id)
+    return c.json({ ok: true })
+  })
   api.post('/messages/:id/edit', async c => {
     const { content } = await body(c, z.object({ content: z.string().trim().min(1).max(100_000) }))
-    const old = conversations.message(c.req.param('id'))
-    if (!old) throw new HttpError(404, 'missing', 'no such message')
+    const old = requireVisibleMessage(c, c.req.param('id'))
+    const principal = c.get('principal')
+    const sendingDevice: SendingDevice | undefined = !principal.isLocalAdmin
+      ? { id: principal.device.id, name: principal.device.name, kind: principal.device.kind, display: principal.device.display }
+      : undefined
     rt.engine.recallMessage(old.id, { edited: true })
-    const result = rt.engine.receiveMessage(old.conversationId, content)
-    return c.json({ message: conversations.message(result.messageId) }, 201)
+    const result = rt.engine.receiveMessage(old.conversationId, content, sendingDevice ? { device: sendingDevice } : undefined)
+    const created = conversations.message(result.messageId)!
+    return c.json({ message: enrichMessage(created) }, 201)
   })
   api.post('/messages/:id/regenerate', c => {
+    const msg = requireVisibleMessage(c, c.req.param('id'))
     if (!rt.hub.resolve('router')) throw new ModelError('no_model', '主 Agent 还没有配置模型')
-    rt.engine.regenerate(c.req.param('id')); return c.json({ ok: true })
+    rt.engine.regenerate(msg.id)
+    return c.json({ ok: true })
   })
   api.get('/messages/:id', c => {
-    const message = conversations.message(c.req.param('id'))
-    if (!message) throw new HttpError(404, 'missing', 'no such message')
+    const message = requireVisibleMessage(c, c.req.param('id'))
     return c.json({ message: enrichMessage(message) })
   })
 
@@ -605,10 +692,17 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     const conversationId = c.req.query('conversation')
     const includeActions = c.req.query('includeActions') !== '0'
     const list = rt.engine.tickets(conversationId ? { threadId: rt.engine.threadOf(conversationId) } : {}).slice(0, 200)
-    const ticketViews = list.map(t => ticketView(rt.engine, t, rt.reviewer.pending(t.id), rt.agents))
+    const pendingByTicket = new Map<string, ReturnType<typeof rt.reviewer.pending>>()
+    for (const a of rt.reviewer.pending()) {
+      const bucket = pendingByTicket.get(a.ticketId)
+      if (bucket) bucket.push(a)
+      else pendingByTicket.set(a.ticketId, [a])
+    }
+    const ticketViews = list.map(t => ticketView(rt.engine, t, pendingByTicket.get(t.id) ?? [], rt.agents))
     const { runs: actions } = extractRouterActionRuns(rt.engine, rt.agents, {
       ...(conversationId ? { conversationId } : {}),
       limit: 50,
+      store: rt.store,
     })
     const merged = includeActions
       ? [...ticketViews, ...actions].sort((a, b) => {
@@ -623,7 +717,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.get('/tickets/:id', c => {
     const id = c.req.param('id')
     if (id.startsWith('act_')) {
-      const { detailsById } = extractRouterActionRuns(rt.engine, rt.agents, { limit: 200 })
+      const { detailsById } = extractRouterActionRuns(rt.engine, rt.agents, { limit: 200, store: rt.store })
       const found = detailsById.get(id)
       if (!found) throw new HttpError(404, 'missing', `没有动作记录 ${id}`)
       return c.json(found)
@@ -659,7 +753,9 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     return c.json({ ok: true })
   })
   api.get('/inbox', c => {
-    const items = rt.engine.tickets({ open: true }).map(t => ticketView(rt.engine, t, [], rt.agents)).filter(t => t.stage.startsWith('person/'))
+    const items = rt.engine.tickets({ open: true })
+      .filter(t => rt.engine.stage(t).startsWith('person/'))
+      .map(t => ticketView(rt.engine, t, [], rt.agents))
     return c.json({ items })
   })
   api.get('/router', c => c.json({ state: rt.agents.session(ROUTER_SESSION)?.state ?? 'idle', transcript: transcript(rt.agents, ROUTER_SESSION).slice(-200) }))
@@ -670,7 +766,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     '.webp': 'image/webp', '.svg': 'image/svg+xml; charset=utf-8', '.pdf': 'application/pdf' }
   const textual = (ext: string) => /^\.(md|txt|json|csv|log|ya?ml|toml|ini|py|js|ts|tsx|jsx|sh|go|rs|java|c|cpp|h|rb|php|sql|html|css|xml|svg)$/.test(ext)
   // ⌘K: conversations, what was made and what it remembers.
-  api.get('/search', c => c.json(search(rt.store, c.req.query('q') ?? '')))
+  api.get('/search', c => c.json(search(rt.store, c.req.query('q') ?? '', { includeWatchdog: isAdminOf(c) })))
   api.get('/artifacts', c => {
     const titles = new Map<string, { title: string; conversationId: string | null }>()
     const items = rt.engine.artifacts({ limit: 300 }).map(a => {
@@ -682,11 +778,27 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.get('/artifacts/:id', c => {
     const a = rt.engine.artifact(c.req.param('id'))
     if (!existsSync(a.absolute) || !statSync(a.absolute).isFile()) throw new HttpError(404, 'missing', '文件已不存在')
+    let realFile: string
+    let realRoot: string
+    try {
+      const ticket = rt.engine.ticket(a.ticketId)
+      realFile = realpathSync(a.absolute)
+      realRoot = realpathSync(ticket.directory)
+    } catch {
+      throw new HttpError(404, 'missing', '文件已不存在')
+    }
+    if (realFile !== realRoot && !realFile.startsWith(`${realRoot}${sep}`)) {
+      throw new HttpError(403, 'forbidden', '产物路径超出任务工作目录')
+    }
     const ext = extname(a.name).toLowerCase()
+    const isSvg = ext === '.svg'
     const type = MIME[ext] ?? (textual(ext) ? 'text/plain; charset=utf-8' : 'application/octet-stream')
-    const disposition = c.req.query('download') ? 'attachment' : 'inline'
-    return new Response(Readable.toWeb(createReadStream(a.absolute)) as ReadableStream, { headers: { 'content-type': type,
-      'content-disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(a.name)}`, 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'", 'cache-control': 'no-store' } })
+    const disposition = c.req.query('download') || isSvg ? 'attachment' : 'inline'
+    const csp = isSvg
+      ? "default-src 'none'; sandbox"
+      : "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+    return new Response(Readable.toWeb(createReadStream(realFile)) as ReadableStream, { headers: { 'content-type': type,
+      'content-disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(a.name)}`, 'x-content-type-options': 'nosniff', 'content-security-policy': csp, 'cache-control': 'no-store' } })
   })
 
   // Activity: what happened to every event, and what the proactive strategy decided.
@@ -781,7 +893,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       const d = JSON.parse(r.disposition || '{}') as Record<string, any>
       let ticket: { id: string; title: string; stage: string } | null = null
       const ticketId = d.startedTicket ?? d.attachedTo ?? d.deliveredTo?.[0]
-      if (ticketId) { try { const v = ticketView(rt.engine, rt.engine.ticket(ticketId)); ticket = { id: v.id, title: v.title, stage: v.stage } } catch { /* deleted */ } }
+      if (ticketId) { try { const t = rt.engine.ticket(ticketId); ticket = { id: t.id, title: t.title, stage: rt.engine.stage(t) } } catch { /* deleted */ } }
       const reply = d.answered ? conversations.message(d.answered) : undefined
       const failed = ticket?.stage === 'person/failed'
       return { id: r.id, at: r.at, outcome: dispositionText(d), ok: !failed, reply: reply ? { id: reply.id, text: reply.content.slice(0, 300), conversationId: reply.conversationId } : null, ticket }
@@ -961,7 +1073,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   // 客户端偏好镜像 (外观、主题色、界面语言、字号、减少动效、语音输入与回复朗读)
   api.get('/settings/client-prefs', c => c.json({ prefs: clientPrefs(rt.store) }))
   api.put('/settings/client-prefs', async c => {
-    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>
+    const raw = await body(c, ClientPrefsBody)
     const broadcast = raw.broadcast !== false
     const { next, patch } = saveClientPrefs(rt.store, raw)
     if (broadcast && Object.keys(patch).length > 0) {
@@ -991,7 +1103,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.delete('/conversations', c => {
     const keep = [rt.engine.mainConversation(), rt.watchdog.conversation()]
     for (const id of sideChats(rt.store, keep)) for (const t of rt.engine.tickets({ threadId: rt.engine.threadOf(id), open: true })) rt.engine.stopTask(t.id, 'person', '聊天记录已清除')
-    const removed = clearChats(rt.store, keep)
+    const removed = clearChats(rt.store, keep, rt.uploadsDir)
     rt.bus.emit({ type: 'conversation.updated', conversationId: keep[0]! })
     return c.json({ removed })
   })
@@ -1000,13 +1112,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.get('/watchdog', c => c.json({ conversationId: rt.watchdog.conversation(), state: rt.agents.session(WATCHDOG_SESSION)?.state ?? 'idle' }))
   api.post('/watchdog/run', c => c.json({ findings: rt.watchdog.tick() }))
 
-  // Browser handoff: the owner operates a task's tab from the web UI, then hands it back.
-  api.post('/browser/:ticket/handoff', c => {
-    const ticket = rt.engine.ticket(c.req.param('ticket'))
-    if (!rt.browser.hasPage(ticket.id)) throw new HttpError(409, 'conflict', '这个任务没有打开的浏览器页面')
-    rt.browser.handoffs.add(ticket.id)
-    return c.json({ ok: true })
-  })
+  // Read-only task browser inspection (used by watch.tsx)
   api.get('/browser/:ticket/screenshot', async c => {
     const ticket = rt.engine.ticket(c.req.param('ticket'))
     if (!rt.browser.hasPage(ticket.id)) throw new HttpError(404, 'missing', '没有打开的页面')
@@ -1023,27 +1129,6 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     const shot = rt.browser.stepShot(ticket.id, Number(c.req.param('n')))
     if (!shot) throw new HttpError(404, 'missing', '没有这一步的截图')
     return c.body(new Uint8Array(shot), 200, { 'content-type': 'image/jpeg', 'cache-control': 'private, max-age=86400' })
-  })
-  const BrowserInput = z.discriminatedUnion('type', [
-    z.object({ type: z.literal('click'), x: z.number().min(0).max(4000), y: z.number().min(0).max(4000) }),
-    z.object({ type: z.literal('type'), text: z.string().max(2000) }),
-    z.object({ type: z.literal('paste'), text: z.string().max(20_000) }),
-    z.object({ type: z.literal('key'), key: z.string().regex(/^[\w+]{1,30}$/) }),
-    z.object({ type: z.literal('goto'), url: z.string().url() }),
-    z.object({ type: z.literal('scroll'), dy: z.number().min(-5000).max(5000) }),
-  ])
-  api.post('/browser/:ticket/input', async c => {
-    const ticket = rt.engine.ticket(c.req.param('ticket'))
-    if (!rt.browser.handoffs.has(ticket.id)) throw new HttpError(409, 'conflict', '先点「开始接管」')
-    return c.json(await rt.browser.input(ticket.id, await body(c, BrowserInput)))
-  })
-  api.post('/browser/:ticket/return', async c => {
-    const ticket = rt.engine.ticket(c.req.param('ticket'))
-    rt.browser.handoffs.delete(ticket.id)
-    const { note } = await body(c, z.object({ note: z.string().max(1000).optional() }).optional().default({}))
-    const conversationId = rt.engine.conversationOfThread(ticket.threadId)
-    if (conversationId) rt.engine.receiveMessage(conversationId, note?.trim() || '我已经在浏览器里操作完了，交还给你，继续吧。', { replyTo: ticket.id })
-    return c.json({ ok: true })
   })
 
   // Plugins
@@ -1105,7 +1190,6 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     rt.bus.emit({ type: 'settings.updated', keys: ['mcp'] })
     return c.json({ servers, status })
   })
-  api.post('/mcp/sync', async c => c.json({ status: await rt.mcp.sync() }))
 
   // Execution settings
   const ExecutionBody = z.object({
@@ -1583,8 +1667,13 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
    * are served without one, under a random part that changes every start; they are the plugin's own static files.
    */
   app.get('/plugin-window/:id/:nonce/*', c => {
-    if (c.req.param('nonce') !== windowNonce) return c.text('not found', 404)
-    const path = decodeURIComponent(c.req.path.split('/').slice(4).join('/'))
+    if (!safeEqual(c.req.param('nonce'), windowNonce)) return c.text('not found', 404)
+    let path: string
+    try {
+      path = decodeURIComponent(c.req.path.split('/').slice(4).join('/'))
+    } catch {
+      return c.text('bad request', 400)
+    }
     if (path === '__nuonuo.js') return c.body(BRIDGE_JS, 200, { ...WINDOW_HEADERS, 'content-type': 'text/javascript; charset=utf-8' })
     let file: { body: Buffer; type: string } | undefined
     try { file = rt.plugins.windowFile(c.req.param('id'), path) } catch { file = undefined }
@@ -1593,8 +1682,10 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
 
   /** Public endpoints of sources (OAuth callbacks): no session token, so each source checks its own state parameter. */
   app.all('/plugin/:id/*', async c => {
-    const path = c.req.path.replace(new RegExp(`^/plugin/${c.req.param('id')}/`), '')
-    const res = await rt.sources.http(c.req.param('id'), c.req.raw, path, { public: true, origin: new URL(c.req.url).origin })
+    const id = c.req.param('id')
+    const prefix = `/plugin/${id}/`
+    const path = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ''
+    const res = await rt.sources.http(id, c.req.raw, path, { public: true, origin: new URL(c.req.url).origin })
     return res ?? c.text('not found', 404)
   })
 

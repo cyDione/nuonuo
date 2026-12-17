@@ -67,9 +67,6 @@ export function Sidebar({ route, open, onClose }: { route: Route; open: boolean;
   </>
 }
 
-const TOPIC_COLORS = ['#e11d48', '#0f766e', '#7c3aed', '#2563eb', '#d97706', '#be123c', '#0d9488']
-export const topicColor = (id: string) => TOPIC_COLORS[[...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % TOPIC_COLORS.length]!
-
 /** Opens what 糯糯 is up to: the right pane on wide windows, a drawer or sheet on narrow ones. */
 export function openPane(open?: boolean) {
   if (matchMedia('(min-width: 1280px)').matches) togglePane('right', open)

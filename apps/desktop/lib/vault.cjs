@@ -10,11 +10,17 @@ function createVault(filePath, safeStorage) {
   const keyPath = join(dirname(filePath), 'vault.key')
   let cachedKey = null
 
-  const canUseSafeStorage = () => Boolean(
-    safeStorage
-    && typeof safeStorage.isEncryptionAvailable === 'function'
-    && safeStorage.isEncryptionAvailable(),
-  )
+  const canUseSafeStorage = () => {
+    if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== 'function' || !safeStorage.isEncryptionAvailable()) {
+      return false
+    }
+    // On Linux without a keyring daemon (gnome-keyring/kwallet), Electron safeStorage falls back to `basic_text`,
+    // which encrypts with Chromium's hardcoded `'peanuts'` password. Prefer our AES-256-GCM + mode-0600 key file instead.
+    if (typeof safeStorage.getSelectedStorageBackend === 'function' && safeStorage.getSelectedStorageBackend() === 'basic_text') {
+      return false
+    }
+    return true
+  }
 
   function readExistingFileKey() {
     if (cachedKey) return cachedKey

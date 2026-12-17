@@ -19,6 +19,9 @@
 # the command, the folder and the systemd unit. The service moves the data directory (~/.super-assistant) itself.
 set -euo pipefail
 
+say() { printf '%s\n' "$*" >&2; }
+die() { say "error: $*"; exit 1; }
+
 repo="cyDione/nuonuo"
 # SUPER_ASSISTANT_VERSION: an older version's updater runs this script with it.
 version="${NUONUO_VERSION:-${SUPER_ASSISTANT_VERSION:-}}"
@@ -46,9 +49,6 @@ prefix="${NUONUO_PREFIX:-$HOME/.local/share/nuonuo}"
 bin_dir="${NUONUO_BIN_DIR:-$HOME/.local/bin}"
 legacy_prefix="$HOME/.local/share/super-assistant"
 legacy_unit="$HOME/.config/systemd/user/super-assistant.service"
-
-say() { printf '%s\n' "$*" >&2; }
-die() { say "error: $*"; exit 1; }
 
 os="$(uname -s)"
 case "$os" in
@@ -89,6 +89,31 @@ if [ -z "$local_archive" ]; then
     || die "could not read the release from GitHub (${version:-latest}); check your network, or try again later if the API rate limit was hit"
 fi
 asset() { grep -o '"browser_download_url": *"[^"]*/nuonuo-[^"]*-'"$1"'"' "$tmp/release.json" | head -n1 | sed 's/^"browser_download_url": *"\([^"]*\)"$/\1/'; }
+asset_sha256() {
+  local target_url="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+data=json.load(open(sys.argv[1]))
+for a in data.get("assets",[]):
+  if a.get("browser_download_url")==sys.argv[2]:
+    d=a.get("digest") or ""
+    if d.startswith("sha256:"): print(d[7:])
+    break' "$tmp/release.json" "$target_url" 2>/dev/null || true
+  fi
+}
+verify_sha256() {
+  local file="$1" expected="$2"
+  [ -n "$expected" ] || return 0
+  local actual=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  else
+    return 0
+  fi
+  [ "$actual" = "$expected" ] || die "SHA-256 verification failed for $(basename "$file") (expected $expected, got $actual)"
+}
 
 if [ "$os" = Darwin ] && [ "$component" != "server" ]; then
   app_name="Nuonuo.app"
@@ -107,6 +132,7 @@ if [ "$os" = Darwin ] && [ "$component" != "server" ]; then
     [ -n "$asset_url" ] || die "the release has no mac-$arch app"
     say "downloading $(basename "$asset_url")…"
     curl -fSL --progress-bar "$asset_url" -o "$tmp/app.zip" || die "download failed: $asset_url"
+    verify_sha256 "$tmp/app.zip" "$(asset_sha256 "$asset_url")"
     zip_path="$tmp/app.zip"
     label_ver="${version:-$(basename "$asset_url" | sed 's/^nuonuo-\(.*\)-mac-.*$/v\1/')}"
   fi
@@ -142,6 +168,7 @@ else
   [ -n "$asset_url" ] || die "the release has no $pkg_os-$arch server package"
   say "downloading $(basename "$asset_url")…"
   curl -fSL --progress-bar "$asset_url" -o "$tmp/nuonuo-$pkg_os-$arch.tar.gz" || die "download failed: $asset_url"
+  verify_sha256 "$tmp/nuonuo-$pkg_os-$arch.tar.gz" "$(asset_sha256 "$asset_url")"
   archive="$(ls "$tmp"/nuonuo-*"$pkg_os"-"$arch".tar.gz | head -n1)"
 fi
 mkdir -p "$tmp/x"

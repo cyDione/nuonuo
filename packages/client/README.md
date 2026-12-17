@@ -1,40 +1,54 @@
 # @nuonuo/client
 
-Nuonuo（糯糯）[客户端接入协议 v1](../../docs/11-client-protocol.md) 的 SDK。零依赖，只用 `fetch`、`ReadableStream` 和 `TextDecoder`，Node 18+、Deno、Bun、浏览器、React Native，以及手表、电视、车机上的 webview 都能直接用。
+Nuonuo（糯糯）统一公开协议 `/v1/*`（Protocol v2，见 [`docs/11-client-protocol.md`](../../docs/11-client-protocol.md)）的 TypeScript SDK。零外部依赖，仅需标准 `fetch`、`ReadableStream` 和 `TextDecoder`，可直接运行于 Node 18+、Deno、Bun、浏览器、Electron、React Native 以及嵌入式 WebView。
 
 ```ts
-import { NuonuoClient } from '@nuonuo/client'
+import { NuonuoClient, parsePairUri } from '@nuonuo/client'
 
-// 1. 在电脑上运行 `nuonuo pair` 得到配对码，然后在设备上：
-const { token } = await NuonuoClient.pair('http://192.168.1.5:7420', 'K7QF-2M9D', { name: '客厅音箱', kind: 'speaker' })
-// 把 token 存进钥匙串或加密存储
+// 1. 在服务端运行 `nuonuo pair --admin --qr` 获得配对码或 `nuonuo://pair?...` 连接串
+const auth = await NuonuoClient.pair('https://nuonuo.example.com', 'K7QF-2M9D', {
+  name: '客厅音箱',
+  kind: 'speaker',
+})
+// 将 auth.refreshToken 存入系统钥匙串或加密存储（不要存明文）
 
-// 2. 之后：
-const nuonuo = new NuonuoClient({ baseUrl: 'http://192.168.1.5:7420', token })
-const hello = await nuonuo.hello()            // 协议版本、糯糯的名字和头像、这台设备的权限
+// 2. 创建客户端（自动在 401 时单飞轮换 accessToken / refreshToken）
+const nuonuo = new NuonuoClient({
+  baseUrl: 'https://nuonuo.example.com',
+  accessToken: auth.accessToken,
+  refreshToken: auth.refreshToken,
+  onTokensUpdated: bundle => saveRefreshToken(bundle.refreshToken),
+  onAuthLost: err => promptReLogin(err),
+})
 
+const hello = await nuonuo.hello()
 const reply = await nuonuo.ask('明天要带伞吗？', { onProgress: m => speak(m.text) })
-speak(reply.text)                               // 等的是最终回答（final: true）
+speak(reply.text)
 
-for await (const e of nuonuo.events()) {        // 自动重连
-  if (e.type === 'reply.delta') render(e.text)  // 到目前为止的全文
-  if (e.type === 'message') show(e.message)
+// 3. 实时事件流（基于 fetch SSE，支持 Last-Event-ID 断线重连与 401 自动刷新）
+for await (const e of nuonuo.events()) {
+  if (e.type === 'message' && e.message) show(e.message)
   if (e.type === 'notice') notify(e.notice.title, e.notice.body)
-  if (e.type === 'approval' && e.op === 'requested') askOwner(e.approval)  // 配对时需带 --approvals
+  if (e.type === 'approval' && e.op === 'requested') askOwner(e.approval)
 }
 ```
 
 | 方法 | 说明 |
 |---|---|
-| `NuonuoClient.pair(baseUrl, code, device)` | 用配对码换设备令牌 |
-| `hello()` | 握手：协议版本、`features`、主对话 id |
-| `conversations()` / `createConversation(title?)` | 话题列表 / 新话题 |
-| `messages(conversation = 'main', { after, limit })` | 历史消息；`after` 用于断线后补齐 |
-| `send(text, { conversation, attachments, clientId })` | 发消息（自动带幂等键） |
-| `ask(text, { onProgress, timeoutMs })` / `waitForReply(message)` | 发送并等最终回答 |
-| `upload(blob, name)` / `attachmentUrl(id)` | 附件 |
-| `approvals()` / `decide(id, approve, note?)` | 回答「要不要做」 |
-| `markRead(conversation)` / `forget()` | 标记已读 / 退出配对 |
-| `events({ conversation, signal })` | 实时事件（SSE，基于 fetch，可带鉴权头） |
+| `NuonuoClient.discover(baseUrl)` | 探测服务端版本与启用的认证方式（`pairing` / `password` / `passkey`） |
+| `NuonuoClient.pair(baseUrl, code, device)` | 用一次性配对码换取 `accessToken` + 轮换 `refreshToken` |
+| `NuonuoClient.loginWithPassword(baseUrl, password, device)` | 使用服务端主人密码登录并获取令牌对 |
+| `parsePairUri(uri)` | 解析二维码/深链中的 `nuonuo://pair?server=...&code=...` |
+| `hello()` / `state()` | 握手信息（协议版本、`features`、主对话 id）与实时状态快照 |
+| `conversations()` / `createConversation(title?)` | 话题列表 / 创建新话题 |
+| `messages(conversation, { after, limit })` / `message(id)` | 读取历史消息或按 ID 获取单条消息 |
+| `send(text, { conversation, attachments, clientId })` | 发消息（自动带幂等 `clientId`） |
+| `ask(text, { onProgress, timeoutMs })` / `waitForReply(message)` | 发送并等待最终回复（支持纯文本、Surface 卡片及非终态转终态更新） |
+| `stopConversation(conversation)` / `markRead(conversation)` | 停止当前话题运行 / 标记已读 |
+| `upload(blob, name, conversationId?)` / `resourceTicket(path, maxUses?)` | 上传附件 / 申请 30 秒单路径资源票据（用于下载或沙箱 iframe） |
+| `tickets()` / `ticket(id)` / `approvals()` / `decide(id, approve, opts?)` | 查看任务与审批，回答「要不要做」 |
+| `surfaceCatalog()` / `submitSurfaceAction(surfaceId, actionId, values?)` | 查询 Surface 组件目录并提交交互卡片动作 |
+| `devices()` / `refresh()` / `logout()` | 查看已配对设备 / 手动轮换令牌 / 登出并吊销当前会话 |
+| `events({ conversation, lastEventId, signal, reconnect })` | 实时事件流（SSE） |
 
-出错时抛 `NuonuoError`，带 `status` 和 `code`（见协议文档的错误表）。401 表示设备已被移除，需要重新配对。
+出错时抛出 `NuonuoError`（含 `status` 与 `code`）。当 `refreshToken` 失效或被吊销时，SDK 会触发 `onAuthLost` 回调并抛出 401 错误，提示重新认证。

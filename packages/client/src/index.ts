@@ -371,6 +371,7 @@ export async function* parseSSE(body: ReadableStream<Uint8Array>, signal?: Abort
     }
   } finally {
     signal?.removeEventListener('abort', onAbort)
+    void reader.cancel().catch(() => undefined)
   }
 }
 
@@ -498,6 +499,10 @@ export class NuonuoClient {
     return (await this.request<{ messages: Message[] }>('GET', `/conversations/${encodeURIComponent(conversation)}/messages${qs ? `?${qs}` : ''}`)).messages
   }
 
+  async message(id: string): Promise<Message> {
+    return (await this.request<{ message: Message }>('GET', `/messages/${encodeURIComponent(id)}`)).message
+  }
+
   async send(text: string, opts: { conversation?: string; attachments?: string[]; clientId?: string } = {}): Promise<Message> {
     const clientId = opts.clientId ?? randomId()
     return (await this.request<{ message: Message }>('POST', `/conversations/${encodeURIComponent(opts.conversation ?? 'main')}/messages`, {
@@ -514,13 +519,33 @@ export class NuonuoClient {
   async waitForReply(after: Message, opts: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal; onProgress?: (m: Message) => void } = {}): Promise<Message> {
     const deadline = Date.now() + (opts.timeoutMs ?? 120_000)
     let cursor = after.id
+    const pendingIds = new Set<string>()
+    const reportedProgress = new Set<string>()
+    const hasContent = (m: Message) => Boolean(m.text.trim() || m.surface)
     while (Date.now() < deadline) {
       if (opts.signal?.aborted) throw new NuonuoError(0, 'aborted', '已取消')
+      for (const id of [...pendingIds]) {
+        try {
+          const updated = await this.message(id)
+          if (updated.recalled) {
+            pendingIds.delete(id)
+            continue
+          }
+          if (hasContent(updated) && updated.final) return updated
+        } catch (error) {
+          if (error instanceof NuonuoError && error.status === 404) pendingIds.delete(id)
+          else throw error
+        }
+      }
       const next = await this.messages(after.conversationId, { after: cursor, limit: 50 })
       for (const m of next) {
-        if (m.role !== 'assistant' || !m.text.trim()) continue
+        if (m.role !== 'assistant' || m.recalled || !hasContent(m)) continue
         if (m.final) return m
-        opts.onProgress?.(m)
+        pendingIds.add(m.id)
+        if (!reportedProgress.has(m.id)) {
+          reportedProgress.add(m.id)
+          opts.onProgress?.(m)
+        }
       }
       if (next.length) cursor = next[next.length - 1]!.id
       await sleep(opts.intervalMs ?? 1_500, opts.signal)

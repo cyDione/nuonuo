@@ -13,7 +13,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { api, type Persona } from './api'
 import { locale, tx } from './i18n'
 import { Avatar, usePersona } from './persona'
-import { usePrefs } from './prefs'
+import { useIsDark } from './prefs'
 import { Switch } from './skills'
 import { cx, Seg } from './ui'
 
@@ -73,33 +73,6 @@ export function resolveTone(raw?: Partial<ToneState> | { x: number; y: number } 
   const rawStrength = raw && 'strength' in raw && typeof raw.strength === 'number' && Number.isFinite(raw.strength) ? raw.strength : undefined
   const strength = id === 'natural' ? 0 : rawStrength !== undefined ? clamp(rawStrength > 1 ? rawStrength / 100 : rawStrength, 0, 1) : round2(dist)
   return { x, y, id, label: TONE_NAME[id](), strength }
-}
-
-function useIsDark(): boolean {
-  const { theme } = usePrefs()
-  const compute = () => {
-    if (typeof document === 'undefined') return false
-    const root = document.documentElement
-    if (root.dataset.theme === 'light') return false
-    if (root.dataset.theme === 'dark' || root.classList.contains('dark')) return true
-    if (theme === 'dark') return true
-    if (theme === 'light') return false
-    return typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches
-  }
-  const [dark, setDark] = useState(compute)
-  useEffect(() => {
-    setDark(compute())
-    const mq = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null
-    const update = () => setDark(compute())
-    mq?.addEventListener?.('change', update)
-    const obs = typeof MutationObserver !== 'undefined' ? new MutationObserver(update) : null
-    obs?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] })
-    return () => {
-      mq?.removeEventListener?.('change', update)
-      obs?.disconnect()
-    }
-  }, [theme])
-  return dark
 }
 
 const moodShort = (v: number) => v < -0.55 ? tx('低落') : v < -0.15 ? tx('有点闷') : v <= 0.25 ? tx('平静') : v < 0.65 ? tx('开心') : tx('很开心')

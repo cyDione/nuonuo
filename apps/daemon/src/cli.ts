@@ -20,7 +20,6 @@ import { findDockerHost, widenPath } from './shell-env'
 adoptLegacyEnv()
 loadEnvFile(homeDir())
 adoptLegacyEnv()
-widenPath()
 
 const program = new Command('nuonuo').version(VERSION).description('Nuonuo 服务端（统一 /v1 协议，默认纯 API 模式，加 --web 开启 WebUI）')
 const entry = fileURLToPath(import.meta.url)
@@ -118,6 +117,7 @@ program.command('start').description('启动服务（默认纯 API 模式，监�
   .option('--no-open', '不自动打开浏览器')
   .option('--dev', '开发模式')
   .action(async (opts: StartOpts) => {
+    widenPath()
     const move = migrateLegacyHome()
     if (move.moved) console.log(`数据目录已从 ${move.from} 移到 ${move.to}`)
     else if (move.reason) console.warn(move.reason)
@@ -203,6 +203,7 @@ program.command('restart').description('重启服务（在后台运行）')
   .option('--web', '开启 WebUI')
   .option('--no-web', '关闭 WebUI')
   .action(async (opts: { host?: string; port?: number; web?: boolean }) => {
+    widenPath()
     const config = resolveConfig()
     if (await stopRunning(config.home)) console.log('已停止')
     await startInBackground({ ...opts, open: false })
@@ -245,6 +246,7 @@ program.command('status').description('查看服务是否在运行').action(asyn
 })
 
 program.command('doctor').description('检查运行环境').action(async () => {
+  widenPath()
   const config = resolveConfig()
   const rt = await createRuntime(config, { lock: false })
   try {
@@ -341,7 +343,7 @@ authCmd.command('set-password <password>').description('设置或修改 Owner �
       await localAdminApi('/auth/password', { method: 'POST', body: JSON.stringify({ password }) })
     } else {
       const rt = await createRuntime(config, { lock: false })
-      try { rt.auth.setPassword(password) } finally { await rt.close() }
+      try { await rt.auth.setPassword(password) } finally { await rt.close() }
     }
     console.log('Owner 密码已更新（scrypt 哈希存储）')
   } catch (error) { console.error((error as Error).message); process.exitCode = 1 }

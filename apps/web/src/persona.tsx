@@ -183,9 +183,3 @@ export function statusLine(tickets: Ticket[], routerState?: string): { text: str
   if (routerState === 'running') return { text: tx('在想…'), tone: 'thinking' }
   return { text: tx('在线'), tone: 'idle' }
 }
-
-/** 早上好 / 下午好 …, for the greeting on the main conversation's empty screen. */
-export function greeting(now = new Date()) {
-  const h = now.getHours()
-  return h < 5 ? tx('夜深了') : h < 11 ? tx('早上好') : h < 13 ? tx('中午好') : h < 18 ? tx('下午好') : tx('晚上好')
-}

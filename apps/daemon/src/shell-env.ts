@@ -7,7 +7,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { basename, delimiter, join } from 'node:path'
 
 const MARK = '__NUONUO_PATH__'
 
@@ -27,10 +27,18 @@ export function mergePath(current: string | undefined, ...extra: (string | undef
   return [...seen].join(delimiter)
 }
 
+export function loginShellPathCommand(shell: string): { args: string[] } {
+  if (basename(shell) === 'fish') {
+    return { args: ['-ilc', `printf '%s%s%s' ${MARK} (string join ${delimiter} $PATH) ${MARK}`] }
+  }
+  return { args: ['-ilc', `printf '%s%s%s' ${MARK} "$PATH" ${MARK}`] }
+}
+
 function loginShellPath(): string[] {
   const shell = process.env.SHELL || '/bin/zsh'
   try {
-    const out = execFileSync(shell, ['-ilc', `printf '%s%s%s' ${MARK} "$PATH" ${MARK}`], { encoding: 'utf8', timeout: 4_000, stdio: ['ignore', 'pipe', 'ignore'] })
+    const { args } = loginShellPathCommand(shell)
+    const out = execFileSync(shell, args, { encoding: 'utf8', timeout: 4_000, stdio: ['ignore', 'pipe', 'ignore'] })
     return out.split(MARK)[1]?.split(delimiter) ?? []
   } catch { return [] }
 }

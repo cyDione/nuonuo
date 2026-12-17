@@ -4,13 +4,12 @@
  * - everything else — what was done, step by step — is one click away in the lazy-loaded TaskDrawer, never in the conversation.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Clock, Globe, Hand, Loader2, MessageCircleQuestion, OctagonX, Repeat, RotateCcw, ShieldAlert } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Globe, Hand, MessageCircleQuestion, Repeat, RotateCcw, ShieldAlert } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
 import { api, ApiError, type ApprovalItem, type Stage, type Ticket, type TicketDetail } from './api'
 import { getConnection } from './connection'
 import { SurfaceView } from './surface'
-import { openTask } from './live'
-import { Button, cx } from './ui'
+import { Button } from './ui'
 import { tx } from './i18n'
 
 const LazyHandoffModal = lazy(() => import('./handoff').then(m => ({ default: m.HandoffModal })))
@@ -109,23 +108,6 @@ export function computeTicketRunning(
   if (!t) return Boolean(liveRunning || d?.running)
   if (t.stage === 'ended' || Boolean(t.ended)) return false
   return Boolean(liveRunning || d?.running || t.stage === 'working' || t.stage === 'queued')
-}
-
-const TONE: Record<Stage, string> = {
-  'person/approve': 'text-warn', 'person/answer': 'text-warn', 'person/blocked': 'text-warn', 'person/failed': 'text-danger',
-  queued: 'text-muted', working: 'text-accent', idle: 'text-muted', ended: 'text-faint',
-}
-
-export function StateIcon({ t, size = 14 }: { t: Ticket; size?: number }) {
-  const cls = cx('shrink-0', TONE[t.stage])
-  if (t.stage === 'working') return <Loader2 size={size} className={cx(cls, 'animate-spin')} />
-  if (t.stage === 'person/approve') return <ShieldAlert size={size} className={cls} />
-  if (t.stage === 'person/answer') return <MessageCircleQuestion size={size} className={cls} />
-  if (t.stage === 'person/blocked') return <Hand size={size} className={cls} />
-  if (t.stage === 'person/failed') return <AlertTriangle size={size} className={cls} />
-  if (t.stage === 'queued') return <Clock size={size} className={cls} />
-  if (t.stage === 'ended') return t.ended?.outcome === 'completed' ? <CheckCircle2 size={size} className="shrink-0 text-ok" /> : <OctagonX size={size} className={cls} />
-  return <CircleDot size={size} className={cls} />
 }
 
 /**
@@ -263,18 +245,3 @@ export function LearnedNote({ l, onUndone }: { l: Learned; name?: string; onUndo
 }
 
 const Tile = ({ children }: { children: React.ReactNode }) => <span className="flex size-7 shrink-0 items-center justify-center rounded-[10px] bg-warn-soft text-warn">{children}</span>
-
-/** Work going on for this conversation, as small chips above the composer; each opens what was done. */
-export function WorkingLine({ tickets }: { tickets: Ticket[] }) {
-  if (!tickets.length) return null
-  return <div className="flex flex-wrap gap-2">
-    {tickets.map(t => <button key={t.id} onClick={() => openTask(t.id)} className="press anim-rise group flex max-w-full min-w-0 items-center gap-2 rounded-full border border-line bg-card py-1.5 pr-2.5 pl-2.5 text-xs text-muted shadow-[var(--shadow-sheet)] hover:text-fg">
-      {t.stage === 'queued' ? <Clock size={14} className="shrink-0 text-accent" /> : <Loader2 size={14} className="shrink-0 animate-spin text-accent" />}
-      <span className="truncate font-medium">{t.title}</span>
-      <span className="progress hidden h-1 w-10 shrink-0 sm:block" />
-      <ChevronRight size={13} className="shrink-0 text-faint transition-transform duration-200 ease-out group-hover:translate-x-0.5" />
-    </button>)}
-  </div>
-}
-
-export const fmtSize = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`)

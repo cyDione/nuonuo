@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import type { Message } from './api'
+import { safeExternalUrl, type Message, type Ticket } from './api'
 import {
+  computeAwaitingDelivery,
   filterVisibleMessages,
   INITIAL_VISIBLE_MESSAGES,
   LOAD_MORE_STEP,
@@ -117,5 +118,70 @@ describe('sliceMessageWindow', () => {
 
   it('returns empty window for empty input', () => {
     expect(sliceMessageWindow([], 80)).toEqual({ hiddenCount: 0, startIndex: 0, visible: [] })
+  })
+})
+
+describe('safeExternalUrl & computeAwaitingDelivery', () => {
+  it('filters dangerous URL schemes while preserving safe http(s) and optional mailto URLs', () => {
+    expect(safeExternalUrl('https://example.com/a?b=1')).toBe('https://example.com/a?b=1')
+    expect(safeExternalUrl('http://127.0.0.1:7420/page')).toBe('http://127.0.0.1:7420/page')
+    expect(safeExternalUrl('mailto:user@example.com')).toBeNull()
+    expect(safeExternalUrl('mailto:user@example.com', { allowMailto: true })).toBe('mailto:user@example.com')
+    expect(safeExternalUrl('javascript:alert(1)')).toBeNull()
+    expect(safeExternalUrl('data:text/html,<script>alert(1)</script>')).toBeNull()
+    expect(safeExternalUrl('file:///etc/passwd')).toBeNull()
+    expect(safeExternalUrl('')).toBeNull()
+  })
+
+  it('ignores non-completed tickets and converges awaitingDelivery to false once 60s expires', () => {
+    const now = 1_700_000_100_000
+    const mkTicket = (ended: Ticket['ended']): Ticket => ({
+      id: 't1',
+      title: 'Test',
+      name: 'Test',
+      note: null,
+      stage: 'ended',
+      stageLabel: '已结束',
+      conversationId: 'c1',
+      source: 'webchat',
+      directory: '',
+      latestReport: null,
+      attention: null,
+      approvals: [],
+      ended,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+      proactive: false,
+      why: null,
+    })
+
+    // Stopped / dropped tickets never trigger awaitingDelivery polling.
+    expect(computeAwaitingDelivery([mkTicket({ at: now - 5_000, by: 'owner', outcome: 'stopped' })], [], now)).toEqual({
+      awaiting: false,
+      expiresAt: null,
+    })
+    expect(computeAwaitingDelivery([mkTicket({ at: now - 5_000, by: 'owner', outcome: 'dropped' })], [], now)).toEqual({
+      awaiting: false,
+      expiresAt: null,
+    })
+
+    // Recently completed ticket without assistant reply -> awaiting with deterministic expiresAt.
+    const completed = mkTicket({ at: now - 10_000, by: 'router', outcome: 'completed' })
+    expect(computeAwaitingDelivery([completed], [], now)).toEqual({
+      awaiting: true,
+      expiresAt: now + 50_000,
+    })
+
+    // Once delivery result message arrives -> stops awaiting immediately.
+    expect(computeAwaitingDelivery([completed], [msg({ id: 'a1', role: 'assistant', ticketId: 't1', meta: { result: { ticketId: 't1', title: 'Test', status: 'ready' } }, createdAt: now - 2_000 })], now)).toEqual({
+      awaiting: false,
+      expiresAt: null,
+    })
+
+    // Once 60s window expires -> converges to false.
+    expect(computeAwaitingDelivery([completed], [], now + 50_001)).toEqual({
+      awaiting: false,
+      expiresAt: null,
+    })
   })
 })

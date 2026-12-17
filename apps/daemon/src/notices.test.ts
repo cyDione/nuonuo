@@ -76,6 +76,13 @@ describe('notice sinks', () => {
       ticketConversation: () => null, sinks: [failing, { id: 'a', deliver: x => got.push(x.kind) }] })
     notices.test()
     expect(got).toEqual(['test'])
+
+    // Internal watchdog conversation messages must never emit user notices.
+    store.db.insert(schema.conversations).values({ id: 'watchdog', title: 'watchdog', source: 'watchdog', createdAt: 1, updatedAt: 1 }).run()
+    const wdMsgId = newId('msg')
+    store.db.insert(schema.messages).values({ id: wdMsgId, conversationId: 'watchdog', role: 'assistant', content: 'internal probe', createdAt: 2 }).run()
+    bus.emit({ type: 'message.created', conversationId: 'watchdog', messageId: wdMsgId })
+    expect(got).toEqual(['test'])
   })
 })
 
@@ -108,7 +115,7 @@ describe('data and privacy', () => {
     marker('s1', 'tool-start', old); marker('s1', 'tool-end', old); marker('s1', 'compacted', old); marker('s2', 'tool-start', old); marker('s1', 'tool-start', now)
     q("INSERT INTO session_events (session_id, kind, payload, at) VALUES ('s1','message','{}',?)", old)
     q("INSERT INTO blobs (id, kind, content, meta, created_at) VALUES ('blob_old','x','a','{}',?), ('blob_new','x','b','{}',?)", old, now)
-    expect(pruneRuntime(store, now)).toEqual({ inbox: 1, jobs: 1, markers: 2, blobs: 1 })
+    expect(pruneRuntime(store, now)).toEqual({ inbox: 1, jobs: 1, markers: 2, blobs: 1, authSessions: 0, uploads: 0 })
     expect((store.sqlite.prepare('SELECT id FROM blobs').all() as { id: string }[]).map(r => r.id)).toEqual(['blob_new'])
     expect((store.sqlite.prepare('SELECT id FROM jobs ORDER BY id').all() as { id: string }[]).map(r => r.id)).toEqual(['j2', 'j3'])
     expect(store.sqlite.prepare('SELECT COUNT(*) AS n FROM session_events').get()).toEqual({ n: 4 })

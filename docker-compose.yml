@@ -4,7 +4,7 @@ services:
     container_name: nuonuo-server
     restart: unless-stopped
     ports:
-      - "${NUONUO_PORT:-7420}:7420"
+      - "${NUONUO_BIND:-127.0.0.1}:${NUONUO_PORT:-7420}:7420"
     environment:
       NUONUO_HOST: "0.0.0.0"
       NUONUO_PORT: "7420"

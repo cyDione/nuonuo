@@ -7,7 +7,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, ChevronLeft, Copy, ExternalLink, RefreshCw } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { api, type FieldSpec, type ProactiveSettings, type SourceAction, type SourceInfo } from '../api'
+import { api, safeExternalUrl, type FieldSpec, type ProactiveSettings, type SourceAction, type SourceInfo } from '../api'
 import { authedFetch } from '../connection'
 import { SourceIcon } from '../icons'
 import { Area, Block, Btn, Foot, NumberInput, Page, Row, SaveBar, Section, SelectInput, TextInput, Toggle } from './kit'
@@ -99,7 +99,8 @@ function SourceDetail({ s }: { s: SourceInfo }) {
       {advanced && more.map(f => <FieldRow key={f.key} f={f} value={config[f.key]} onChange={v => set(f.key, v)} />)}
       {other.length > 0 && <Row label={tx('操作')}>{other.map(a => <Btn key={a.id} disabled={dirty} onClick={async () => {
         const data = await runAction(s.id, a)
-        if (data?.url) location.href = data.url
+        const safeUrl = safeExternalUrl(data?.url)
+        if (safeUrl) location.href = safeUrl
         else void refresh()
       }}>{a.label}</Btn>)}</Row>}
       {s.enabled && s.fields.length > 0 && <Row label={tx('上次同步')} sub={<>{s.health.at ? new Date(s.health.at).toLocaleString(locale) : tx('还没有')}{facts.length ? ` · ${facts.join(' · ')}` : ''}
@@ -145,13 +146,15 @@ function Authorization({ s, onDone }: { s: SourceInfo; onDone(): void }) {
         setError(undefined)
         const data = await runAction(s.id, a)
         if (!data) return
-        if (data.url) location.href = data.url
-        else if (data.device) { setDevice(data.device); setCopied(false); window.open(data.device.verificationUri, '_blank', 'noopener') }
+        const safeUrl = safeExternalUrl(data.url)
+        const safeVerify = safeExternalUrl(data.device?.verificationUri)
+        if (safeUrl) location.href = safeUrl
+        else if (data.device) { setDevice(data.device); setCopied(false); if (safeVerify) window.open(safeVerify, '_blank', 'noopener,noreferrer') }
         else onDone()
       }}>{a.label}</Btn>)}
     </Row>
     {device && <Block className="text-[13px]">
-      <div>{tx('在打开的页面（')}<a href={device.verificationUri} target="_blank" rel="noopener" className="inline-flex items-center gap-0.5 text-accent">{device.verificationUri.replace(/^https?:\/\//, '')}<ExternalLink size={12} /></a>{tx('）输入这个验证码并同意授权：')}</div>
+      <div>{tx('在打开的页面（')}{safeExternalUrl(device.verificationUri) ? <a href={safeExternalUrl(device.verificationUri)!} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-0.5 text-accent">{device.verificationUri.replace(/^https?:\/\//, '')}<ExternalLink size={12} /></a> : <span className="font-mono">{device.verificationUri}</span>}{tx('）输入这个验证码并同意授权：')}</div>
       <div className="mt-2.5 flex items-center gap-3">
         <span className="font-mono text-2xl tracking-widest select-all">{device.userCode}</span>
         <Btn onClick={() => { void navigator.clipboard?.writeText(device.userCode); setCopied(true) }}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? tx('已复制') : tx('复制')}</Btn>
@@ -165,7 +168,10 @@ function Authorization({ s, onDone }: { s: SourceInfo; onDone(): void }) {
 /** One field of a generated settings form (sources, plugins). */
 export function FieldRow({ f, value, onChange }: { f: FieldSpec; value: any; onChange(v: unknown): void }) {
   const sub = <>{f.type === 'secret' && value === '••••••' ? tx('已存在钥匙串里；清空后保存会删除') : f.hint}
-    {f.links?.map(l => <a key={l.href} href={l.href} target="_blank" rel="noopener" className="ml-1.5 inline-flex items-center gap-0.5 text-accent">{l.label}<ExternalLink size={11} /></a>)}</>
+    {f.links?.map(l => {
+      const href = safeExternalUrl(l.href, { allowMailto: true })
+      return href ? <a key={l.href} href={href} target="_blank" rel="noopener noreferrer" className="ml-1.5 inline-flex items-center gap-0.5 text-accent">{l.label}<ExternalLink size={11} /></a> : null
+    })}</>
   switch (f.type) {
     case 'switch': return <Row label={f.label} sub={sub}><Toggle label={f.label} checked={Boolean(value)} onChange={onChange} /></Row>
     case 'list': return <Block>

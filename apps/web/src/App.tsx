@@ -12,7 +12,7 @@ import { PaneDrawer, RightPane, setPaneTab } from './RightPane'
 import { openPane } from './Sidebar'
 import { Pane, Resizer, togglePane, TopBar, useDesktopChrome, usePaneShortcuts, useResponsivePanes, useScrollingClass } from './shell'
 import { Avatar, BRAND, Mascot, statusLine, usePersona } from './persona'
-import { cx, IconButton } from './ui'
+import { cx, ErrorBoundary, IconButton } from './ui'
 import { useSettingsShortcut } from './More'
 import { SearchButton, SearchDialog } from './search'
 import { tx } from './i18n'
@@ -59,7 +59,7 @@ export function App() {
 
   if (conn.status === 'booting') return <Splash />
   if (conn.status === 'unauthenticated' || (health.error instanceof ApiError && health.error.status === 401)) {
-    return <Suspense fallback={<Splash />}><Connect /></Suspense>
+    return <ErrorBoundary resetKey="connect"><Suspense fallback={<Splash />}><Connect /></Suspense></ErrorBoundary>
   }
   if (conn.status === 'offline') return <Offline message={conn.error || tx('服务端当前不可达')} />
   if (health.isPending) return <Splash />
@@ -71,7 +71,7 @@ export function App() {
     {insecure && <div className="flex items-center justify-center gap-2 bg-warn-soft px-3 py-1 text-[11px] text-warn">
       <span>{tx('当前通过非加密 HTTP 连接远程服务（{0}），生产环境请改用 HTTPS 或 Tailscale。', conn.baseUrl)}</span>
     </div>}
-    {route.page === 'quick' ? <Suspense fallback={null}><QuickAsk /></Suspense> : <Layout route={route} nav={nav} setNav={setNav} />}
+    {route.page === 'quick' ? <ErrorBoundary resetKey="quick"><Suspense fallback={null}><QuickAsk /></Suspense></ErrorBoundary> : <Layout route={route} nav={nav} setNav={setNav} />}
   </Shell>
 }
 
@@ -82,7 +82,7 @@ function Layout({ route, nav, setNav }: { route: ReturnType<typeof useRoute>; na
   useSettingsShortcut()
   // 设置 has the window to itself, with its own sidebar and 返回聊天.
   if (route.page === 'settings') {
-    return <><Suspense fallback={null}><Settings tab={route.tab} {...(route.item ? { item: route.item } : {})} /></Suspense><SearchDialog /></>
+    return <><ErrorBoundary resetKey={`settings:${route.tab}:${route.item ?? ''}`}><Suspense fallback={null}><Settings tab={route.tab} {...(route.item ? { item: route.item } : {})} /></Suspense></ErrorBoundary><SearchDialog /></>
   }
   const chat = route.page === 'chat'
   return <div className="sky-stage relative flex h-dvh overflow-hidden">
@@ -97,9 +97,9 @@ function Layout({ route, nav, setNav }: { route: ReturnType<typeof useRoute>; na
         <TopBar className="max-md:hidden" />
         <div key={route.page === 'chat' ? `c${route.id ?? (route.main ? 'main' : 'new')}` : route.page} className="min-h-0 flex-1">
           {chat ? (route.main ? <MainChat /> : <Chat key={route.id ?? 'new'} id={route.id} />)
-            : <Suspense fallback={null}>
+            : <ErrorBoundary resetKey={route.page}><Suspense fallback={null}>
               {route.page === 'activity' ? <Activity /> : route.page === 'library' ? <Library /> : route.page === 'goals' ? <GoalsPage /> : route.page === 'ideas' ? <IdeasPage /> : null}
-            </Suspense>}
+            </Suspense></ErrorBoundary>}
         </div>
       </div>
       <div className="contents max-xl:hidden">

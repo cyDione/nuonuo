@@ -6,8 +6,11 @@
  */
 import type { AgentRuntime } from '@nuonuo/agent-runtime'
 import { ROUTER_SESSION, STAGE_LABEL, type Engine } from '@nuonuo/core'
-import { partialString } from './events'
+import type { Store } from '@nuonuo/db'
+import { isRouterActionTool, partialString, ROUTER_ACTION_TOOLS } from './events'
 import { transcript, type TicketView } from './views'
+
+export { isRouterActionTool, ROUTER_ACTION_TOOLS }
 
 export type StepIconKind = 'file' | 'terminal' | 'web' | 'settings' | 'memory' | 'error' | 'check'
 
@@ -47,21 +50,6 @@ export interface TicketTimelineData {
   fullSummary: string
   steps: TicketTimelineStep[]
   thoughts: TicketTimelineThought[]
-}
-
-/** Whitelist of substantive Router tools that should appear as activity items in the RightPane Activity tab. */
-export const ROUTER_ACTION_TOOLS = new Set([
-  'update_my_settings',
-  'update_instructions',
-  'update_proactive',
-  'schedule_routine',
-  'update_routine',
-  'remember',
-  'propose_skill',
-])
-
-export function isRouterActionTool(tool: unknown): boolean {
-  return typeof tool === 'string' && ROUTER_ACTION_TOOLS.has(tool)
 }
 
 const TONE_LABELS: Record<string, string> = {
@@ -1097,16 +1085,18 @@ function cleanRouterInputText(raw: string): string {
 }
 
 /**
- * Scans `transcript(agents, ROUTER_SESSION)` and extracts virtual Ticket-compatible `act_<callId>` records
+ * Scans recent `ROUTER_SESSION` events and extracts virtual Ticket-compatible `act_<callId>` records
  * for substantive Router actions (`update_my_settings`, `update_instructions`, `update_proactive`,
  * `schedule_routine`, `update_routine`, `remember`, `propose_skill`).
  */
 export function extractRouterActionRuns(
   engine: Engine,
   agents: AgentRuntime,
-  opts: { conversationId?: string; limit?: number } = {},
+  opts: { conversationId?: string; limit?: number; store?: Store } = {},
 ): { runs: TicketView[]; detailsById: Map<string, RouterActionRunDetail> } {
-  const items = transcript(agents, ROUTER_SESSION)
+  const max = opts.limit ?? 50
+  const recentLimit = opts.store ? Math.max(400, max * 8) : undefined
+  const items = transcript(agents, ROUTER_SESSION, opts.store && recentLimit ? { store: opts.store, recentLimit } : undefined)
   const defaultConversationId = (() => {
     try {
       return engine.mainConversation()
@@ -1275,7 +1265,6 @@ export function extractRouterActionRuns(
   }
 
   runs.sort((a, b) => (b.ended?.at ?? b.updatedAt) - (a.ended?.at ?? a.updatedAt))
-  const max = opts.limit ?? 50
   return {
     runs: runs.slice(0, max),
     detailsById,

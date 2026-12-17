@@ -7,8 +7,7 @@ import { useState } from 'react'
 import { api, type Health, type PrivacySettings } from '../api'
 import { authedFetch } from '../connection'
 import { desktop, isMacDesktop } from '../shell'
-import { setPrefs, usePrefs } from '../prefs'
-import { Btn, Page, Row, Section, SelectInput, Toggle } from './kit'
+import { Btn, Page, Row, Section, SelectInput } from './kit'
 import { RawRecords } from './RawRecords'
 import { tx } from '../i18n'
 
@@ -16,7 +15,6 @@ const KEEP: { id: PrivacySettings['keep']; label: string }[] = [{ id: 'forever',
 
 export function DataPrivacy() {
   const qc = useQueryClient()
-  const prefs = usePrefs()
   const health = useQuery({ queryKey: ['health'], queryFn: () => api.get<Health>('/health') }).data
   const privacy = useQuery({ queryKey: ['privacy'], queryFn: () => api.get<{ settings: PrivacySettings }>('/settings/privacy') }).data?.settings
   const setKeep = useMutation({ mutationFn: (keep: PrivacySettings['keep']) => api.put('/settings/privacy', { keep }), onSettled: () => qc.invalidateQueries({ queryKey: ['privacy'] }) })
@@ -56,7 +54,6 @@ export function DataPrivacy() {
           {KEEP.map(k => <option key={k.id} value={k.id}>{k.label}</option>)}
         </SelectInput>
       </Row>
-      <Row label={tx('显示原始记录')} sub={tx('给技术用户：聊天里显示它每一步调了什么')}><Toggle label={tx('显示原始记录')} checked={prefs.showRaw} onChange={showRaw => setPrefs({ showRaw })} /></Row>
     </Section>}
     <RawRecords />
     <Section title={tx('导出和清除')} foot={done ?? tx('清除之后不能恢复。想留一份，先导出。')}>

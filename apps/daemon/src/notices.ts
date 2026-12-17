@@ -142,8 +142,8 @@ export class Notices {
   private message(id: string) {
     const row = this.store.sqlite.prepare("SELECT m.conversation_id AS c, m.role, m.content, json_extract(m.meta, '$.delivery') AS d, c.source FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id WHERE m.id = ?")
       .get(id) as { c: string; role: string; content: string; d: unknown; source: string | null } | undefined
-    // What 糯糯 says; not the owner's own words, incoming events or a reply's delivery receipts.
-    if (!row || row.role !== 'assistant' || row.d) return
+    // What 糯糯 says; not the owner's own words, incoming events, internal watchdog diagnostics, or delivery receipts.
+    if (!row || row.role !== 'assistant' || row.d || row.source === 'watchdog') return
     this.send('message', persona(this.store).name, row.content, `/c/${row.c}`, `message:${id}`, row.source)
   }
 

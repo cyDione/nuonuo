@@ -1419,3 +1419,140 @@ describe('PR3: surgical POST /v1/conversations/:id/stop isolation', () => {
     expect(remaining).not.toContain('trg_side_drop')
   })
 })
+
+describe('Track B security hardening, RBAC, isolation & cleanup regressions', () => {
+  it('enforces admin scope on destructive/global routes and requires currentPassword for DELETE /v1/auth/password', async () => {
+    const chatOnly = rt.auth.issueDeviceSession({ name: 'Speaker', kind: 'speaker' }, ['chat'], {}, 'test')
+    const chatHeaders = { host: '127.0.0.1:7420', authorization: `Bearer ${chatOnly.accessToken}`, 'content-type': 'application/json' }
+
+    expect((await app.request(`${base}/v1/conversations`, { method: 'DELETE', headers: chatHeaders })).status).toBe(403)
+    expect((await app.request(`${base}/v1/settings/client-prefs`, { method: 'PUT', headers: chatHeaders, body: JSON.stringify({ theme: 'dark' }) })).status).toBe(403)
+    expect((await app.request(`${base}/v1/instructions`, { method: 'PUT', headers: chatHeaders, body: JSON.stringify({ content: 'hack' }) })).status).toBe(403)
+    expect((await app.request(`${base}/v1/instructions/append`, { method: 'POST', headers: chatHeaders, body: JSON.stringify({ line: 'hack' }) })).status).toBe(403)
+    expect((await app.request(`${base}/v1/instructions/edit`, { method: 'POST', headers: chatHeaders, body: JSON.stringify({ find: 'a', replace: 'b' }) })).status).toBe(403)
+    // Read-only client-prefs remains allowed for chat scope.
+    expect((await app.request(`${base}/v1/settings/client-prefs`, { method: 'GET', headers: chatHeaders })).status).toBe(200)
+
+    // DELETE /v1/auth/password via admin bearer token requires currentPassword.
+    await rt.auth.setPassword('trackb-strong-pass-1')
+    expect((await call('/v1/auth/password', { method: 'DELETE', body: JSON.stringify({}) })).status).toBe(401)
+    expect((await call('/v1/auth/password', { method: 'DELETE', body: JSON.stringify({ currentPassword: 'wrong-password' }) })).status).toBe(401)
+    expect((await call('/v1/auth/password', { method: 'DELETE', body: JSON.stringify({ currentPassword: 'trackb-strong-pass-1' }) })).status).toBe(200)
+    expect(rt.auth.hasPassword()).toBe(false)
+  })
+
+  it('enforces bodyLimit 413, isolates watchdog conversations/search, returns enriched edited message, and handles malformed plugin URLs safely', async () => {
+    // 1. JSON body exceeding 2 MiB limit returns 413 Payload Too Large.
+    const huge = JSON.stringify({ text: 'a'.repeat(2 * 1024 * 1024 + 4096) })
+    const overLimit = await call('/v1/conversations', { method: 'POST', body: huge })
+    expect(overLimit.status).toBe(413)
+
+    // 2. Watchdog conversation is protected from delete and excluded from /v1/search.
+    const watchdogId = 'watchdog'
+    const now = Date.now()
+    rt.store.db.insert(schema.conversations).values({ id: watchdogId, title: 'watchdog', source: 'watchdog', createdAt: now, updatedAt: now }).onConflictDoNothing().run()
+    rt.store.db.insert(schema.messages).values({ id: 'msg_wd_probe', conversationId: watchdogId, role: 'assistant', content: 'secret-watchdog-sentinel-991', createdAt: now }).run()
+
+    const delWdAdmin = await call(`/v1/conversations/${watchdogId}`, { method: 'DELETE' })
+    expect(delWdAdmin.status).toBe(409)
+
+    const chatOnly = rt.auth.issueDeviceSession({ name: 'Phone', kind: 'phone' }, ['chat'], {}, 'test')
+    const delWdChat = await app.request(`${base}/v1/conversations/${watchdogId}`, {
+      method: 'DELETE',
+      headers: { host: '127.0.0.1:7420', authorization: `Bearer ${chatOnly.accessToken}` },
+    })
+    expect(delWdChat.status).toBe(404)
+
+    const reader = rt.auth.issueDeviceSession({ name: 'Reader', kind: 'tablet' }, ['chat', 'tasks:read'], {}, 'test')
+    const searchRes = await app.request(`${base}/v1/search?q=secret-watchdog-sentinel-991`, {
+      headers: { host: '127.0.0.1:7420', authorization: `Bearer ${reader.accessToken}` },
+    })
+    expect(searchRes.status).toBe(200)
+    const searchBody = await searchRes.json() as { messages: unknown[] }
+    expect(searchBody.messages).toEqual([])
+
+    // 3. POST /v1/messages/:id/edit returns enriched message (with text/content/attachments).
+    const cnv = rt.engine.mainConversation()
+    const { messageId } = rt.engine.receiveMessage(cnv, 'original text')
+    const editRes = await call(`/v1/messages/${messageId}/edit`, {
+      method: 'POST',
+      body: JSON.stringify({ content: 'updated text' }),
+    })
+    expect(editRes.status).toBe(201)
+    const editedBody = await editRes.json() as { message: { text: string; content: string; attachments: unknown[] } }
+    expect(editedBody.message.text).toBe('updated text')
+    expect(editedBody.message.content).toBe('updated text')
+    expect(Array.isArray(editedBody.message.attachments)).toBe(true)
+
+    // 4. Malformed percent encoding in /plugin-window does not throw 500, and regex chars in /plugin/:id do not crash.
+    const badWin = await app.request(`${base}/v1/plugin-window/test-plugin/nonce/%E0%A4%A`)
+    expect([400, 401, 403, 404]).toContain(badWin.status)
+    const regexPlugin = await call('/v1/plugin/foo[bar/hello')
+    expect(regexPlugin.status).toBe(404)
+  })
+
+  it('blocks symlink escape on /v1/artifacts/:id, sandboxes SVG artifacts, and deletes upload files on conversation removal', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const cnv = rt.engine.mainConversation()
+    const trg = rt.engine.receiveMessage(cnv, 'make artifacts')
+    const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trg.triggerId], title: 'Artifact safety' })
+    fs.mkdirSync(ticket.directory, { recursive: true })
+
+    // Legitimate SVG inside ticket.directory -> must be served as attachment with sandbox CSP.
+    const svgPath = path.join(ticket.directory, 'diagram.svg')
+    fs.writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+    const svgId = 'art_svg_safe'
+    rt.store.db.insert(schema.artifacts).values({
+      id: svgId,
+      ticketId: ticket.id,
+      name: 'diagram.svg',
+      path: 'diagram.svg',
+      size: 76,
+      createdAt: Date.now(),
+    }).run()
+
+    const svgRes = await call(`/v1/artifacts/${svgId}`)
+    expect(svgRes.status).toBe(200)
+    expect(svgRes.headers.get('content-disposition')).toContain('attachment;')
+    expect(svgRes.headers.get('content-security-policy')).toContain('sandbox')
+
+    // Symlink inside ticket.directory pointing outside -> must be blocked with 403.
+    const outsideFile = path.join(rt.config.home, 'outside-secret.txt')
+    fs.writeFileSync(outsideFile, 'TOP-SECRET')
+    const linkPath = path.join(ticket.directory, 'escape.txt')
+    fs.symlinkSync(outsideFile, linkPath)
+    const escapeId = 'art_symlink_escape'
+    rt.store.db.insert(schema.artifacts).values({
+      id: escapeId,
+      ticketId: ticket.id,
+      name: 'escape.txt',
+      path: 'escape.txt',
+      size: 10,
+      createdAt: Date.now(),
+    }).run()
+
+    const escapeRes = await call(`/v1/artifacts/${escapeId}`)
+    expect(escapeRes.status).toBe(403)
+
+    // Conversation deletion removes associated upload files on disk + DB rows.
+    const { conversation: side } = await (await call('/v1/conversations', { method: 'POST', body: '{}' })).json() as { conversation: { id: string } }
+    const form = new FormData()
+    form.append('file', new Blob(['hello upload'], { type: 'text/plain' }), 'note.txt')
+    form.append('conversation', side.id)
+    const upRes = await app.request(`${base}/v1/uploads`, {
+      method: 'POST',
+      headers: { host: '127.0.0.1:7420', authorization: `Bearer ${accessToken}` },
+      body: form,
+    })
+    expect(upRes.status).toBe(201)
+    const { upload } = await upRes.json() as { upload: { id: string } }
+    const uploadDir = path.join(rt.config.home, 'uploads', upload.id)
+    expect(fs.existsSync(uploadDir)).toBe(true)
+
+    const delSide = await call(`/v1/conversations/${side.id}`, { method: 'DELETE' })
+    expect(delSide.status).toBe(204)
+    expect(fs.existsSync(uploadDir)).toBe(false)
+    expect((await call(`/v1/uploads/${upload.id}`)).status).toBe(404)
+  })
+})

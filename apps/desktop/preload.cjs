@@ -8,8 +8,11 @@ contextBridge.exposeInMainWorld('nuonuoDesktop', {
   setBadge: count => ipcRenderer.send('badge', count),
   on: (event, fn) => {
     if (event === 'focus' || event === 'fullscreen' || event === 'pair-uri' || event === 'need-refresh') {
-      ipcRenderer.on(`sa:${event}`, (_e, value) => fn(value))
+      const handler = (_e, value) => fn(value)
+      ipcRenderer.on(`sa:${event}`, handler)
+      return () => ipcRenderer.removeListener(`sa:${event}`, handler)
     }
+    return () => {}
   },
   quick: (action, hash) => ipcRenderer.send('quick', action, hash),
   prefs: { get: () => ipcRenderer.invoke('prefs:get'), set: patch => ipcRenderer.invoke('prefs:set', patch) },

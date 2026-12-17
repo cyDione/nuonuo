@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { playChime } from './sounds'
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import type { Conversation, Message, Notice, ServerEvent, V1StateSnapshot } from './api'
-import { authedFetch, getConnection, streamAuthedSSE, useConnection } from './connection'
+import { authedFetch, getConnection, isSameOriginUrl, streamAuthedSSE, useConnection } from './connection'
 import { setUiLanguage, uiLanguage, type UiLanguage } from './i18n'
 import { ACCENTS, getPrefs, setPrefs, type AccentId, type Prefs } from './prefs'
 import { desktop, type DesktopPrefs } from './shell'
@@ -139,9 +139,11 @@ function reloadOnce(target: string) {
     .finally(() => location.reload())
 }
 
-/** Checks daemon version across reconnects; in `--web` mode reloads once when the served JS bundle hash changed. */
+/** Checks daemon version across reconnects; in same-origin `--web` mode reloads once when the served JS bundle hash changed. */
 async function checkFreshUi() {
-  if (checkingFresh) return
+  if (checkingFresh || desktop) return
+  const base = getConnection().baseUrl
+  if (!isSameOriginUrl(base)) return
   checkingFresh = true
   try {
     const res = await authedFetch('/health', { cache: 'no-store' })
@@ -149,12 +151,13 @@ async function checkFreshUi() {
       const health = await res.json() as { version?: string; webUi?: boolean }
       if (health.version) {
         if (bootVersion === undefined) bootVersion = health.version
-        else if (bootVersion !== health.version && health.webUi && !desktop) { reloadOnce(health.version); return }
+        else if (bootVersion !== health.version && health.webUi) { reloadOnce(health.version); return }
       }
     }
-    const asset = !desktop ? currentAsset() : undefined
+    const asset = currentAsset()
     if (asset) {
-      const html = await fetch('/', { cache: 'no-store', headers: { pragma: 'no-cache' } })
+      const entryUrl = new URL('./', location.href).toString()
+      const html = await fetch(entryUrl, { cache: 'no-store', headers: { pragma: 'no-cache' } })
       if (html.ok) {
         const nextAsset = normalizeEntryAsset(await html.text())
         if (nextAsset && nextAsset !== asset) reloadOnce(nextAsset)
@@ -240,6 +243,7 @@ async function defaultFetchState(): Promise<V1StateSnapshot | null> {
 
 function defaultReadySideEffects(): void {
   void checkFreshUi()
+  if (!getConnection().scopes.includes('admin')) return
   const p = getPrefs()
   void authedFetch('/settings/client-prefs', {
     method: 'PUT',
@@ -255,7 +259,6 @@ function defaultReadySideEffects(): void {
       autoSend: p.autoSend,
       readAloud: p.readAloud,
       voiceRate: p.voiceRate,
-      showRaw: p.showRaw,
       broadcast: false,
     }),
   }).catch(() => {})
@@ -473,8 +476,6 @@ export function createLiveController(deps: LiveControllerDeps) {
         if (typeof nextReadAloud === 'boolean') webPatch.readAloud = nextReadAloud
         const nextVoiceRate = raw.voiceRate ?? raw.voice_rate
         if (nextVoiceRate === 'slow' || nextVoiceRate === 'normal' || nextVoiceRate === 'fast') webPatch.voiceRate = nextVoiceRate
-        const nextShowRaw = raw.showRaw ?? raw.show_raw
-        if (typeof nextShowRaw === 'boolean') webPatch.showRaw = nextShowRaw
         if (Object.keys(webPatch).length > 0) setPrefs(webPatch, { fromServer: true })
 
         const desktopPatch: Partial<Omit<DesktopPrefs, 'registered'>> = {}

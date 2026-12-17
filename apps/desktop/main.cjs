@@ -9,7 +9,12 @@ const { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } = require
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createVault } = require('./lib/vault.cjs')
+const { isSafeExternalUrl, isSafeRevealDir } = require('./lib/security.cjs')
 const deployer = require('./lib/deployer.cjs')
+
+function safeOpenExternal(url) {
+  if (isSafeExternalUrl(url)) void shell.openExternal(url)
+}
 
 const mac = process.platform === 'darwin'
 const useMacKeychain = process.env.NUONUO_MAC_KEYCHAIN === '1'
@@ -114,12 +119,12 @@ function createWindow() {
     }
   })
   win.once('ready-to-show', () => { if (!process.env.NUONUO_DESKTOP_HIDDEN) win.show() })
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' } })
+  win.webContents.setWindowOpenHandler(({ url }) => { safeOpenExternal(url); return { action: 'deny' } })
   win.webContents.on('will-navigate', (event, url) => {
     const allowedOrigin = uiStartUrl().split('#')[0]
     if (!url.startsWith(allowedOrigin)) {
       event.preventDefault()
-      shell.openExternal(url)
+      safeOpenExternal(url)
     }
   })
   win.on('close', event => {
@@ -139,7 +144,14 @@ function createQuick() {
   })
   quick.loadURL(uiStartUrl('/quick'))
   quick.on('blur', () => { if (!process.env.NUONUO_DESKTOP_SMOKE) quick.hide() })
-  quick.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' } })
+  quick.webContents.setWindowOpenHandler(({ url }) => { safeOpenExternal(url); return { action: 'deny' } })
+  quick.webContents.on('will-navigate', (event, url) => {
+    const allowedOrigin = uiStartUrl().split('#')[0]
+    if (!url.startsWith(allowedOrigin)) {
+      event.preventDefault()
+      safeOpenExternal(url)
+    }
+  })
   quick.on('closed', () => { quick = undefined })
 }
 
@@ -261,20 +273,24 @@ function restartEventStream() {
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
         let buffer = ''
-        for (;;) {
-          const { value, done } = await reader.read()
-          if (done) break
-          buffer += value.replace(/\r\n?/g, '\n')
-          let cut
-          while ((cut = buffer.indexOf('\n\n')) >= 0) {
-            const block = buffer.slice(0, cut)
-            buffer = buffer.slice(cut + 2)
-            const data = block.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('')
-            if (!data || !block.includes('event: message')) continue
-            const event = JSON.parse(data)
-            if (event.type === 'ticket.updated') void pollAttention()
-            if (event.type === 'notice') showNotice(event)
+        try {
+          for (;;) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buffer += value.replace(/\r\n?/g, '\n')
+            let cut
+            while ((cut = buffer.indexOf('\n\n')) >= 0) {
+              const block = buffer.slice(0, cut)
+              buffer = buffer.slice(cut + 2)
+              const data = block.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('')
+              if (!data || !block.includes('event: message')) continue
+              const event = JSON.parse(data)
+              if (event.type === 'ticket.updated') void pollAttention()
+              if (event.type === 'notice') showNotice(event)
+            }
           }
+        } finally {
+          void reader.cancel().catch(() => {})
         }
       } catch { /* wait and retry */ }
       if (ctrl.signal.aborted || quitting) break
@@ -305,7 +321,7 @@ ipcMain.handle('prefs:set', (_e, patch) => {
   refreshTray()
   return desktopPrefs()
 })
-ipcMain.handle('reveal', (_e, target) => (typeof target === 'string' && path.isAbsolute(target) && existsSync(target) ? shell.openPath(target) : 'missing'))
+ipcMain.handle('reveal', (_e, target) => (isSafeRevealDir(target) ? shell.openPath(target) : 'missing'))
 ipcMain.handle('pick-folder', async () => {
   const { dialog } = require('electron')
   const result = await dialog.showOpenDialog(win, { properties: ['openDirectory'] })

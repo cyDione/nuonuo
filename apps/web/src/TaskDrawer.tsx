@@ -13,8 +13,8 @@ import { ArtifactModal, previewKind } from './preview'
 import { go } from './route'
 import { usePresence } from './shell'
 import { SurfaceView } from './surface'
-import { computeTicketRunning, endedText, fmtSize, STATE_TEXT } from './tasks'
-import { cx } from './ui'
+import { computeTicketRunning, endedText, STATE_TEXT } from './tasks'
+import { cx, fmtSize } from './ui'
 
 function isStepOutputError(output: string | undefined): boolean {
   if (!output) return false

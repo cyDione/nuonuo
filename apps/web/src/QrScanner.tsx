@@ -14,20 +14,25 @@ async function decodeImageData(img: ImageData): Promise<string | null> {
 
 async function decodeFile(file: File): Promise<string | null> {
   const bitmap = await createImageBitmap(file)
-  const canvas = document.createElement('canvas')
-  canvas.width = bitmap.width
-  canvas.height = bitmap.height
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return null
-  ctx.drawImage(bitmap, 0, 0)
-  const data = ctx.getImageData(0, 0, canvas.width, canvas.height)
-  bitmap.close()
-  return decodeImageData(data)
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.drawImage(bitmap, 0, 0)
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    return decodeImageData(data)
+  } finally {
+    bitmap.close()
+  }
 }
 
 export function QrScanner({ onDetected, onClose }: { onDetected(value: string): void; onClose(): void }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const onDetectedRef = useRef(onDetected)
+  onDetectedRef.current = onDetected
   const [mode, setMode] = useState<'camera' | 'file'>('camera')
   const [error, setError] = useState<string | null>(null)
 
@@ -61,7 +66,7 @@ export function QrScanner({ onDetected, onClose }: { onDetected(value: string): 
             if (detector) {
               try {
                 const hits = await detector.detect(v)
-                if (hits[0]?.rawValue) { onDetected(hits[0].rawValue); return }
+                if (hits[0]?.rawValue) { onDetectedRef.current(hits[0].rawValue); return }
               } catch { /* fall through to jsqr */ }
             }
             const canvas = canvasRef.current
@@ -73,7 +78,7 @@ export function QrScanner({ onDetected, onClose }: { onDetected(value: string): 
                 ctx.drawImage(v, 0, 0)
                 const img = ctx.getImageData(0, 0, canvas.width, canvas.height)
                 const hit = await decodeImageData(img)
-                if (hit) { onDetected(hit); return }
+                if (hit) { onDetectedRef.current(hit); return }
               }
             }
           }
@@ -93,7 +98,7 @@ export function QrScanner({ onDetected, onClose }: { onDetected(value: string): 
       cancelAnimationFrame(raf)
       stream?.getTracks().forEach(t => t.stop())
     }
-  }, [mode, onDetected])
+  }, [mode])
 
   const onFile = async (file: File | undefined) => {
     if (!file) return
