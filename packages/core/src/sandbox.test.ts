@@ -1,5 +1,5 @@
 import { execSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -25,6 +25,21 @@ describe('sandbox', () => {
     const cmd = sandboxCommand({ mode: 'all', image: 'img', network: 'none' }, ticket('webchat:c', "/tmp/it's here"), `echo 'a' && echo "b"`, 1000, 1000)
     expect(cmd).toContain(`-v '/tmp/it'\\''s here:/tmp/it'\\''s here'`)
     expect(cmd).toContain(`bash -lc 'echo '\\''a'\\'' && echo "b"'`)
+    expect(cmd).toContain('--cap-drop=ALL --security-opt=no-new-privileges')
+  })
+
+  it('rejects mount paths that could inject options and masks files with /dev/null', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sa-box-'))
+    const sensitiveFile = join(dir, 'secret.txt')
+    const sensitiveDir = join(dir, 'secrets')
+    writeFileSync(sensitiveFile, 'secret')
+    mkdirSync(sensitiveDir)
+    const cmd = sandboxCommand({ mode: 'all', image: 'img', network: 'none' }, ticket('webchat:c', dir), 'true', 1000, 1000, [], [sensitiveDir, sensitiveFile])
+    expect(cmd).toContain(`--mount 'type=tmpfs,destination=${sensitiveDir}'`)
+    expect(cmd).toContain(`--mount 'type=bind,source=/dev/null,destination=${sensitiveFile},readonly'`)
+    expect(() => sandboxCommand({ mode: 'all', image: 'img', network: 'none' }, ticket('webchat:c', dir), 'true', 1000, 1000, [{ path: `${dir}:rw`, write: true }])).toThrow('invalid sandbox mount path')
+    expect(() => sandboxCommand({ mode: 'all', image: 'img', network: 'none' }, ticket('webchat:c', `${dir},foo`), 'true', 1000, 1000)).toThrow('invalid sandbox mount path')
+    expect(() => sandboxCommand({ mode: 'all', image: 'img', network: 'none' }, ticket('webchat:c', dir), 'true', 1000, 1000, [], [`${dir}\n`])).toThrow('invalid sandbox mount path')
   })
 
   it.skipIf(!dockerReady)('runs in a container that sees only the working directory, as the owner, without network when asked', () => {

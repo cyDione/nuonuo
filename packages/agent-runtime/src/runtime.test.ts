@@ -2,7 +2,7 @@ import { kvSet, openStore, type Store } from '@nuonuo/db'
 import { MemorySecrets, ModelHub } from '@nuonuo/models'
 import { MockLanguageModelV4 } from 'ai/test'
 import { tool } from 'ai'
-import { mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -13,6 +13,7 @@ import { AgentRuntime, type AgentDefinition } from './runtime'
 import { generateOf, lastUserText, streamOf, type Scripted } from './testing'
 import { fsTools, resolveInside } from './tools/fs'
 import { shellTools } from './tools/shell'
+import { fetchWithRedirects, readBodyCapped, webTools } from './tools/web'
 
 let store: Store
 let runtime: AgentRuntime
@@ -79,7 +80,10 @@ describe('AgentRuntime', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sa-ws-'))
     setup(() => ({ text: 'x' }))
     const tools = shellTools(runtime.jobs, runtime.blobs, { sessionId: 's', cwd: dir, env: workerEnv(), foregroundMs: 5_000, timeoutMs: 10_000, blocked: ['sudo'], signal: new AbortController().signal })
-    for (const cmd of ['/usr/bin/sudo ls', 'FOO=1 sudo ls', 'env sudo ls', 'echo hi && nohup sudo ls'])
+    for (const cmd of [
+      '/usr/bin/sudo ls', 'FOO=1 sudo ls', 'env sudo ls', 'echo hi && nohup sudo ls',
+      "'sudo' ls", '"sudo" ls', '\\sudo ls', 'command sudo ls', 'nice -n 5 sudo ls', 'echo $(sudo id)',
+    ])
       await expect((tools.shell as any).execute({ command: cmd }, {}), cmd).rejects.toThrow(/sudo/)
     const started = Date.now()
     const out = await (tools.shell as any).execute({ command: 'sleep 1; echo done', background: true }, {})
@@ -245,9 +249,73 @@ describe('workspace safety', () => {
     expect(() => resolveInside(dir, 'link/passwd')).toThrow(/不在工作目录内/)
     expect(Object.keys(fsTools(dir, null as any))).toEqual(['read_file', 'write_file', 'edit_file', 'list_dir', 'find_files', 'move_path', 'view_image'])
   })
+  it('rejects dangling symlinks pointing outside the workspace on both read and write', async () => {
+    setup(() => ({ text: 'x' }))
+    const dir = mkdtempSync(join(tmpdir(), 'sa-ws-'))
+    const outside = join(mkdtempSync(join(tmpdir(), 'sa-out-')), 'created.txt')
+    symlinkSync(outside, join(dir, 'escape'))
+    expect(() => resolveInside(dir, 'escape')).toThrow(/不在工作目录内/)
+    const tools = fsTools(dir, runtime.blobs)
+    await expect((tools.write_file as any).execute({ path: 'escape', content: 'x' }, {})).rejects.toThrow(/不在工作目录内/)
+    await expect((tools.read_file as any).execute({ path: 'escape' }, {})).rejects.toThrow(/不在工作目录内/)
+    expect(existsSync(outside)).toBe(false)
+  })
+  it('find_files never lists a sibling sharing the workspace path prefix, and follows only links allowed inside', async () => {
+    setup(() => ({ text: 'x' }))
+    const parent = mkdtempSync(join(tmpdir(), 'sa-parent-'))
+    const dir = join(parent, 'ws')
+    const sibling = join(parent, 'ws2')
+    mkdirSync(dir); mkdirSync(sibling)
+    writeFileSync(join(dir, 'needle.txt'), 'ok')
+    writeFileSync(join(sibling, 'secret.txt'), 'x')
+    symlinkSync(sibling, join(dir, 'escape'))
+    symlinkSync(dir, join(dir, 'self'))
+    const denied = [sibling, realpathSync(sibling)]
+    const tools = fsTools(dir, runtime.blobs, p => denied.some(d => p.startsWith(d)) ? '禁止访问' : undefined)
+    const found: string = await (tools.find_files as any).execute({ path: '.', pattern: 'txt' }, {})
+    expect(found).toContain('needle.txt')
+    expect(found).not.toContain('secret.txt')
+  })
+  it('refuses to read a file above the byte cap instead of loading it into memory', async () => {
+    setup(() => ({ text: 'x' }))
+    const dir = mkdtempSync(join(tmpdir(), 'sa-ws-'))
+    const big = join(dir, 'big.txt')
+    const fd = openSync(big, 'w')
+    try { ftruncateSync(fd, 9 * 1024 * 1024) } finally { closeSync(fd) }
+    const tools = fsTools(dir, runtime.blobs)
+    await expect((tools.read_file as any).execute({ path: 'big.txt' }, {})).rejects.toThrow(/文件过大/)
+  })
   it('strips credentials from the worker environment', () => {
     const env = workerEnv({ X: '1' }, { PATH: '/bin', OPENAI_API_KEY: 'k', GITHUB_TOKEN: 't', AWS_SECRET_ACCESS_KEY: 's', HOME: '/h' })
     expect(env).toEqual({ PATH: '/bin', HOME: '/h', X: '1', NUONUO_WORKER: '1' })
+  })
+  it('strips credential-bearing URLs, SSH_AUTH_SOCK and cookie/passphrase variables from the worker environment', () => {
+    const env = workerEnv({}, { PATH: '/bin', SSH_AUTH_SOCK: '/tmp/agent.sock', HTTP_PROXY: 'http://user:pass@proxy:8080', SESSION_COOKIE: 'a=b', GPG_PASSPHRASE: 'secret', HOME: '/h' })
+    expect(env).toEqual({ PATH: '/bin', HOME: '/h', NUONUO_WORKER: '1' })
+  })
+})
+
+describe('web_fetch safety', () => {
+  it('blocks cloud metadata always, and loopback/private hosts for restricted tasks', async () => {
+    setup(() => ({ text: 'x' }))
+    const open = webTools(runtime.blobs)
+    await expect((open.web_fetch as any).execute({ url: 'http://169.254.169.254/latest/meta-data' }, {})).rejects.toThrow(/云元数据/)
+    const restricted = webTools(runtime.blobs, { restricted: true })
+    for (const url of ['http://127.0.0.1:1/', 'http://localhost:1/', 'http://[::1]:1/', 'http://10.0.0.1/', 'http://192.168.1.1/'])
+      await expect((restricted.web_fetch as any).execute({ url }, {}), url).rejects.toThrow(/回环或内网/)
+    await expect((restricted.web_fetch as any).execute({ url: 'file:///etc/passwd' }, {})).rejects.toThrow(/只支持 http\/https/)
+  })
+  it('validates each redirect hop and refuses an https -> http downgrade', async () => {
+    const downgrade = (async () => new Response(null, { status: 302, headers: { location: 'http://93.184.216.34/' } })) as unknown as typeof fetch
+    await expect(fetchWithRedirects('https://93.184.216.34/', { fetchImpl: downgrade })).rejects.toThrow(/降级/)
+    const toMetadata = (async () => new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest' } })) as unknown as typeof fetch
+    await expect(fetchWithRedirects('https://93.184.216.34/', { fetchImpl: toMetadata })).rejects.toThrow(/云元数据/)
+  })
+  it('caps response bodies while streaming instead of buffering everything', async () => {
+    const stream = () => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(1024)); c.enqueue(new Uint8Array(1024)); c.close() } })
+    await expect(readBodyCapped(new Response(stream()), 512)).rejects.toThrow(/响应过大/)
+    const fakeFetch = (async () => new Response(stream(), { status: 200, headers: { 'content-type': 'text/plain' } })) as unknown as typeof fetch
+    await expect(fetchWithRedirects('https://93.184.216.34/', { fetchImpl: fakeFetch, maxBytes: 100 })).rejects.toThrow(/响应过大/)
   })
 })
 

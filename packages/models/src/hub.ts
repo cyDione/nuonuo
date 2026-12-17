@@ -8,7 +8,7 @@ import { APICallError } from '@ai-sdk/provider'
 import { kvGet, kvSet, newId, schema, type Store } from '@nuonuo/db'
 import { embed, generateSpeech, generateText, transcribe } from 'ai'
 import { and, eq, gte, sql } from 'drizzle-orm'
-import { DECISION_KINDS, DECISION_MODEL_SUGGESTIONS, isDecisionModel, presetOf, type ProviderKind } from './catalog'
+import { DECISION_KINDS, DECISION_MODEL_SUGGESTIONS, isDecisionModel, KINDS, presetOf, type ProviderKind } from './catalog'
 import type { EmbeddingModelV4 } from '@ai-sdk/provider'
 import { defaultFactory, listProviderModels, type ModelFactory, type ProviderOptions, type ProviderRecord } from './factory'
 import { ENV_PROVIDERS, ENV_REF, envVarOf } from './env'
@@ -151,6 +151,12 @@ const CATALOG_MAX_AGE = 24 * 3_600_000
 
 const startOfDay = (now: number) => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime() }
 
+/** The origin a key would be sent to, or null for a missing or unparseable URL. */
+function originOf(url: string | null | undefined): string | null {
+  if (!url) return null
+  try { return new URL(url).origin } catch { return null }
+}
+
 export class ModelHub {
   constructor(private store: Store, private secrets: SecretStore, private factory: ModelFactory = defaultFactory,
     private now: () => number = Date.now) {}
@@ -180,6 +186,8 @@ export class ModelHub {
     const current = this.getProvider(id)
     let secretRef = current.secretRef
     if (input.apiKey !== undefined && secretRef?.startsWith(ENV_REF)) throw new ModelError('invalid', `这个供应商的密钥来自环境变量 ${secretRef.slice(ENV_REF.length)}，请修改环境变量`)
+    // A stored key is only ever sent to the origin(s) the owner configured it for; moving the endpoint elsewhere requires a new key.
+    if (secretRef && !secretRef.startsWith(ENV_REF) && input.apiKey === undefined) this.assertKeyOrigin(current, input)
     if (input.apiKey !== undefined) {
       if (input.apiKey) { secretRef = `provider:${id}`; this.secrets.set(secretRef, input.apiKey) }
       else { if (secretRef) this.secrets.delete(secretRef); secretRef = null }
@@ -190,6 +198,22 @@ export class ModelHub {
       ...(input.options ? { options: input.options } : {}), secretRef, updatedAt: this.now(),
     }).where(eq(schema.providers.id, id)).run()
     return this.view(this.getProvider(id))
+  }
+
+  private assertKeyOrigin(current: ProviderRecord, input: Partial<ProviderInput>): void {
+    const kind = input.kind ?? current.kind
+    const oldBase = current.baseUrl ?? KINDS[current.kind].baseUrl ?? null
+    const nextBase = input.baseUrl !== undefined ? (input.baseUrl || null) : current.baseUrl
+    const newBase = nextBase ?? KINDS[kind].baseUrl ?? null
+    const oldOptions = current.options ?? {}
+    const nextOptions = input.options ?? current.options ?? {}
+    const oldDecisions = typeof oldOptions.decisionsUrl === 'string' && oldOptions.decisionsUrl.trim() ? oldOptions.decisionsUrl : null
+    const newDecisions = typeof nextOptions.decisionsUrl === 'string' && nextOptions.decisionsUrl.trim() ? nextOptions.decisionsUrl : null
+    const oldOrigins = new Set([originOf(oldBase), originOf(oldDecisions)].filter((origin): origin is string => origin !== null))
+    const targets = [originOf(newBase), originOf(newDecisions)].filter((origin): origin is string => origin !== null)
+    if (targets.some(origin => !oldOrigins.has(origin))) {
+      throw new ModelError('invalid', '修改接口地址会把已保存的 API Key 发往新的域名；请同时重新填写 API Key 后再保存')
+    }
   }
 
   /** Removes the provider, its key, and every layer chain entry that pointed at it. */

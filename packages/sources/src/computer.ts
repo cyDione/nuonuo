@@ -16,7 +16,7 @@ import { SNAPSHOT_SCRIPT } from '@nuonuo/agent-runtime'
 import type { AgentExtensions, Ticket } from '@nuonuo/core'
 import { tool, type ToolSet } from 'ai'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, posix, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { BROWSER_SH, BROWSERD_SOURCE } from './computer-browserd'
@@ -99,6 +99,12 @@ export function computerProblem(kind: unknown): string | undefined {
   for (const m of ['status', 'wake', 'exec'] as const) if (typeof k[m] !== 'function') return `云电脑 ${k.id} 缺少 ${m}`
   const c = k.capabilities
   if (!c || typeof c.dataDir !== 'string' || !c.dataDir.startsWith('/') || typeof c.maxExecSeconds !== 'number') return `云电脑 ${k.id} 的 capabilities 不完整（dataDir、maxExecSeconds）`
+  if (c.env !== undefined) {
+    if (!c.env || typeof c.env !== 'object' || Array.isArray(c.env)) return `云电脑 ${k.id} 的 env 必须是对象`
+    for (const [key, value] of Object.entries(c.env)) {
+      if (typeof value !== 'string' || !isSafeEnvKey(key)) return `云电脑 ${k.id} 的环境变量「${key}」不合法`
+    }
+  }
   return undefined
 }
 
@@ -151,6 +157,33 @@ const FILE_LIMIT = 100 * 1024 * 1024
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 const b64 = (s: string | Buffer) => Buffer.from(s).toString('base64')
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/
+const UNSAFE_ENV_KEY = /^(?:LD_|DYLD_|NODE_|BASH_|ENV$|IFS$|PATH$|SHELLOPTS$|BASHOPTS$|PS4$|PROMPT_COMMAND$|CDPATH$|GLOBIGNORE$)/
+const isSafeEnvKey = (key: string) => ENV_KEY.test(key) && !UNSAFE_ENV_KEY.test(key)
+
+function envExports(env: Record<string, string>): string {
+  return Object.entries(env).map(([key, value]) => {
+    if (!isSafeEnvKey(key)) throw new ComputerError(`不安全的云电脑环境变量：${key}`)
+    return `export ${key}=${q(value)}`
+  }).join('\n')
+}
+
+function webUrlProblem(raw: string): string | undefined {
+  if (raw === 'about:blank') return undefined
+  try {
+    const url = new URL(raw)
+    if (url.protocol === 'http:' || url.protocol === 'https:') return undefined
+  } catch { /* 不是合法网址 */ }
+  return '只支持 http/https 网址'
+}
+
+function checkBrowserUrl(raw: string): string {
+  const problem = webUrlProblem(raw)
+  if (problem) throw new ComputerError(problem)
+  return raw
+}
+
+const isWebUrl = (raw: string) => !webUrlProblem(raw)
 
 export class ComputerError extends Error {}
 
@@ -372,7 +405,7 @@ export class Computers {
 
   /** Runs a script in nuonuo's space (as its account when there is one), from a fresh login shell. */
   private raw(c: BoundComputer, script: string, opts: { stdin?: string; timeoutSeconds: number; viaStdin?: boolean }): Promise<ComputerExecResult> {
-    const env = Object.entries(c.capabilities.env ?? {}).map(([k, v]) => `export ${k}=${q(v)}`).join('\n')
+    const env = envExports(c.capabilities.env ?? {})
     const body = `${env ? `${env}\n` : ''}export NUONUO_HOME=${q(this.workspace(c))}\nmkdir -p "$NUONUO_HOME" && cd "$NUONUO_HOME"\n${script}`
     const as = c.capabilities.sudo ? `sudo -n -u ${ACCOUNT} -H ` : ''
     const timeoutSeconds = Math.min(opts.timeoutSeconds, c.capabilities.maxExecSeconds)
@@ -410,7 +443,7 @@ export class Computers {
    */
   async start(c: BoundComputer, command: string, opts: { cwd: string; env?: Record<string, string>; waitSeconds: number; timeoutSeconds: number }): Promise<JobResult> {
     const id = `cj${this.now().toString(36)}${randomBytes(2).toString('hex')}`
-    const env = Object.entries(opts.env ?? {}).map(([k, v]) => `export ${k}=${q(v)}`).join('\n')
+    const env = envExports(opts.env ?? {})
     const job = `cd ${q(opts.cwd)} || exit 97\n${env}\n${command}\n`
     const script = [
       'J="$NUONUO_HOME/.computer/jobs"', 'mkdir -p "$J"', `mkdir -p ${q(opts.cwd)}`,
@@ -480,6 +513,7 @@ export class Computers {
    */
   async openDesktopBrowser(c: BoundComputer, url?: string, opts?: { owner?: boolean }): Promise<{ running: boolean; title: string; url: string }> {
     if (!c.capabilities.desktop) throw new ComputerError(`${c.title} 没有图形桌面`)
+    if (url) checkBrowserUrl(url)
     if (!opts?.owner && this.desktopHandoffs.has(c.id)) {
       throw new ComputerError('主人正在接管浏览器，等交还后再继续')
     }
@@ -546,6 +580,9 @@ export class Computers {
   }
 
   async browser<T = Record<string, unknown>>(c: BoundComputer, request: Record<string, unknown>): Promise<T> {
+    if (request.op === 'open' && typeof request.url === 'string') checkBrowserUrl(request.url)
+    const action = request.action as { type?: unknown; url?: unknown } | undefined
+    if (request.op === 'input' && action?.type === 'goto' && typeof action.url === 'string') checkBrowserUrl(action.url)
     const install = `[ -d "$NUONUO_HOME/.computer/node_modules/playwright-core" ] || (cd "$NUONUO_HOME/.computer" && npm install ${PLAYWRIGHT} --silent --no-audit --no-fund >/dev/null 2>&1) || { echo '{"ok":false,"error":"在云电脑上安装 playwright-core 失败（没有 node/npm，或连不上 npm）"}'; exit 0; }`
     const r = await this.run(c, `${install}\nbash "$NUONUO_HOME/.computer/browser.sh"`, { stdin: JSON.stringify(request), timeoutSeconds: 200 })
     let out: { ok?: boolean; error?: string } & Record<string, unknown>
@@ -579,6 +616,7 @@ export class Computers {
       throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
     }
     if (action.type === 'goto') {
+      checkBrowserUrl(action.url)
       await this.openDesktopBrowser(c, action.url, opts)
       return
     }
@@ -717,7 +755,13 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
 
   const shellTools = (ticket: Ticket, ctx: TurnContext, prefix: string): ToolSet => {
     const c = () => { const x = computers.current(); if (!x) throw new ComputerError('云电脑没有连接'); computers.touch(x, ticket.id); return x }
-    const cwdOf = (x: BoundComputer, cwd?: string) => cwd ? posix.resolve(computers.taskDir(x, ticket.id), cwd) : computers.taskDir(x, ticket.id)
+    const cwdOf = (x: BoundComputer, cwd?: string) => {
+      const root = computers.taskDir(x, ticket.id)
+      if (!cwd) return root
+      const full = posix.resolve(root, cwd)
+      if (full !== root && !full.startsWith(root + '/')) throw new ComputerError('云电脑里只能用任务文件夹里的目录')
+      return full
+    }
     return {
       [`${prefix}shell`]: tool({
         description: `Run a bash command on your cloud computer (${computers.current()?.title ?? ''}), in your task folder there unless cwd says otherwise. Internet and docker work there. With background: true it starts and returns at once; otherwise commands still running after ${Math.max(20, opts.limits().foregroundSeconds)}s move to the background and their result arrives later as a message — never sleep or poll in a loop. Hard limit ${opts.limits().timeoutMinutes} minutes.`,
@@ -749,12 +793,23 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
 
   const otherTools = (ticket: Ticket): ToolSet => {
     const c = () => { const x = computers.current(); if (!x) throw new ComputerError('云电脑没有连接'); computers.touch(x, ticket.id); return x }
+    const within = (root: string, target: string) => target === root || target.startsWith(root + sep)
+    const realOr = (path: string) => { try { return realpathSync(path) } catch { return path } }
     const local = (path: string) => {
-      const full = resolve(ticket.directory, path)
-      if (full !== ticket.directory && !full.startsWith(ticket.directory + sep)) throw new ComputerError('本机这边只能用工作目录里的文件')
+      const root = resolve(ticket.directory)
+      const full = resolve(root, path)
+      if (!within(root, full)) throw new ComputerError('本机这边只能用工作目录里的文件')
+      let probe = full
+      while (!existsSync(probe) && dirname(probe) !== probe) probe = dirname(probe)
+      if (!within(realOr(root), realOr(probe))) throw new ComputerError('本机这边只能用工作目录里的文件')
       return full
     }
-    const remote = (x: BoundComputer, path: string) => posix.resolve(computers.taskDir(x, ticket.id), path)
+    const remote = (x: BoundComputer, path: string) => {
+      const root = computers.taskDir(x, ticket.id)
+      const full = posix.resolve(root, path)
+      if (full !== root && !full.startsWith(root + '/')) throw new ComputerError('云电脑里只能用任务文件夹里的文件')
+      return full
+    }
     const where = z.object({
       browser: z.string().regex(/^[\w.-]{1,40}$/).optional().describe('Which browser (a separate profile with its own logins and cookies); default "main"'),
       tab: z.string().regex(/^[\w.-]{1,40}$/).optional().describe('Which tab in that browser; default is this task\'s own tab'),
@@ -785,7 +840,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
       ...(hasDesktop ? {
         computer_browser_open: tool({
           description: 'Open a URL in the native Chromium Web Browser on your cloud computer\'s 1280×800 graphical desktop (sharing logins with the owner, zero automation flags) and return a live screenshot of the desktop.',
-          inputSchema: z.object({ url: z.string().url() }),
+          inputSchema: z.object({ url: z.string().url().refine(isWebUrl, '只支持 http/https 网址') }),
           execute: async ({ url }) => {
             const x = c()
             const opened = await computers.openDesktopBrowser(x, url)
@@ -884,7 +939,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           },
         }),
       } : {
-        computer_browser_open: act('open', z.object({ url: z.string().url() }), 'Open a URL in a browser on your cloud computer. Returns the page text and its interactive elements with refs. Several browsers (separate logins) and tabs can be open at once.'),
+        computer_browser_open: act('open', z.object({ url: z.string().url().refine(isWebUrl, '只支持 http/https 网址') }), 'Open a URL in a browser on your cloud computer. Returns the page text and its interactive elements with refs. Several browsers (separate logins) and tabs can be open at once.'),
         computer_browser_snapshot: act('snapshot', z.object({}), 'Read a cloud browser tab again: text and interactive elements with refs.'),
         computer_browser_click: act('click', z.object({ ref: z.string().regex(/^e\d+$/) }), 'Click an element by its ref from the latest snapshot of that tab.'),
         computer_browser_type: act('type', z.object({ ref: z.string().regex(/^e\d+$/), text: z.string(), submit: z.boolean().optional() }), 'Type into an input by its ref (replacing its value); submit presses Enter afterwards. Never type the owner\'s passwords or payment details.'),

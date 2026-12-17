@@ -4,24 +4,50 @@
  * directory is reachable. (The shell is not confined; tiers and review are the real boundary.)
  */
 import { tool } from 'ai'
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import type { Blobs } from '../blobs'
 
+/**
+ * Resolves a path to its real location, following symlinks. Unlike `existsSync`, `lstatSync` sees dangling symlinks too:
+ * when the deepest existing ancestor is a link whose target does not exist yet, its link target is resolved and checked
+ * as well, so writing through a dangling link can never escape the workspace.
+ */
+function realResolve(target: string, depth = 0): string {
+  if (depth > 40) throw new Error('符号链接层级过深')
+  const full = resolve(target)
+  let check = full
+  for (;;) {
+    try { lstatSync(check); break } catch {
+      const parent = dirname(check)
+      if (parent === check) break
+      check = parent
+    }
+  }
+  let base: string
+  try {
+    base = realpathSync(check)
+  } catch (error) {
+    let link: string
+    try { link = readlinkSync(check) } catch { throw error }
+    base = realResolve(resolve(dirname(check), link), depth + 1)
+  }
+  return join(base, relative(check, full))
+}
+
+const within = (base: string, real: string) => real === base || real.startsWith(base + sep)
+
 export function resolveInside(root: string, path: string): string {
   const base = realpathSync(root)
-  const target = resolve(base, path)
-  let check = target
-  // Resolve symlinks of the deepest existing ancestor so a link cannot point outside.
-  while (!existsSync(check)) check = dirname(check)
-  const real = join(realpathSync(check), relative(check, target))
-  if (real !== base && !real.startsWith(base + sep)) throw new Error(`路径 ${path} 不在工作目录内（${base}）`)
+  const real = realResolve(resolve(base, path))
+  if (!within(base, real)) throw new Error(`路径 ${path} 不在工作目录内（${base}）`)
   return real
 }
 
 const MAX_READ = 2_000
+const MAX_READ_BYTES = 8 * 1024 * 1024
 
 /** Why an absolute path may not be read or written, or undefined when it may. */
 export type FsAccess = (path: string, mode: 'read' | 'write') => string | undefined
@@ -34,10 +60,8 @@ export function resolvePath(root: string, path: string, mode: 'read' | 'write', 
   if (!isAbsolute(expanded)) return resolveInside(root, path)
   const base = realpathSync(root)
   const target = resolve(expanded)
-  let check = target
-  while (!existsSync(check)) check = dirname(check)
-  const real = join(realpathSync(check), relative(check, target))
-  if (real === base || real.startsWith(base + sep)) return real
+  const real = realResolve(target)
+  if (within(base, real)) return real
   if (!access) throw new Error(`路径 ${path} 不在工作目录内（${base}）`)
   // Both the path as written and where its links lead must pass, so a link cannot smuggle a never-touch folder in.
   const why = access(target, mode) ?? (real !== target ? access(real, mode) : undefined)
@@ -63,6 +87,8 @@ export function fsTools(root: string, blobs: Blobs, access?: FsAccess, opts: FsT
       inputSchema: z.object({ path: z.string(), offset: z.number().int().min(1).optional(), limit: z.number().int().min(1).max(MAX_READ).optional() }),
       execute: async ({ path, offset = 1, limit = MAX_READ }) => {
         const file = at(path, 'read')
+        const size = statSync(file).size
+        if (size > MAX_READ_BYTES) throw new Error(`文件过大（${size} 字节），请用 shell 工具分块读取或先裁剪`)
         const lines = readFileSync(file, 'utf8').split('\n')
         const slice = lines.slice(offset - 1, offset - 1 + limit)
         const body = slice.map((l, i) => `${String(offset + i).padStart(5)}\t${l}`).join('\n')
@@ -115,18 +141,29 @@ export function fsTools(root: string, blobs: Blobs, access?: FsAccess, opts: FsT
         const glob = pattern.startsWith('*.') ? pattern.slice(1).toLowerCase() : null
         const needle = pattern.toLowerCase()
         const found: string[] = []
+        const visited = new Set<string>()
         const walk = (d: string, depth: number) => {
           if (found.length >= limit || depth > 8) return
+          let realDir: string
+          try { realDir = realpathSync(d) } catch { return }
+          if (visited.has(realDir)) return
+          visited.add(realDir)
           let entries
           try { entries = readdirSync(d, { withFileTypes: true }) } catch { return }
           for (const e of entries) {
             if (found.length >= limit) return
             if (e.name.startsWith('.') || e.name === 'node_modules') continue
             const full = join(d, e.name)
-            if (access && !full.startsWith(base) && access(full, 'read')) continue
+            let real: string
+            try { real = realResolve(full) } catch { continue }
+            if (!within(base, real)) {
+              // Outside the workspace: only folders the owner explicitly allowed may be walked; never follow a link out otherwise.
+              if (!access || access(full, 'read') || access(real, 'read')) continue
+            }
             const name = e.name.toLowerCase()
-            if (glob ? name.endsWith(glob) : name.includes(needle)) found.push(e.isDirectory() ? `${full}/` : full)
-            if (e.isDirectory()) walk(full, depth + 1)
+            const isDir = e.isDirectory() || (e.isSymbolicLink() && (() => { try { return statSync(real).isDirectory() } catch { return false } })())
+            if (glob ? name.endsWith(glob) : name.includes(needle)) found.push(isDir ? `${full}/` : full)
+            if (isDir) walk(full, depth + 1)
           }
         }
         walk(dir, 0)

@@ -39,4 +39,19 @@ describe('McpManager', () => {
       store.close()
     }
   }, 30_000)
+
+  it('does not expand ${ENV} for servers with expandEnv disabled, and serializes concurrent syncs', async () => {
+    const store = openStore(':memory:')
+    const mcp = new McpManager(() => [calc({ expandEnv: false })], new Blobs(store), { TEST_CALC_USER: 'owner', PATH: process.env.PATH })
+    try {
+      const [a, b] = await Promise.all([mcp.sync(), mcp.sync()])
+      expect(a[0]).toMatchObject({ name: 'calc', state: 'connected' })
+      expect(b[0]).toMatchObject({ name: 'calc', state: 'connected' })
+      const tools = mcp.tools('worker')
+      expect(await (tools.mcp_calc_whoami as any).execute({}, { toolCallId: 'x', messages: [] })).toBe('user=${TEST_CALC_USER}; secret_visible=no')
+    } finally {
+      await mcp.close()
+      store.close()
+    }
+  }, 30_000)
 })

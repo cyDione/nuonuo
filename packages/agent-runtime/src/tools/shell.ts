@@ -19,11 +19,62 @@ export interface ShellOptions {
   wrap?: (command: string) => string
 }
 
-/** The program of each part of a command line, by basename: `/usr/bin/sudo` is still `sudo`; `env`/`command`/`nohup` wrappers are looked through. */
-const firstWords = (command: string) => command.split(/[;&|()\n`$]+/).flatMap(part => {
-  const words = part.trim().split(/\s+/).filter(w => w && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))
-  const i = words.findIndex(w => !['env', 'command', 'nohup', 'exec', 'time', 'nice'].includes(w.split('/').pop()!))
-  return i >= 0 ? [words[i]!.split('/').pop()!] : []
+const WRAPPERS = new Set(['env', 'command', 'nohup', 'exec', 'time', 'nice'])
+
+/** Splits a command line into simple-command word lists, honoring quotes and backslash escapes (so `'sudo'` / `\sudo` is still `sudo`). */
+function commandWords(command: string): string[][] {
+  const segments: string[][] = []
+  let words: string[] = []
+  let cur = ''
+  let inWord = false
+  let quote: "'" | '"' | null = null
+  const pushWord = () => { if (inWord) { words.push(cur); cur = ''; inWord = false } }
+  const pushSegment = () => { pushWord(); if (words.length) { segments.push(words); words = [] } }
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!
+    if (quote === "'") {
+      if (c === "'") quote = null
+      else cur += c
+      inWord = true
+      continue
+    }
+    if (quote === '"') {
+      if (c === '"') { quote = null; continue }
+      if (c === '\\' && i + 1 < command.length && /["\\$`\n]/.test(command[i + 1]!)) { cur += command[++i]!; inWord = true; continue }
+      cur += c
+      inWord = true
+      continue
+    }
+    if (c === "'" || c === '"') { quote = c; inWord = true; continue }
+    if (c === '\\' && i + 1 < command.length) { cur += command[++i]!; inWord = true; continue }
+    if (/[;&|()\n`$<>]/.test(c)) { pushSegment(); continue }
+    if (/\s/.test(c)) { pushWord(); continue }
+    cur += c
+    inWord = true
+  }
+  pushSegment()
+  return segments
+}
+
+/** The program of each simple command, by basename: `/usr/bin/sudo` is still `sudo`; quotes/escapes and `env`/`command`/`nohup` wrappers are looked through. */
+const firstWords = (command: string) => commandWords(command).flatMap(words => {
+  let i = 0
+  while (i < words.length) {
+    const word = words[i]!
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) { i++; continue }
+    const base = word.split('/').pop()!
+    if (!WRAPPERS.has(base)) return [base]
+    i++
+    while (i < words.length) {
+      const next = words[i]!
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) { i++; continue }
+      if (next === '--') { i++; break }
+      if (!next.startsWith('-')) break
+      i++
+      if ((base === 'nice' || base === 'env') && ['-n', '-u', '-C', '-S', '-a'].includes(next)) i++
+    }
+  }
+  return []
 }).filter(Boolean)
 
 export function shellTools(jobs: Jobs, blobs: Blobs, opts: ShellOptions) {

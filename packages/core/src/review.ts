@@ -8,7 +8,7 @@ import type { LocalAccess } from './access'
 import type { AgentRuntime, Bus } from '@nuonuo/agent-runtime'
 import { kvGet, newId, schema, type Store } from '@nuonuo/db'
 import type { ModelHub } from '@nuonuo/models'
-import { and, desc, eq, isNull } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm'
 import { z } from 'zod'
 import { ROUTER_SESSION, type Engine } from './engine'
 import type { Ticket } from './model'
@@ -31,12 +31,13 @@ const EXTERNAL: [RegExp, string][] = [
   [/\bgit\s+push\b/, '推送到远程仓库'],
   [/\bgh\s+(pr|issue)\s+(create|comment|close|edit|review|reopen)\b/, '在 GitHub 上发布内容'],
   [/\bgh\s+api\b[^;&|]*(-X\s*(POST|PUT|PATCH|DELETE)|--method\s+(POST|PUT|PATCH|DELETE)|\s-[fF]\s)/i, '调用 GitHub 写接口'],
-  [/\bcurl\b[^;&|]*(-X\s*(POST|PUT|PATCH|DELETE)|--request\s+(POST|PUT|PATCH|DELETE)|\s(-d|--data[\w-]*|-F|--form)\s)/i, '向外部地址发送数据'],
-  [/\bwget\b[^;&|]*--post-(data|file)/, '向外部地址发送数据'],
+  [/\bcurl\b[^;&|]*((^|\s)-X\s*['"]?(POST|PUT|PATCH|DELETE)|--request[=\s]+['"]?(POST|PUT|PATCH|DELETE)|(^|\s)(-d|--data[\w-]*|-F|--form|-T|--upload-file|-K|--config)(\s|=)|--json([\s=]|$))/i, '向外部地址发送数据'],
+  [/\bwget\b[^;&|]*(--post-(data|file)[=\s]|--body-(data|file)[=\s]|--method[=\s]+(POST|PUT|PATCH|DELETE))/i, '向外部地址发送数据'],
   [/\b(npm|pnpm|yarn)\s+publish\b|\bdocker\s+push\b|\btwine\s+upload\b/, '发布软件包或镜像'],
   [/(^|[;&|\s])(ssh|scp|sftp)\s/, '连接远程主机'],
   [/\brsync\b[^;&|]*\s\S+:\S*/, '同步到远程主机'],
   [/\b(sendmail|mailx?)\b/, '发送邮件'],
+  [/(^|[;&|\s])(sudo|su|doas)(\s|$)/, '提权执行命令'],
 ]
 
 /**
@@ -46,11 +47,11 @@ const EXTERNAL: [RegExp, string][] = [
 const CREDENTIALS: [RegExp, string][] = [
   [/(~|\$HOME|\/home\/[^/\s]+|\/root|\/Users\/[^/\s]+)\/\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b/, 'SSH 密钥'],
   [/\.git-credentials\b|\bgit\s+credential\b|\.netrc\b/, 'git 凭据'],
-  [/\bgh\s+auth\s+(token|status\s+[^;&|]*--show-token)\b|\.config\/gh\/hosts\.ya?ml\b/, 'GitHub 令牌'],
+  [/\bgh\s+auth\s+(token|status\s+[^;&|]*--show-token)\b|\.config\/gh\b/, 'GitHub 令牌'],
   [/\.aws\/credentials\b|\.config\/gcloud\b|\.azure\/|\.kube\/config\b/, '云服务凭据'],
   [/\.docker\/config\.json\b|\.npmrc\b|\.pypirc\b/, '包仓库或镜像仓库凭据'],
   [/\bsecurity\s+(find|dump)-(generic|internet)-password\b|\bsecret-tool\s+lookup\b|\bgpg\b[^;&|]*--export-secret/, '系统钥匙串或私钥'],
-  [/\/etc\/(shadow|sudoers)\b|\.nuonuo\/(secrets|token)\b/, '系统或智能体自身的秘密'],
+  [/\/etc\/(shadow|sudoers)\b|\.(nuonuo|super-assistant)\/(secrets|token|auth)\b|\blocal-admin\.key\b|\bstate\.db(?:-wal|-shm)?\b/, '系统或智能体自身的秘密'],
 ]
 
 /**
@@ -237,7 +238,7 @@ export class Reviewer {
       this.audit({ ticketId: ticket.id, actor: 'rule', action: 'review', tool, input: command, risk, decision: 'block', reason })
       return { action: 'block', by: 'rule', reason }
     }
-    const granted = risk !== 'destructive' ? this.granted(ticket.id, tool, grantKey(tool, command)) : undefined
+    const granted = risk !== 'destructive' ? this.granted(ticket.id, tool, grantKey(tool, command, remote?.input)) : undefined
     if (granted) {
       this.audit({ ticketId: ticket.id, actor: 'owner', action: 'review', tool, input: command, risk, decision: 'allow', reason: `你已允许这件事里：${granted.label}` })
       return { action: 'allow', by: 'rule' }
@@ -701,7 +702,9 @@ export class Reviewer {
   }
 
   private reviewPrompt(ticket: Ticket, command: string, cwd: string, risk: Risk, heuristics: string, settings: ReviewSettings, kind = `shell, in ${cwd}`): string {
-    const origin = this.store.db.select().from(schema.triggers).all().filter(t => ticket.origin.triggerIds.includes(t.id))
+    const origin = ticket.origin.triggerIds.length
+      ? this.store.db.select().from(schema.triggers).where(inArray(schema.triggers.id, ticket.origin.triggerIds)).all()
+      : []
     return [
       `## Owner's rules\n${settings.rules.map(r => `- ${r}`).join('\n') || '- (none)'}`,
       `## Task\n${ticket.title}${ticket.note ? ` — ${ticket.note}` : ''}\nOriginal request from the owner:\n${origin.map(t => `> ${t.text.slice(0, 1_500)}`).join('\n')}`,
@@ -725,10 +728,50 @@ export function canGrant(approval: { risk: string; tool: string; input: Record<s
   return !spending(display, approval.tool === 'shell' ? 'shell' : 'tool')
 }
 
-/** What "the same kind of action" means for a task-wide grant: the shell heuristics' categories, or one MCP tool. */
+const WRAPPER_WORDS = new Set(['sudo', 'su', 'doas', 'env', 'command', 'nohup', 'exec', 'time', 'nice'])
+
+function commandProgram(command: string): string | undefined {
+  const words = command.trim().split(/\s+/).map(w => w.replace(/^['"]|['"]$/g, ''))
+  for (const word of words) {
+    if (!word || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue
+    const program = word.split('/').pop()!
+    if (WRAPPER_WORDS.has(program)) continue
+    if (word.startsWith('-')) continue
+    return program
+  }
+  return undefined
+}
+
+function externalHost(command: string): string | undefined {
+  const url = /(?:https?|ftp|ssh):\/\/(?:[^@\s/'"`]+@)?(\[[^\]]+\]|[^:/\s'"`]+)/i.exec(command)
+  if (url) return url[1]!.toLowerCase()
+  const colon = /\b(?:ssh|scp|sftp|rsync)\b[^;&|]*?(?:[^\s@;&|]+@)?([A-Za-z0-9._-]+):/.exec(command)
+  if (colon) return colon[1]!.toLowerCase()
+  const ssh = /\bssh\b[^;&|]*?(?:[^\s@;&|]+@)?([A-Za-z0-9._-]+)(?:\s|$)/.exec(command)
+  return ssh?.[1]?.toLowerCase()
+}
+
+/** What "the same kind of action" means for a task-wide grant: the action's category plus its target. */
 export function grantKey(tool: string, display: string, input: Record<string, unknown> = {}): string {
-  if (tool === 'shell') return classifyShell(display).reasons.slice().sort().join('+') || 'shell'
-  if (tool === 'computer') return `computer:${classifyShell(display).reasons.slice().sort().join('+')}`
+  if (tool === 'shell') {
+    const reasons = classifyShell(display).reasons.slice().sort()
+    const parts = [...reasons]
+    const program = commandProgram(display)
+    if (program) parts.push(program)
+    const host = externalHost(display)
+    if (host) parts.push(host)
+    return parts.length ? `shell:${parts.join(':')}` : `shell:${display.trim().slice(0, 120)}`
+  }
+  if (tool === 'computer') {
+    const reasons = classifyShell(display).reasons.slice().sort().join('+') || 'command'
+    const host = externalHost(display)
+    return `computer:${String(input.computer ?? '')}:${reasons}${host ? `:${host}` : ''}`
+  }
+  if (tool === 'localapp') {
+    const app = String(input.app ?? 'unknown')
+    const script = String(input.script ?? '')
+    return `localapp:${app}${script ? `:${script}` : ''}`
+  }
   if (tool === 'mcp') return `${String(input.server ?? '')}.${String(input.tool ?? '')}`
   return tool
 }
@@ -736,6 +779,7 @@ export function grantKey(tool: string, display: string, input: Record<string, un
 export function grantLabel(tool: string, display: string, input: Record<string, unknown> = {}): string {
   if (tool === 'shell') return classifyShell(display).reasons.join('、') || '运行命令'
   if (tool === 'computer') return `在云电脑上${classifyShell(display).reasons.join('、') || '运行命令'}`
+  if (tool === 'localapp') return typeof input.label === 'string' ? input.label : `改${String(input.app ?? '本地应用')}`
   if (tool === 'mcp') return `调用 ${String(input.server ?? '')} 的 ${String(input.tool ?? '')}`
   if (typeof input.label === 'string') return input.label
   return tool

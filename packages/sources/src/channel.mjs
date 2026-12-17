@@ -60,14 +60,56 @@ export function plainText(md) {
  * `maxBytes` so a huge file is never buffered whole. `fetch` lets tests and adapters pass their own.
  */
 export async function fetchFile(url, { headers = {}, fetch: f = fetch, maxBytes = 100 * 1024 * 1024, timeoutMs = 60_000 } = {}) {
-  const res = await f(url, { headers, signal: AbortSignal.timeout(timeoutMs) })
-  if (!res.ok) throw new Error(`下载失败 ${res.status}`)
-  const length = Number(res.headers.get('content-length'))
-  if (length > maxBytes) throw new Error(`文件太大（${Math.round(length / 1048576)}MB）`)
-  const bytes = new Uint8Array(await res.arrayBuffer())
-  if (bytes.byteLength > maxBytes) throw new Error(`文件太大（${Math.round(bytes.byteLength / 1048576)}MB）`)
-  const mime = res.headers.get('content-type')?.split(';')[0]?.trim()
-  return { bytes, ...(mime ? { mime } : {}) }
+  let current
+  try { current = new URL(String(url)) } catch { throw new Error('下载地址不合法') }
+  for (let hop = 0; ; hop++) {
+    if (current.protocol !== 'http:' && current.protocol !== 'https:') throw new Error('只支持 http/https 下载')
+    if (current.username || current.password) throw new Error('下载地址不能包含账号密码')
+    const res = await f(current.href, { headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (!location) throw new Error(`下载失败 ${res.status}`)
+      if (hop >= 5) throw new Error('重定向次数太多')
+      let next
+      try { next = new URL(location, current) } catch { throw new Error('下载地址不合法') }
+      if (current.protocol === 'https:' && next.protocol === 'http:') throw new Error('不能从 https 跳转到 http')
+      current = next
+      continue
+    }
+    if (!res.ok) throw new Error(`下载失败 ${res.status}`)
+    const lengthHeader = res.headers.get('content-length')
+    const length = Number(lengthHeader)
+    if (lengthHeader && Number.isFinite(length) && length > maxBytes) throw new Error(`文件太大（${Math.round(length / 1048576)}MB）`)
+    let bytes
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader()
+      const chunks = []
+      let total = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!value) continue
+          total += value.byteLength
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {})
+            throw new Error(`文件太大（超过 ${Math.round(maxBytes / 1048576)}MB）`)
+          }
+          chunks.push(value)
+        }
+      } finally {
+        try { reader.releaseLock?.() } catch {}
+      }
+      bytes = new Uint8Array(total)
+      let offset = 0
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
+    } else {
+      bytes = new Uint8Array(await res.arrayBuffer())
+      if (bytes.byteLength > maxBytes) throw new Error(`文件太大（${Math.round(bytes.byteLength / 1048576)}MB）`)
+    }
+    const mime = res.headers.get('content-type')?.split(';')[0]?.trim()
+    return { bytes, ...(mime ? { mime } : {}) }
+  }
 }
 
 export function splitText(text, max) {
@@ -206,7 +248,7 @@ export function makeDefineChannel(z) {
       const from = m.from ?? {}
       if (from.self) return
       const actor = String(from.id)
-      if (from.username) ctx.state.set(`user:${actor}`, from.username)
+      ctx.state.set(`user:${actor}`, from.username ? String(from.username) : null)
       const chat = String(m.chat.id)
       const target = { chat, ...(m.topic ? { topic: String(m.topic) } : {}) }
       const text = String(m.text ?? '').trim()

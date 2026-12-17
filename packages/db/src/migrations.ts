@@ -404,4 +404,9 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX auth_audit_at ON auth_audit(at);
   `,
+  /* 14: hot-path indexes: pending approvals per ticket, usage by ref, uploads per message */ `
+  CREATE INDEX IF NOT EXISTS approvals_ticket_status ON approvals(ticket_id, status);
+  CREATE INDEX IF NOT EXISTS usage_ledger_ref ON usage_ledger(ref);
+  CREATE INDEX IF NOT EXISTS uploads_message ON uploads(message_id);
+  `,
 ]

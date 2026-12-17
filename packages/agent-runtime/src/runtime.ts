@@ -109,7 +109,7 @@ export class AgentRuntime {
   private resolvers = new Map<string, (ref: string, page?: number) => string | undefined>()
   readonly options: Required<Omit<RuntimeOptions, 'compactAtTokens'>> & Pick<RuntimeOptions, 'compactAtTokens'>
 
-  constructor(private store: Store, private hub: ModelHub, readonly bus: Bus, options: RuntimeOptions = {}) {
+  constructor(private store: Store, readonly hub: ModelHub, readonly bus: Bus, options: RuntimeOptions = {}) {
     this.options = { maxWorkers: 3, keepRecent: 12, stepIdleMs: 180_000, ...options }
     this.blobs = new Blobs(store)
     this.jobs = new Jobs(store, (sessionId, result, command) => this.jobFinished(sessionId, result, command))
@@ -518,11 +518,12 @@ export class AgentRuntime {
 
   /** Summarizes all but the most recent messages with the summarizer layer; cut points fall on user messages so tool calls stay paired. */
   async compact(session: SessionRecord, signal?: AbortSignal): Promise<boolean> {
-    const rows = this.store.db.select().from(schema.sessionEvents)
-      .where(and(eq(schema.sessionEvents.sessionId, session.id), eq(schema.sessionEvents.kind, 'message'))).orderBy(asc(schema.sessionEvents.id)).all()
     const last = this.store.db.select().from(schema.sessionEvents)
       .where(and(eq(schema.sessionEvents.sessionId, session.id), eq(schema.sessionEvents.kind, 'compaction'))).orderBy(sql`${schema.sessionEvents.id} DESC`).limit(1).get()
-    const live = rows.filter(r => r.id > ((last?.payload.upTo as number) ?? 0))
+    const after = (last?.payload.upTo as number) ?? 0
+    const live = this.store.db.select().from(schema.sessionEvents)
+      .where(and(eq(schema.sessionEvents.sessionId, session.id), eq(schema.sessionEvents.kind, 'message'), gt(schema.sessionEvents.id, after)))
+      .orderBy(asc(schema.sessionEvents.id)).all()
     let cut = live.length - this.options.keepRecent
     while (cut > 0 && (live[cut]!.payload as ModelMessage).role !== 'user') cut--
     if (cut <= 0) return false

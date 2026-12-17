@@ -58,35 +58,40 @@ export class KeychainSecrets implements SecretStore {
 export class FileSecrets implements SecretStore {
   readonly backend = 'file' as const
   private key: Buffer
+  private cache: Record<string, string> | undefined
   constructor(readonly dir: string) {
-    mkdirSync(dir, { recursive: true })
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try { chmodSync(dir, 0o700) } catch { /* best effort on filesystems without POSIX modes */ }
     const keyFile = join(dir, 'master.key')
     if (!existsSync(keyFile)) writeFileSync(keyFile, randomBytes(32), { mode: 0o600 })
     chmodSync(keyFile, 0o600)
     this.key = readFileSync(keyFile)
     if (this.key.length !== 32) throw new Error(`${keyFile} is not a 32-byte key`)
   }
-  get(ref: string) { return this.read()[ref] }
+  get(ref: string) { const all = this.read(); return Object.hasOwn(all, ref) ? all[ref] : undefined }
   set(ref: string, value: string) { this.write({ ...this.read(), [ref]: value }) }
-  delete(ref: string) { const all = this.read(); delete all[ref]; this.write(all) }
+  delete(ref: string) { const all = { ...this.read() }; delete all[ref]; this.write(all) }
 
   private get file() { return join(this.dir, 'secrets.enc') }
+  /** Decrypted once per process: callers read keys on every provider view and request. */
   private read(): Record<string, string> {
-    if (!existsSync(this.file)) return {}
+    if (this.cache) return this.cache
+    if (!existsSync(this.file)) return (this.cache = {})
     const raw = readFileSync(this.file)
     const iv = raw.subarray(0, 12), tag = raw.subarray(12, 28), body = raw.subarray(28)
     const decipher = createDecipheriv('aes-256-gcm', this.key, iv)
     decipher.setAuthTag(tag)
-    return JSON.parse(Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8'))
+    return (this.cache = JSON.parse(Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8')))
   }
   private write(all: Record<string, string>) {
     const iv = randomBytes(12)
     const cipher = createCipheriv('aes-256-gcm', this.key, iv)
     const body = Buffer.concat([cipher.update(JSON.stringify(all), 'utf8'), cipher.final()])
-    mkdirSync(dirname(this.file), { recursive: true })
+    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
     const tmp = `${this.file}.tmp`
     writeFileSync(tmp, Buffer.concat([iv, cipher.getAuthTag(), body]), { mode: 0o600 })
     renameSync(tmp, this.file)
+    this.cache = all
   }
 }
 

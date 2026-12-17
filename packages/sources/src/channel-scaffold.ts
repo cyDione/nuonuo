@@ -120,6 +120,8 @@ function indexMjs(id: string, title: string, preset: ChannelPreset, presetId: st
   L.push(` * 准入名单、群里 @、/new、长消息切分、确认、断线重连都由 Channel 层做好；这里只写 ${title} 的 API。`)
   L.push(` * 带 TODO 的地方换成 ${title} 官方文档里的接口。`)
   L.push(` */`)
+  if (caps.inbound === 'webhook') L.push(`import { timingSafeEqual } from 'node:crypto'`)
+  if (caps.inbound === 'webhook') L.push(``)
   L.push(`export default ({ definePlugin, defineChannel, ChannelError, z }) => {`)
   L.push(`  /** 调一次 ${title} 的 HTTP 接口。 */`)
   L.push(`  async function api(io, method, path, body) {`)
@@ -243,7 +245,8 @@ function indexMjs(id: string, title: string, preset: ChannelPreset, presetId: st
     L.push(`async function verify(secret, body, signature) {`)
     L.push(`  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])`)
     L.push(`  const mac = Buffer.from(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body))).toString('hex')`)
-    L.push(`  return mac.length === signature.length && mac === signature.toLowerCase()`)
+    L.push(`  if (!/^[0-9a-f]{64}$/i.test(signature)) return false`)
+    L.push(`  return timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(signature.toLowerCase(), 'hex'))`)
     L.push(`}`)
   }
   return `${L.join('\n')}\n`

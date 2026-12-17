@@ -32,8 +32,16 @@ export class EnvAwareSecrets implements SecretStore {
   delete(ref: string) { if (!ref.startsWith(ENV_REF)) this.inner.delete(ref) }
 }
 
-/** Names of environment variables that hold credentials; stripped from worker shells. */
-export function isSecretEnvName(name: string): boolean {
-  return /(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY|SESSION_KEY)/i.test(name)
+const SECRET_ENV_NAME = /(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY|SESSION_KEY|SSH_AUTH_SOCK|COOKIE|PASSPHRASE)/i
+
+/** Whether a value is a URL that embeds credentials (`scheme://user:password@host`), which must never leak to workers. */
+export function hasCredentialUrl(value: string): boolean {
+  return /[a-z][a-z0-9+.-]*:\/\/[^/\s@]*@/i.test(value)
+}
+
+/** Names (or values) of environment variables that hold credentials; stripped from worker shells. */
+export function isSecretEnvName(name: string, value?: string): boolean {
+  return SECRET_ENV_NAME.test(name)
+    || (value !== undefined && hasCredentialUrl(value))
     || ENV_PROVIDERS.some(spec => spec.env.includes(name))
 }

@@ -180,8 +180,16 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
   }
 
   async function draft(ctx: Ctx, input: { to: string; subject: string; body: string; threadId?: string; inReplyTo?: string }) {
-    const raw = [`To: ${input.to}`, `Subject: =?UTF-8?B?${Buffer.from(input.subject).toString('base64')}?=`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8',
-      'Content-Transfer-Encoding: base64', ...(input.inReplyTo ? [`In-Reply-To: ${input.inReplyTo}`, `References: ${input.inReplyTo}`] : []), '',
+    const header = (name: string, value: string) => {
+      if (/[\r\n]/.test(value)) throw new Error(`${name}不能包含换行`)
+      const clean = value.trim()
+      if (!clean) throw new Error(`${name}不能为空`)
+      return clean
+    }
+    const to = header('收件人', input.to)
+    const inReplyTo = input.inReplyTo ? header('回复的邮件 ID', input.inReplyTo) : ''
+    const raw = [`To: ${to}`, `Subject: =?UTF-8?B?${Buffer.from(input.subject).toString('base64')}?=`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: base64', ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`] : []), '',
       Buffer.from(input.body).toString('base64')].join('\r\n')
     const created = await api<{ id: string }>(ctx, 'POST', '/drafts', { message: { raw: b64url(raw), ...(input.threadId ? { threadId: input.threadId } : {}) } })
     return { id: created.id, url: 'https://mail.google.com/mail/u/0/#drafts' }

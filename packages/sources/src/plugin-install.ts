@@ -25,9 +25,10 @@ export type PluginOrigin =
 
 const MAX_DOWNLOAD = 50 * 1024 * 1024
 const MAX_UNPACKED = 200 * 1024 * 1024
+const MAX_METADATA = 20 * 1024 * 1024
 const MAX_FILES = 5_000
 
-const NPM_NAME = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
+export const NPM_NAME = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
 const GH_PART = /^[A-Za-z0-9_.-]+$/
 const GH_UI = new Set(['blob', 'raw', 'issues', 'pull', 'pulls', 'commit', 'commits', 'releases', 'actions', 'discussions', 'wiki', 'pulse', 'security'])
 const OFFICIAL_REPO = ['cyDione', 'nuonuo'] as const
@@ -45,11 +46,12 @@ export function parseOrigin(input: string, cwd = process.cwd()): PluginOrigin {
   if (/^(?:www\.)?github\.com\//i.test(s)) return parseOrigin(`https://${s}`, cwd)
   if (/^https?:\/\//i.test(s)) {
     const url = new URL(s)
+    if (url.username || url.password) throw new Error('地址不能包含账号密码')
+    if (url.protocol !== 'https:') throw new Error('只支持 https 下载')
     if ((url.hostname === 'github.com' || url.hostname === 'www.github.com') && !/\.(tgz|tar\.gz)$/i.test(url.pathname)) {
       const hashRef = url.hash ? decodeURIComponent(url.hash.slice(1)) : undefined
       return githubParts(url.pathname, hashRef)
     }
-    if (url.protocol !== 'https:') throw new Error('只支持 https 下载')
     return { kind: 'url', url: url.href }
   }
   const official = s.match(/^(plugins\/[A-Za-z0-9_./-]+?)\/?(?:#(.*))?$/)
@@ -120,23 +122,77 @@ export async function fetchPlugin(origin: PluginOrigin, into: string, fetchImpl:
 }
 
 async function npmTarball(origin: { name: string; version?: string }, fetchImpl: typeof fetch): Promise<string> {
-  const res = await fetchImpl(`${npmRegistry()}/${origin.name.replace('/', '%2F')}`, { signal: AbortSignal.timeout(30_000), headers: { accept: 'application/json' } })
-  if (res.status === 404) throw new Error(`npm 上没有 ${origin.name}`)
-  if (!res.ok) throw new Error(`npm 返回 ${res.status}`)
-  const meta = await res.json() as { 'dist-tags'?: Record<string, string>; versions?: Record<string, { dist?: { tarball?: string } }> }
+  if (!NPM_NAME.test(origin.name)) throw new Error(`npm 包名「${origin.name}」不合法`)
+  const { body } = await fetchBuffer(`${npmRegistry()}/${origin.name.replace('/', '%2F')}`, fetchImpl, { maxBytes: MAX_METADATA, timeoutMs: 30_000, headers: { accept: 'application/json' }, notFound: `npm 上没有 ${origin.name}` })
+  let meta: { 'dist-tags'?: Record<string, string>; versions?: Record<string, { dist?: { tarball?: string } }> }
+  try { meta = JSON.parse(body.toString('utf8')) as typeof meta } catch { throw new Error(`npm 返回的 ${origin.name} 信息无法解析`) }
   const version = origin.version ? meta['dist-tags']?.[origin.version] ?? origin.version : meta['dist-tags']?.latest
   const tarball = version ? meta.versions?.[version]?.dist?.tarball : undefined
-  if (!tarball) throw new Error(`npm 上没有 ${origin.name}@${origin.version ?? 'latest'}`)
+  if (!tarball || typeof tarball !== 'string') throw new Error(`npm 上没有 ${origin.name}@${origin.version ?? 'latest'}`)
+  checkDownloadUrl(tarball)
   return tarball
 }
 
-async function download(url: string, fetchImpl: typeof fetch): Promise<Buffer> {
-  const res = await fetchImpl(url, { signal: AbortSignal.timeout(120_000), redirect: 'follow' })
-  if (!res.ok) throw new Error(`下载失败（${res.status}）：${url}`)
-  if (Number(res.headers.get('content-length') ?? 0) > MAX_DOWNLOAD) throw new Error('插件包太大（超过 50 MB）')
+function checkDownloadUrl(raw: string): URL {
+  let url: URL
+  try { url = new URL(raw) } catch { throw new Error(`下载地址不合法：${raw}`) }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`只支持 http/https 下载：${raw}`)
+  if (url.username || url.password) throw new Error('下载地址不能包含账号密码')
+  return url
+}
+
+async function readLimited(res: Response, maxBytes: number, tooLarge: string): Promise<Buffer> {
+  const lengthHeader = res.headers.get('content-length')
+  const declared = Number(lengthHeader)
+  if (lengthHeader && Number.isFinite(declared) && declared > maxBytes) throw new Error(tooLarge)
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error(tooLarge)
+        }
+        chunks.push(value)
+      }
+    } finally {
+      try { reader.releaseLock?.() } catch {}
+    }
+    return Buffer.concat(chunks, total)
+  }
   const buf = Buffer.from(await res.arrayBuffer())
-  if (buf.length > MAX_DOWNLOAD) throw new Error('插件包太大（超过 50 MB）')
+  if (buf.length > maxBytes) throw new Error(tooLarge)
   return buf
+}
+
+export async function fetchBuffer(url: string, fetchImpl: typeof fetch, opts: { maxBytes: number; timeoutMs: number; headers?: Record<string, string>; notFound?: string }): Promise<{ body: Buffer; url: string }> {
+  let current = checkDownloadUrl(url)
+  for (let hop = 0; ; hop++) {
+    const res = await fetchImpl(current.href, { signal: AbortSignal.timeout(opts.timeoutMs), redirect: 'manual', ...(opts.headers ? { headers: opts.headers } : {}) })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (!location) throw new Error(`下载失败（${res.status}）：${current.href}`)
+      if (hop >= 5) throw new Error('重定向次数太多')
+      let next: URL
+      try { next = new URL(location, current) } catch { throw new Error('重定向地址不合法') }
+      if (current.protocol === 'https:' && next.protocol === 'http:') throw new Error('不能从 https 跳转到 http')
+      current = checkDownloadUrl(next.href)
+      continue
+    }
+    if (res.status === 404 && opts.notFound) throw new Error(opts.notFound)
+    if (!res.ok) throw new Error(`下载失败（${res.status}）：${current.href}`)
+    return { body: await readLimited(res, opts.maxBytes, '插件包太大（超过 50 MB）'), url: current.href }
+  }
+}
+
+export async function download(url: string, fetchImpl: typeof fetch): Promise<Buffer> {
+  return (await fetchBuffer(url, fetchImpl, { maxBytes: MAX_DOWNLOAD, timeoutMs: 120_000 })).body
 }
 
 /**
@@ -149,17 +205,25 @@ export function extractTarball(gz: Buffer, into: string): void {
   const root = resolve(into)
   let offset = 0
   let files = 0
+  let headers = 0
   let longName: string | undefined
   let paxPath: string | undefined
   const str = (b: Buffer) => { const end = b.indexOf(0); return b.subarray(0, end < 0 ? b.length : end).toString('utf8') }
   while (offset + 512 <= tar.length) {
     const header = tar.subarray(offset, offset + 512)
     if (header.every(b => b === 0)) break
-    const size = parseInt(str(header.subarray(124, 136)).trim() || '0', 8)
-    if (!Number.isFinite(size) || size < 0) throw new Error('插件包已损坏')
+    if (++headers > 100_000) throw new Error('插件包里的条目太多')
+    const sizeText = str(header.subarray(124, 136)).trim()
+    if (sizeText && !/^[0-7]+$/.test(sizeText)) throw new Error('插件包已损坏')
+    const size = sizeText ? parseInt(sizeText, 8) : 0
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UNPACKED) throw new Error('插件包已损坏')
     const type = String.fromCharCode(header[156]!)
-    const body = tar.subarray(offset + 512, offset + 512 + size)
-    offset += 512 + Math.ceil(size / 512) * 512
+    const dataStart = offset + 512
+    const dataEnd = dataStart + size
+    const next = dataStart + Math.ceil(size / 512) * 512
+    if (dataEnd > tar.length || next > tar.length) throw new Error('插件包已损坏')
+    const body = tar.subarray(dataStart, dataEnd)
+    offset = next
     if (type === 'L') { longName = str(body); continue }
     if (type === 'x') { paxPath = body.toString('utf8').match(/^\d+ path=(.*)$/m)?.[1]; continue }
     if (type === 'g') continue
@@ -167,6 +231,7 @@ export function extractTarball(gz: Buffer, into: string): void {
     const name = paxPath ?? longName ?? (prefix ? `${prefix}/${str(header.subarray(0, 100))}` : str(header.subarray(0, 100)))
     longName = paxPath = undefined
     if (type !== '0' && type !== '\0' && type !== '5') continue
+    if (!name || name.length > 4096) throw new Error('插件包已损坏')
     const rel = name.split('/').slice(1).join('/')
     if (!rel) continue
     const target = resolve(root, normalize(rel))
@@ -176,4 +241,5 @@ export function extractTarball(gz: Buffer, into: string): void {
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, body)
   }
+  if (offset < tar.length && tar.length - offset < 512 && tar.subarray(offset).some(b => b !== 0)) throw new Error('插件包已损坏')
 }

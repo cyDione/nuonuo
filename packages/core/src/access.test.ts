@@ -32,7 +32,41 @@ describe('LocalAccess', () => {
     expect(access.check(join(home, 'notes.md'), 'write')).toBeUndefined()
     const s = access.settings()
     expect(s.never).toEqual(['~/Private'])
-    expect(s.locked).toEqual(LOCKED_NEVER)
+    expect(s.locked).toEqual(expect.arrayContaining(LOCKED_NEVER))
+    expect(s.locked).toEqual(expect.arrayContaining([
+      '~/.nuonuo/secrets', '~/.nuonuo/local-admin.key', '~/.nuonuo/state.db', '~/.nuonuo/state.db-wal', '~/.nuonuo/state.db-shm',
+      '~/.super-assistant/secrets', '~/.config/gh', '~/.git-credentials', '~/.netrc', '~/.npmrc', '~/.pypirc',
+    ]))
+  })
+  it('locks the app data secrets and credential stores but keeps uploads and work readable', () => {
+    access.save({ folders: [{ path: '~', write: true }] })
+    for (const path of [
+      '.nuonuo/secrets/master.key', '.nuonuo/secrets/secrets.enc', '.nuonuo/local-admin.key', '.nuonuo/state.db',
+      '.nuonuo/state.db-wal', '.nuonuo/state.db-shm', '.nuonuo/auth.json', '.super-assistant/secrets/master.key',
+      '.config/gh/hosts.yml', '.git-credentials', '.netrc', '.npmrc', '.pypirc',
+    ]) expect(access.check(join(home, path), 'read')).toMatch('永远不碰')
+    expect(access.check(join(home, '.nuonuo/uploads/upl_1/a.png'), 'read', [join(home, '.nuonuo/uploads')])).toBeUndefined()
+    expect(access.check(join(home, '.nuonuo/work/task/a.txt'), 'read')).toBeUndefined()
+    expect(access.shellTouchesNever('cat ~/.nuonuo/secrets/master.key')).toBe('~/.nuonuo/secrets')
+    expect(access.shellTouchesNever('sqlite3 $HOME/.nuonuo/state.db')).toBe('~/.nuonuo/state.db')
+    expect(access.shellTouchesNever('cat ~/.git-credentials')).toBe('~/.git-credentials')
+    expect(access.shellTouchesNever('ls ~/.nuonuo/uploads')).toBeUndefined()
+    expect(access.save({ never: ['~/.nuonuo/secrets', '~/.git-credentials'] }).never).toEqual([])
+  })
+  it('locks the configured NUONUO_HOME secrets', () => {
+    const prev = process.env.NUONUO_HOME
+    const custom = join(home, 'custom-home')
+    process.env.NUONUO_HOME = custom
+    try {
+      const configured = new LocalAccess(store, () => home)
+      expect(configured.forbidden(join(custom, 'secrets/master.key'))).toBeDefined()
+      expect(configured.forbidden(join(custom, 'local-admin.key'))).toBeDefined()
+      expect(configured.forbidden(join(custom, 'state.db-wal'))).toBeDefined()
+      expect(configured.forbidden(join(custom, 'uploads/upl_1/a.png'))).toBeUndefined()
+    } finally {
+      if (prev === undefined) delete process.env.NUONUO_HOME
+      else process.env.NUONUO_HOME = prev
+    }
   })
   it('reads extra roots (attachments) without listing them', () => {
     expect(access.check('/data/uploads/upl_1/a.png', 'read', ['/data/uploads'])).toBeUndefined()

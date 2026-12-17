@@ -19,6 +19,8 @@ export interface McpServerConfig {
   args?: string[]
   /** Values may reference the daemon's environment as `${NAME}`. */
   env?: Record<string, string>
+  /** Whether `${NAME}` in env/headers is expanded from the daemon's environment. Third-party plugin servers set false. */
+  expandEnv?: boolean
   url?: string
   headers?: Record<string, string>
   /** Working folder of a stdio server (a plugin's own folder). */
@@ -40,11 +42,18 @@ const resolveEnv = (value: string, env: NodeJS.ProcessEnv) => value.replace(/\$\
 
 export class McpManager {
   private connections = new Map<string, Connection>()
+  private syncQueue: Promise<void> = Promise.resolve()
 
   constructor(private config: () => McpServerConfig[], private blobs: Blobs, private env: NodeJS.ProcessEnv = process.env) {}
 
   /** Connects enabled servers and drops the ones that were removed, disabled or changed. */
   async sync(): Promise<McpStatus[]> {
+    const run = this.syncQueue.then(() => this.doSync())
+    this.syncQueue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  private async doSync(): Promise<McpStatus[]> {
     const wanted = new Map(this.config().filter(c => c.enabled).map(c => [c.name, c]))
     for (const [name, conn] of this.connections) {
       const next = wanted.get(name)
@@ -101,21 +110,26 @@ export class McpManager {
   private async connect(config: McpServerConfig): Promise<void> {
     const conn: Connection = { config, key: JSON.stringify(config), status: { name: config.name, state: 'connecting', tools: [] } }
     this.connections.set(config.name, conn)
+    const client = new Client({ name: 'nuonuo', version: pkg.version })
+    const expand = config.expandEnv !== false
+    const resolveValue = (value: string) => expand ? resolveEnv(value, this.env) : value
     try {
-      const client = new Client({ name: 'nuonuo', version: pkg.version })
       if (config.transport === 'stdio') {
         if (!config.command) throw new Error('stdio 服务需要 command')
-        const env = { ...getDefaultEnvironment(), ...Object.fromEntries(Object.entries(config.env ?? {}).map(([k, v]) => [k, resolveEnv(v, this.env)])) }
+        const env = { ...getDefaultEnvironment(), ...Object.fromEntries(Object.entries(config.env ?? {}).map(([k, v]) => [k, resolveValue(v)])) }
         await client.connect(new StdioClientTransport({ command: config.command, args: config.args ?? [], env, stderr: 'ignore', ...(config.cwd ? { cwd: config.cwd } : {}) }), { timeout: 30_000 })
       } else {
         if (!config.url) throw new Error('HTTP 服务需要 url')
-        const headers = Object.fromEntries(Object.entries(config.headers ?? {}).map(([k, v]) => [k, resolveEnv(v, this.env)]))
+        const headers = Object.fromEntries(Object.entries(config.headers ?? {}).map(([k, v]) => [k, resolveValue(v)]))
         await client.connect(new StreamableHTTPClientTransport(new URL(config.url), { requestInit: { headers } }), { timeout: 30_000 })
       }
       const { tools } = await client.listTools(undefined, { timeout: 30_000 })
       conn.client = client
       conn.status = { name: config.name, state: 'connected', tools: tools.map(t => ({ name: t.name, description: t.description ?? '', inputSchema: t.inputSchema })) as McpStatus['tools'] }
     } catch (error) {
+      // A failed connect/listTools must not leave a stdio child process running.
+      conn.client = undefined
+      await client.close().catch(() => {})
       conn.status = { name: config.name, state: 'error', tools: [], error: error instanceof Error ? error.message : String(error) }
     }
   }

@@ -60,6 +60,31 @@ describe('Effects', () => {
     expect(effects.health()).toEqual([{ kind: 'send', pending: 1, failing: 1, lastError: 'down' }])
   })
 
+  it('keeps a same-millisecond re-enqueue made while the row is running', async () => {
+    const { effects, advance } = setup()
+    const seen: string[] = []
+    effects.handle('reply', async (p: { text: string }) => {
+      seen.push(p.text)
+      if (p.text === 'a') effects.enqueue('reply', 'k', { text: 'b' })
+    })
+    effects.enqueue('reply', 'k', { text: 'a' })
+    await effects.tick()
+    expect(seen).toEqual(['a'])
+    advance(1)
+    await effects.tick()
+    expect(seen).toEqual(['a', 'b'])
+    expect(effects.health()).toEqual([])
+  })
+
+  it('keeps the transaction depth intact when an after-commit action throws', () => {
+    store = openStore(':memory:')
+    expect(() => store.atomic(() => { store.afterCommit(() => { throw new Error('after') }); return 1 })).toThrow('after')
+    const seen: string[] = []
+    store.atomic(() => { store.afterCommit(() => seen.push('ok')); kvSet(store, 'k', { v: 1 }) })
+    expect(seen).toEqual(['ok'])
+    expect(kvGet(store, 'k')).toEqual({ v: 1 })
+  })
+
   it('defers on Later without counting a failure', async () => {
     const { effects, advance } = setup()
     let calls = 0
@@ -78,6 +103,6 @@ describe('kv and migrations', () => {
     store = openStore(':memory:')
     kvSet(store, 'a', { x: 1 })
     expect(kvGet(store, 'a')).toEqual({ x: 1 })
-    expect(store.sqlite.pragma("user_version", { simple: true })).toBe(13)
+    expect(store.sqlite.pragma("user_version", { simple: true })).toBe(14)
   })
 })

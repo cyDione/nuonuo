@@ -36,21 +36,20 @@ export function cronMatches(cron: Cron, d: Date): boolean {
 
 /** The next matching minute strictly after `after` (searches up to ~1 year). */
 export function nextRun(cron: Cron, after: Date): Date | undefined {
-  const d = new Date(after)
-  d.setSeconds(0, 0)
-  d.setMinutes(d.getMinutes() + 1)
-  for (let i = 0; i < 366 * 24 * 60; i++) {
+  const base = new Date(after)
+  base.setSeconds(0, 0)
+  let t = base.getTime() + 60_000
+  for (let i = 0; i < 366 * 24 * 60; i++, t += 60_000) {
+    const d = new Date(t)
     if (cronMatches(cron, d)) return d
-    d.setMinutes(d.getMinutes() + 1)
   }
   return undefined
 }
 
 /** The latest matching minute in (after, until], if any. */
 export function lastRunBetween(cron: Cron, after: number, until: number): Date | undefined {
-  const d = new Date(until)
-  d.setSeconds(0, 0)
-  for (let t = d.getTime(); t > after; t -= 60_000) {
+  const end = Math.floor(until / 60_000) * 60_000
+  for (let t = end; t > after; t -= 60_000) {
     const at = new Date(t)
     if (cronMatches(cron, at)) return at
   }

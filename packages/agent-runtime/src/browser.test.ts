@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { Blobs } from './blobs'
-import { BrowserManager, findBrowser } from './browser'
+import { assertBrowserUrl, BrowserManager, findBrowser } from './browser'
 
 const PAGE = `<!doctype html><html><head><title>登录测试</title></head><body>
 <h1>欢迎</h1><form onsubmit="event.preventDefault(); document.getElementById('out').textContent = '你好，' + document.getElementById('name').value">
@@ -24,6 +24,23 @@ beforeAll(async () => {
   store = openStore(':memory:')
 })
 afterAll(() => { server?.close(); store?.close() })
+
+describe('browser URL safety', () => {
+  it('allows only http(s) URLs and never cloud metadata or, when restricted, loopback/private hosts', () => {
+    expect(() => assertBrowserUrl('file:///etc/passwd')).toThrow(/只支持 http\/https/)
+    expect(() => assertBrowserUrl('javascript:alert(1)')).toThrow(/只支持 http\/https/)
+    expect(() => assertBrowserUrl('http://169.254.169.254/latest/meta-data')).toThrow(/云元数据/)
+    expect(() => assertBrowserUrl('http://127.0.0.1:3000', true)).toThrow(/回环或内网/)
+    expect(() => assertBrowserUrl('http://localhost:3000', true)).toThrow(/回环或内网/)
+    expect(assertBrowserUrl('http://127.0.0.1:3000')).toBe('http://127.0.0.1:3000/')
+  })
+  it('refuses browser_open before launching a browser when the task disables it', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    const tools = browser.tools('tkt_off', mkdtempSync(join(tmpdir(), 'sa-ws-')), new Blobs(store), () => {}, { disabledReason: '静默任务不能使用浏览器' })
+    await expect((tools.browser_open as any).execute({ url: 'http://127.0.0.1:1/' }, {})).rejects.toThrow(/静默任务/)
+    await browser.close()
+  })
+})
 
 describe.skipIf(!available)('BrowserManager', () => {
   it('opens, reads, types, clicks and screenshots; the owner can drive the same page during a handoff', async () => {

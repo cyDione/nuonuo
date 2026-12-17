@@ -10,7 +10,7 @@ import { LOCAL_APPS, type CalendarEvent } from '@nuonuo/core'
 import { kvGet, kvSet, schema, type Store } from '@nuonuo/db'
 import { jsonSchema, tool, type ToolSet } from 'ai'
 import { fork, type ChildProcess } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -55,6 +55,28 @@ export interface SandboxHost {
 }
 
 const ANSWER_TIMEOUT = 120_000
+
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/
+const UNSAFE_ENV_KEY = /^(?:LD_|DYLD_|NODE_|BASH_|ENV$|IFS$|PATH$|SHELLOPTS$|BASHOPTS$|PS4$|PROMPT_COMMAND$|CDPATH$|GLOBIGNORE$)/
+
+/** Why a plugin MCP server's `env` is unsafe, or undefined when it is fine. */
+export function mcpEnvProblem(env: unknown): string | undefined {
+  if (env === undefined) return undefined
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return 'env 必须是对象'
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== 'string' || !ENV_KEY.test(key) || UNSAFE_ENV_KEY.test(key)) return `环境变量「${key}」不合法`
+  }
+  return undefined
+}
+
+/** MCP HTTP servers may only point at http(s) URLs. */
+export function isHttpUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false
+  try {
+    const url = new URL(raw)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch { return false }
+}
 
 export class PluginSandbox {
   private child: ChildProcess | undefined
@@ -126,15 +148,23 @@ export class PluginSandbox {
   /** A plugin's stdio MCP server may only be `node <file in its folder>`, run under the same permissions. */
   mcpServer(sv: PluginMcpServer, name: string): McpServerConfig | undefined {
     const base = { name, enabled: true, roles: sv.roles?.length ? sv.roles : ['worker' as const], review: true }
-    if (sv.transport === 'http') return { ...base, transport: 'http', url: sv.url!, ...(sv.headers ? { headers: sv.headers } : {}) }
+    if (sv.transport === 'http') {
+      if (!isHttpUrl(sv.url) || mcpEnvProblem(sv.env)) {
+        console.warn(`[plugin ${this.manifest.id}] MCP 服务 ${sv.name} 的地址或环境变量不合法，已忽略`)
+        return undefined
+      }
+      return { ...base, transport: 'http', url: sv.url, ...(sv.headers ? { headers: sv.headers } : {}) }
+    }
     const dir = realpathSync(this.manifest.dir)
     const script = sv.args?.[0] ? resolve(dir, sv.args[0]) : ''
-    if (!['node', 'node.exe'].includes(String(sv.command)) || !script.startsWith(dir + sep) || !existsSync(script)) {
+    let realScript = ''
+    try { realScript = script && existsSync(script) ? realpathSync(script) : '' } catch { realScript = '' }
+    if (!['node', 'node.exe'].includes(String(sv.command)) || !script.startsWith(dir + sep) || !realScript || !realScript.startsWith(dir + sep) || !statSync(realScript).isFile() || mcpEnvProblem(sv.env)) {
       console.warn(`[plugin ${this.manifest.id}] 沙箱里的 MCP 服务只能是「node <插件文件夹里的文件>」，已忽略 ${sv.name}`)
       return undefined
     }
     return { ...base, transport: 'stdio', command: process.execPath, cwd: dir, ...(sv.env ? { env: sv.env } : {}),
-      args: [permissionFlag(), `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`, script, ...(sv.args ?? []).slice(1)] }
+      args: [permissionFlag(), `--allow-fs-read=${dir}`, `--allow-fs-write=${dir}`, realScript, ...(sv.args ?? []).slice(1)] }
   }
 
   // ── Messages ───────────────────────────────────────────────────────────────

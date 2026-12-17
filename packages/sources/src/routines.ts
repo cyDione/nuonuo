@@ -39,7 +39,7 @@ export class Routines {
   /** Fires every routine whose schedule passed since it last fired; returns the ones fired. */
   tick(fire: (routine: Routine, at: Date) => void, now = Date.now()): Routine[] {
     const fired: Routine[] = []
-    for (const r of this.list()) {
+    for (const r of this.store.db.select().from(schema.routines).all()) {
       if (!r.enabled) continue
       const since = Math.max(r.lastFiredAt ?? r.createdAt, now - CATCH_UP_MS)
       const due = lastRunBetween(parseCron(r.schedule), since, now)
