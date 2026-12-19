@@ -3,15 +3,15 @@ import type { Ticket } from '@nuonuo/core'
 import { withShellOverride } from '@nuonuo/core'
 import { openStore, type Store } from '@nuonuo/db'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { BROWSERD_SOURCE } from './computer-browserd'
-import { computerExtension, Computers, defineComputer, mapXdoKey, type BoundComputer, type ComputerExecRequest, type ComputerExecResult, type ComputerStatus } from './computer'
+import { ComputerError, computerExtension, Computers, defineComputer, mapXdoKey, type BoundComputer, type ComputerExecRequest, type ComputerExecResult, type ComputerStatus } from './computer'
 import { sdk } from './plugins'
 
 /** A "cloud computer" that is this machine: commands run in bash, nuonuo's space is a temporary folder. */
@@ -382,6 +382,40 @@ describe('computerExtension', () => {
     const dir = mkdtempSync(join(tmpdir(), 'nn-work-'))
     const tools = ext.workerTools!(ticket(dir), ctx)
     await expect(run(tools.computer_upload, { path: '../../etc/passwd' })).rejects.toThrow(/工作目录/)
+  })
+
+  it('rejects dangling download links before any transfer and resolves safe targets inside the workspace', async () => {
+    const { ext, computers } = setup('auto')
+    const download = vi.spyOn(computers, 'download').mockResolvedValue(1)
+    const root = mkdtempSync(join(tmpdir(), 'nn-download-'))
+    const work = join(root, 'work')
+    try {
+      mkdirSync(work)
+      const tools = ext.workerTools!(ticket(work), ctx)
+      symlinkSync('../outside.txt', join(work, 'out'))
+      await expect(run(tools.computer_download, { path: 'file.txt', to: 'out' })).rejects.toThrow(ComputerError)
+      expect(download).not.toHaveBeenCalled()
+      expect(existsSync(join(root, 'outside.txt'))).toBe(false)
+
+      symlinkSync('inside.txt', join(work, 'in'))
+      await run(tools.computer_download, { path: 'file.txt', to: 'in' })
+      expect(download.mock.calls[0]?.[2]).toBe(join(realpathSync(work), 'inside.txt'))
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('rejects uploads through links to existing files outside the workspace', async () => {
+    const { ext, computers } = setup('auto')
+    const upload = vi.spyOn(computers, 'upload').mockResolvedValue(1)
+    const root = mkdtempSync(join(tmpdir(), 'nn-upload-'))
+    const work = join(root, 'work')
+    try {
+      mkdirSync(work)
+      writeFileSync(join(root, 'outside.txt'), 'fixture')
+      symlinkSync('../outside.txt', join(work, 'out'))
+      const tools = ext.workerTools!(ticket(work), ctx)
+      await expect(run(tools.computer_upload, { path: 'out' })).rejects.toThrow(ComputerError)
+      expect(upload).not.toHaveBeenCalled()
+    } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
   it('has nothing to add without a computer', () => {

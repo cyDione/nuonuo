@@ -41,7 +41,10 @@ export function chatLength(text: string): number {
 const isProactive = (t: Ticket) => (t.mandate as Mandate).strength === 'proactive'
 
 /** Router tools that change the owner's long-lived state: only a direct owner turn may call them. */
-const OWNER_ONLY_ROUTER_TOOLS = new Set(['update_instructions', 'update_proactive', 'set_goal', 'update_goal', 'log_goal', 'propose_skill'])
+const OWNER_ONLY_ROUTER_TOOLS = new Set([
+  'update_instructions', 'update_proactive', 'set_goal', 'update_goal', 'log_goal', 'propose_skill',
+  'schedule_routine', 'update_routine', 'mood_sync',
+])
 
 /** Places in the app a 带你去 chip can open (hash routes of the web app). */
 export const OpenLink = z.object({
@@ -96,16 +99,18 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
   const voiceRenderer = ext.voice ?? new VoiceRenderer(store, () => runtime.hub)
   runtime.createSession('router', 'router', { id: ROUTER_SESSION })
 
-  /** Wraps one tool so `blocked()` can refuse the call before it runs. */
-  const guardTool = (tools: ToolSet, name: string, blocked: () => string | undefined): ToolSet => {
-    const t = tools[name] as { execute?: (input: any, options: any) => unknown } | undefined
-    if (!t?.execute) return tools
-    const run = t.execute
-    t.execute = async (input: any, options: any) => {
+  // Extensions may share a tool across roles and turns. Only replace entries in this step's tool map.
+  type Execute = NonNullable<ToolSet[string]['execute']>
+  const wrapExecute = (tools: ToolSet, name: string, wrap: (run: Execute) => Execute) => {
+    const t = tools[name]
+    if (t?.execute) tools[name] = { ...t, execute: wrap(t.execute.bind(t)) } as typeof t
+  }
+
+  const guardTool = (tools: ToolSet, name: string, blocked: () => string | undefined) => {
+    wrapExecute(tools, name, run => async (input, options) => {
       const error = blocked()
       return error ? { ok: false, error } : run(input, options)
-    }
-    return tools
+    })
   }
 
   /** Restricts browser/web access for work that may read untrusted text, runs silently, or has no network. */
@@ -145,13 +150,10 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
 
   /** Marks the session tainted when it recalls an object holding external words; then future memory writes wait for review. */
   const guardRecall = (tools: ToolSet, sessionId: string): ToolSet => {
-    const t = tools.recall as { execute?: (input: any, options: any) => unknown } | undefined
-    if (!t?.execute) return tools
-    const run = t.execute
-    t.execute = async (input: any, options: any) => {
+    wrapExecute(tools, 'recall', run => async (input, options) => {
       try { if (externalRef(String(input?.ref ?? ''))) engine.taint(sessionId) } catch { /* lookup failure does not block recall */ }
       return run(input, options)
-    }
+    })
     return tools
   }
 
@@ -605,10 +607,8 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
 
   /** Marks the turn as having spoken when a speaking tool succeeds. */
   function wrapSpeaking(tools: ToolSet): ToolSet {
-    for (const [name, t] of Object.entries(tools)) {
-      if (!SPEAKING.has(name) || !t.execute) continue
-      const run = t.execute
-      t.execute = async (input: any, options: any) => {
+    for (const name of SPEAKING) {
+      wrapExecute(tools, name, run => async (input, options) => {
         const result = await run(input, options)
         if (!(result && typeof result === 'object' && (result as { ok?: boolean }).ok === false)) {
           spoke = true
@@ -624,7 +624,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           }
         }
         return result
-      }
+      })
     }
     return tools
   }

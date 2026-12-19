@@ -12,12 +12,12 @@
  *   `local_shell` (see `computerExtension`).
  */
 import type { Blobs, TurnContext } from '@nuonuo/agent-runtime'
-import { SNAPSHOT_SCRIPT } from '@nuonuo/agent-runtime'
+import { resolveInside, SNAPSHOT_SCRIPT } from '@nuonuo/agent-runtime'
 import type { AgentExtensions, Ticket } from '@nuonuo/core'
 import { tool, type ToolSet } from 'ai'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, posix, resolve, sep } from 'node:path'
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, posix } from 'node:path'
 import { z } from 'zod'
 import { BROWSER_SH, BROWSERD_SOURCE } from './computer-browserd'
 import type { PluginContext } from './plugins'
@@ -793,16 +793,9 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
 
   const otherTools = (ticket: Ticket): ToolSet => {
     const c = () => { const x = computers.current(); if (!x) throw new ComputerError('云电脑没有连接'); computers.touch(x, ticket.id); return x }
-    const within = (root: string, target: string) => target === root || target.startsWith(root + sep)
-    const realOr = (path: string) => { try { return realpathSync(path) } catch { return path } }
     const local = (path: string) => {
-      const root = resolve(ticket.directory)
-      const full = resolve(root, path)
-      if (!within(root, full)) throw new ComputerError('本机这边只能用工作目录里的文件')
-      let probe = full
-      while (!existsSync(probe) && dirname(probe) !== probe) probe = dirname(probe)
-      if (!within(realOr(root), realOr(probe))) throw new ComputerError('本机这边只能用工作目录里的文件')
-      return full
+      try { return resolveInside(ticket.directory, path) }
+      catch (cause) { throw new ComputerError('本机这边只能用工作目录里的文件', { cause }) }
     }
     const remote = (x: BoundComputer, path: string) => {
       const root = computers.taskDir(x, ticket.id)

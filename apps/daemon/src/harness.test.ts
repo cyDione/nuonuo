@@ -7,6 +7,7 @@ import {
   combineExtensions,
   Engine,
   Goals,
+  goalsExtension,
   Ideas,
   Instructions,
   LocalAccess,
@@ -16,6 +17,7 @@ import {
   Reviewer,
   ROUTER_PROMPT,
   ROUTER_SESSION,
+  setRouterTrust,
   Skills,
   skillsExtension,
   WORKER_PROMPT,
@@ -23,9 +25,10 @@ import {
 } from '@nuonuo/core'
 import { Effects, openStore } from '@nuonuo/db'
 import { MemorySecrets, ModelHub } from '@nuonuo/models'
-import { PluginManager, SourceRegistry } from '@nuonuo/sources'
+import { MOOD_PLUGIN_ID, moodPlugin, moodView } from '@nuonuo/plugins'
+import { PluginManager, Routines, routinesKind, SourceRegistry } from '@nuonuo/sources'
 import { McpManager } from '@nuonuo/agent-runtime'
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -198,6 +201,62 @@ describe('harness guardrails', () => {
   })
 
   describe('agent tool boundaries and prompt consistency', () => {
+    it('guards all owner-only router tools at call time, including routines and mood', async () => {
+      const store = openStore(':memory:')
+      const home = mkdtempSync(join(tmpdir(), 'nn-trust-'))
+      const secrets = new MemorySecrets()
+      const bus = new Bus()
+      const runtime = new AgentRuntime(store, new ModelHub(store, secrets), bus)
+      const sources = new SourceRegistry(store, new Effects(store), secrets)
+      const engine = new Engine(store, runtime, bus, { home, sources })
+      const plugins = new PluginManager(join(home, 'plugins'), sources, store)
+      const routines = new Routines(store)
+      const defs = new Map<string, AgentDefinition>()
+      runtime.register = def => { defs.set(def.role, def) }
+      try {
+        sources.engine = engine
+        sources.register(routinesKind(routines))
+        sources.startAll()
+        plugins.registerBuiltIn(moodPlugin)
+        registerAgents(store, runtime, engine, combineExtensions(
+          sources.agentExtensions(), plugins.agentExtensions(), goalsExtension(new Goals(store)),
+          instructionsExtension(new Instructions(store)), proactiveExtension(store, engine), skillsExtension(new Skills(store)),
+        ))
+        const tools = defs.get('router')!.tools({ runtime, session: runtime.session(ROUTER_SESSION)!, signal: new AbortController().signal })
+        const call = (name: string, input: object) => tools[name]!.execute!(input, { toolCallId: name, messages: [], context: {} })
+        const schedule = { name: '简报', schedule: '0 9 * * *', prompt: '早报' }
+        const original = routines.create(schedule)
+        const edit = { routine_id: original.id, enabled: false }
+        const mood = { emotion: 'happy', intensity: 0.8, attitude: 'grateful', feedback: 'positive', diary: '今天很开心' }
+        const state = plugins.stateOf(MOOD_PLUGIN_ID)
+        for (const trust of ['external', 'system'] as const) {
+          setRouterTrust(engine, trust)
+          for (const [name, input] of Object.entries({
+            update_instructions: {}, update_proactive: {}, set_goal: {}, update_goal: {}, log_goal: {}, propose_skill: {},
+            schedule_routine: schedule, update_routine: edit, mood_sync: mood,
+          })) {
+            expect(await call(name, input), name).toEqual({ ok: false, error: '只有主人直接对话时才能执行这个操作' })
+          }
+        }
+        expect(routines.list()).toMatchObject([{ id: original.id, enabled: true }])
+        expect(moodView(state).diary).toEqual([])
+        expect(state.get('mood')).toBeUndefined()
+        setRouterTrust(engine, 'user')
+        expect(await call('schedule_routine', schedule)).toMatchObject({ ok: true })
+        expect(await call('update_routine', edit)).toMatchObject({ ok: true })
+        expect(routines.list()).toHaveLength(2)
+        expect(routines.get(original.id)?.enabled).toBe(false)
+        expect(await call('mood_sync', mood)).toMatchObject({ ok: true })
+        expect(moodView(state).diary).toMatchObject([{ text: mood.diary }])
+      } finally {
+        await sources.stopAll()
+        await plugins.close()
+        await runtime.shutdown()
+        store.close()
+        rmSync(home, { recursive: true, force: true })
+      }
+    })
+
     it('enforces no shell/fs/web execution tools on router and aligns core prompt tool names', async () => {
       const store = openStore(':memory:')
       const home = mkdtempSync(join(tmpdir(), 'nuonuo-harness-'))
