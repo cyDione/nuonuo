@@ -10,9 +10,12 @@
 ## 2. Token 存储隔离与跨标签单飞刷新（`connection.ts`）
 
 1. **`accessToken`（`nna_*`）仅驻留模块内存**：绝不写入 `localStorage` 或 `sessionStorage`（由 `connection.test.ts` 守卫）。
-2. **`refreshToken`（`nnr_*`）按运行形态隔离**：
+2. **`refreshToken`（`nnr_*`）按运行形态隔离与无损降级**：
    - **Electron 桌面端**：存入主进程加密库（`desktop.vault.save` / `getRefreshToken`）。
-   - **同源 Web（`--web` / Vite 代理）**：使用服务端下发的 `HttpOnly; SameSite=Strict` Cookie（`credentials: 'include'`, `cookie: true`），不写 `sessionStorage`。
+   - **同源 Web（`--web` / Vite 代理 / 可信反代）**：默认使用服务端下发的 `HttpOnly; SameSite=Strict` Cookie（`credentials: 'include'`, `cookie: true`），不写 `sessionStorage`。
+   - **同源 Cookie 受阻自动降级（未配白名单的多层公网反代 / 剥离 Cookie 的网关或受限 WebView）**：
+     - 登录/续期响应显式返回 `cookieSet === false` 时，前端将 `profile.cookieAuth` 置为 `false`，自动改存 `sessionStorage['nuonuo:refresh:<profileId>']`（附带 `:at` 轮换时间戳与 `:sid` 会话标识，且仅在同源 `cookieAuth === false` 模式下通过浏览器纯内存 `BroadcastChannel` `auth-sync` 向同行标签同步新 `refreshToken`，确保新开前台标签 13 分钟主动续期不断线、不重放），绝不写 `localStorage`。
+     - 模块内存保留单标签 `inMemoryRefreshFallback`（收到同行标签 `BroadcastChannel` `auth-sync`、`auth-logout`、`disconnectCurrent` 或 `switchProfile` 时**立即清空为 `null`**）。当 Cookie 模式调用 `/v1/auth/refresh` 返回服务端尚未消费令牌的 `403 origin_mismatch` 或 `401 missing_refresh` 时，在同一跨标签锁内单次重试 `{ refreshToken, cookie: false }` 并自动切换 `profile.cookieAuth = false`，保持 `status: 'ready'` 与输入框草稿不丢失；对于 `invalid_refresh` / `token_reused` / `refresh_expired` / `device_revoked` 等真实鉴权失效绝不重放重试。
    - **跨源 Web**：暂存 `sessionStorage['nuonuo:refresh:<profileId>']`（`credentials: 'omit'`）。
 3. **跨标签/多窗口严格单飞刷新（防止重放吊销）**：
    - 同标签页复用共享 `refreshing` Promise。
@@ -45,7 +48,8 @@
 - `applyStateSnapshot`: 仅保留 `snap.activeTickets` 中 `sessionState === 'running'` 的工单，其余残留 `workerState`/`workerText` 一律清空。
 
 ### 4. Validation & Error Matrix
-- `/v1/auth/refresh` 返回 `401 / 403`（且同行标签无新令牌） → 清空会话转 `status: 'unauthenticated'`。
+- `/v1/auth/refresh`（Cookie 模式）返回服务端未消费令牌的 `403 origin_mismatch` 或 `401 missing_refresh`，且本标签持有未被同行标签轮换覆盖的 `inMemoryRefreshFallback` → 同一锁内单次重试 `{ refreshToken, cookie: false }`，成功后置 `profile.cookieAuth = false` 并写入 `sessionStorage`，维持 `status: 'ready'` 与草稿。
+- `/v1/auth/refresh` 返回真实鉴权拒绝（`invalid_refresh` / `token_reused` / `refresh_expired` / `device_revoked`，或无可用备用令牌且同行标签无新令牌） → 不做回退重试，清空会话转 `status: 'unauthenticated'`。
 - `/v1/auth/refresh` 抛 `Failed to fetch` 或 `502/503/504` → 已登录态维持 `status: 'ready'` + 记录 `networkError` + 退避及 `online`/`visibilitychange` 自愈；冷启动无会话置 `status: 'offline'` 并自动监听恢复。
 - `GET /v1/health` 返回 401 后，若续期暂时失败，`authedFetch` 可能返回原请求的 401。当前会话已有成功数据时保留 `Shell` 和草稿。仅首次加载失败（`health.isLoadingError`）显示离线页。避免用 `health.error` 判定退出或用 `health.isSuccess` 控制聊天内容挂载。
 - `GET /v1/tickets` 对轻客户端返回 `403` → 若含 `approvals` scope 自动回退 `GET /v1/approvals`。
@@ -57,7 +61,7 @@
 
 ### 6. Tests Required
 - `apps/web/src/app-health.test.ts` 覆盖首次失败、已加载后轮询 401 且续期 503、恢复后仍有旧错误、明确拒绝续期、同一服务新会话隔离。
-- `apps/web/src/connection.test.ts`：断言已登录刷新网络报错保持 `status === 'ready'` 且 `online` 自动恢复，冷启动 `offline` 在 `online` 后自动恢复。
+- `apps/web/src/connection.test.ts`：断言已登录刷新网络报错保持 `status === 'ready'` 且 `online` 自动恢复，冷启动 `offline` 在 `online` 后自动恢复；断言 `cookieSet: false` 自动存 `sessionStorage` 并经受 F5 重载、Cookie 受阻（`403 origin_mismatch` / `401 missing_refresh`）单次自愈回退、真实失效错误码绝不重试、跨标签 `auth-sync` 清空过期 `inMemoryRefreshFallback` 零 `replay_detected`、以及 `localStorage` 零明文令牌。
 - `apps/web/src/live.test.ts`：断言 `Last-Event-ID` 传递、`reset` 与 `/v1/state` 清除僵尸 `routerState`/`workerState`、`ended` 优先级、`ApprovalCardView` key 更新及轻客户端审批回退。
 
 ### 7. Wrong vs Correct

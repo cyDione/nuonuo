@@ -22,6 +22,8 @@ export interface ServerProfile {
   deviceName?: string
   scopes?: string[]
   insecureAllowed?: boolean
+  /** False when a same-origin proxy/WebView cannot establish or forward `HttpOnly` refresh cookies; falls back to `sessionStorage`. */
+  cookieAuth?: boolean
   createdAt: number
   lastConnectedAt?: number
 }
@@ -40,6 +42,7 @@ export interface AuthBundle {
   expiresAt: number
   refreshToken: string
   refreshExpiresAt: number
+  cookieSet?: boolean
   device: { id: string; name: string; kind: string; scopes: string[] }
   session: { id: string; familyId: string }
 }
@@ -100,6 +103,8 @@ type AuthSyncMessage =
       baseUrl: string
       profile?: ServerProfile
       accessToken: string
+      /** Shared ONLY over browser same-origin BroadcastChannel when `cookieAuth === false` so peer tabs stay rotatable without localStorage. */
+      refreshToken?: string
       expiresAt: number
       rotatedAt: number
       deviceId: string | null
@@ -177,10 +182,23 @@ export function canonicalServerKey(baseUrl: string): string {
   return normalizeServerUrl(baseUrl)
 }
 
+/** True when same-origin HTTP(S) WebUI uses `HttpOnly` `nuonuo_refresh` cookie mode (rather than `sessionStorage` fallback). */
+function usesCookieAuth(baseUrl: string, profile?: Pick<ServerProfile, 'cookieAuth'> | null): boolean {
+  return isSameOriginUrl(baseUrl) && profile?.cookieAuth !== false
+}
+
 /** True when all tabs/windows share a single rotating refresh credential (same-origin HttpOnly cookie or Electron vault). */
 function isSharedRefreshStore(baseUrl: string): boolean {
   return Boolean(desktop) || isSameOriginUrl(baseUrl)
 }
+
+interface InMemoryRefreshFallback {
+  serverKey: string
+  sessionId: string
+  token: string
+}
+
+let inMemoryRefreshFallback: InMemoryRefreshFallback | null = null
 
 let conn: ConnectionState = {
   status: 'booting',
@@ -283,9 +301,10 @@ function postSyncMessage(msg: AuthSyncMessage): void {
 function broadcastAuthSync(
   baseUrl: string,
   profile: ServerProfile | undefined,
-  opts: { targetTabId?: string; requestId?: string; rotatedAt: number } = { rotatedAt: Date.now() },
+  opts: { targetTabId?: string; requestId?: string; rotatedAt: number; refreshToken?: string } = { rotatedAt: Date.now() },
 ): void {
   if (!conn.accessToken || conn.status !== 'ready') return
+  const includeRefresh = Boolean(opts.refreshToken && !desktop?.vault && isSameOriginUrl(baseUrl) && !usesCookieAuth(baseUrl, profile))
   postSyncMessage({
     type: 'auth-sync',
     fromTabId: TAB_ID,
@@ -295,6 +314,7 @@ function broadcastAuthSync(
     baseUrl: normalizeServerUrl(baseUrl),
     ...(profile ? { profile } : {}),
     accessToken: conn.accessToken,
+    ...(includeRefresh && opts.refreshToken ? { refreshToken: opts.refreshToken } : {}),
     expiresAt: accessExpiresAt,
     rotatedAt: opts.rotatedAt,
     deviceId: conn.deviceId,
@@ -335,10 +355,20 @@ function handleSyncMessage(raw: unknown): void {
     if (canonicalServerKey(conn.baseUrl) !== msg.serverKey) return
     if (accessExpiresAt > 0 && accessExpiresAt - Date.now() <= 60_000) return
     const activeProfile = conn.profiles.find(p => p.id === conn.activeProfileId)
+    let peerRefreshToken: string | undefined
+    if (activeProfile && !desktop?.vault && isSameOriginUrl(conn.baseUrl) && !usesCookieAuth(conn.baseUrl, activeProfile)) {
+      try {
+        peerRefreshToken = sessionStorage.getItem(`${REFRESH_SS_PREFIX}${activeProfile.id}`) ?? undefined
+      } catch { /* private mode */ }
+      if (!peerRefreshToken && inMemoryRefreshFallback && inMemoryRefreshFallback.sessionId === conn.sessionId) {
+        peerRefreshToken = inMemoryRefreshFallback.token
+      }
+    }
     broadcastAuthSync(conn.baseUrl, activeProfile, {
       targetTabId: msg.fromTabId,
       requestId: msg.requestId,
       rotatedAt: lastRotatedAt || Date.now(),
+      ...(peerRefreshToken ? { refreshToken: peerRefreshToken } : {}),
     })
     return
   }
@@ -365,6 +395,19 @@ function handleSyncMessage(raw: unknown): void {
       : conn.profiles
     const activeProfileId = incomingProfile?.id ?? conn.activeProfileId
     const nextBaseUrl = incomingProfile?.baseUrl ?? msg.baseUrl
+    const resolvedProfile = incomingProfile ?? profiles.find(p => p.id === activeProfileId)
+
+    // Another tab rotated the shared session: discard any in-memory fallback refresh token
+    // held by this tab so it can never replay an already-retired token (`replay_detected`).
+    inMemoryRefreshFallback = null
+    if (msg.refreshToken && activeProfileId && !desktop?.vault && isSameOriginUrl(nextBaseUrl) && !usesCookieAuth(nextBaseUrl, resolvedProfile)) {
+      try {
+        const syncRotatedAt = msg.rotatedAt || Date.now()
+        sessionStorage.setItem(`${REFRESH_SS_PREFIX}${activeProfileId}`, msg.refreshToken)
+        sessionStorage.setItem(`${REFRESH_SS_PREFIX}${activeProfileId}:at`, String(syncRotatedAt))
+        if (msg.sessionId) sessionStorage.setItem(`${REFRESH_SS_PREFIX}${activeProfileId}:sid`, msg.sessionId)
+      } catch { /* private mode */ }
+    }
 
     accessExpiresAt = msg.expiresAt || accessExpiresAt
     lastRotatedAt = Math.max(lastRotatedAt, msg.rotatedAt || Date.now())
@@ -390,6 +433,7 @@ function handleSyncMessage(raw: unknown): void {
   if (msg.type === 'auth-logout') {
     if (canonicalServerKey(conn.baseUrl) !== msg.serverKey) return
     if (msg.sessionId && conn.sessionId && msg.sessionId !== conn.sessionId) return
+    inMemoryRefreshFallback = null
     clearProactiveRefresh()
     resetRefreshRetry()
     accessExpiresAt = 0
@@ -462,7 +506,12 @@ async function loadProfilesFromStorage(): Promise<{ profiles: ServerProfile[]; a
   }
 }
 
-async function saveProfileToStorage(profile: ServerProfile, refreshToken?: string): Promise<void> {
+async function saveProfileToStorage(
+  profile: ServerProfile,
+  refreshToken?: string,
+  rotatedAt = Date.now(),
+  sessionId?: string,
+): Promise<void> {
   if (desktop?.vault) {
     await desktop.vault.save(profile, refreshToken)
     return
@@ -472,16 +521,39 @@ async function saveProfileToStorage(profile: ServerProfile, refreshToken?: strin
   try {
     localStorage.setItem(PROFILES_KEY, JSON.stringify(next))
     localStorage.setItem(ACTIVE_KEY, profile.id)
-    if (refreshToken && !isSameOriginUrl(profile.baseUrl)) {
-      sessionStorage.setItem(`${REFRESH_SS_PREFIX}${profile.id}`, refreshToken)
+    if (!usesCookieAuth(profile.baseUrl, profile)) {
+      if (refreshToken) {
+        sessionStorage.setItem(`${REFRESH_SS_PREFIX}${profile.id}`, refreshToken)
+        sessionStorage.setItem(`${REFRESH_SS_PREFIX}${profile.id}:at`, String(rotatedAt))
+        if (sessionId) sessionStorage.setItem(`${REFRESH_SS_PREFIX}${profile.id}:sid`, sessionId)
+      }
+    } else {
+      sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profile.id}`)
+      sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profile.id}:at`)
+      sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profile.id}:sid`)
     }
   } catch { /* private mode */ }
 }
 
-async function getStoredRefreshToken(profileId: string): Promise<string | undefined> {
+async function getStoredRefreshToken(profileId: string, serverKey?: string): Promise<string | undefined> {
   if (desktop?.vault) return desktop.vault.getRefreshToken(profileId)
   try {
-    return sessionStorage.getItem(`${REFRESH_SS_PREFIX}${profileId}`) ?? undefined
+    const token = sessionStorage.getItem(`${REFRESH_SS_PREFIX}${profileId}`) ?? undefined
+    if (!token) return undefined
+    if (serverKey) {
+      const savedAt = Number(sessionStorage.getItem(`${REFRESH_SS_PREFIX}${profileId}:at`) || 0)
+      const savedSid = sessionStorage.getItem(`${REFRESH_SS_PREFIX}${profileId}:sid`) || null
+      const meta = readSyncMeta(serverKey)
+      const sameSession = !savedSid || !meta?.sessionId || savedSid === meta.sessionId
+      if (savedAt > 0 && meta && sameSession && meta.rotatedAt > savedAt) {
+        // A peer tab rotated this same session more recently than this tab's duplicated sessionStorage snapshot.
+        sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profileId}`)
+        sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profileId}:at`)
+        sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profileId}:sid`)
+        return undefined
+      }
+    }
+    return token
   } catch {
     return undefined
   }
@@ -496,6 +568,8 @@ async function removeProfileFromStorage(profileId: string): Promise<void> {
   try {
     localStorage.setItem(PROFILES_KEY, JSON.stringify(next))
     sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profileId}`)
+    sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profileId}:at`)
+    sessionStorage.removeItem(`${REFRESH_SS_PREFIX}${profileId}:sid`)
     if (localStorage.getItem(ACTIVE_KEY) === profileId) {
       if (next[0]) localStorage.setItem(ACTIVE_KEY, next[0].id)
       else localStorage.removeItem(ACTIVE_KEY)
@@ -629,7 +703,11 @@ function defaultClientDevice(): { name: string; kind: 'desktop' | 'web'; platfor
   return { name, kind: isDesk ? 'desktop' : 'web', platform: plat }
 }
 
-async function applyAuthBundle(baseUrl: string, bundle: AuthBundle, opts: { profileName?: string; insecureAllowed?: boolean; existingId?: string } = {}): Promise<void> {
+async function applyAuthBundle(
+  baseUrl: string,
+  bundle: AuthBundle,
+  opts: { profileName?: string; insecureAllowed?: boolean; existingId?: string; cookieAuth?: boolean } = {},
+): Promise<void> {
   ensureSyncChannel()
   ensureNetworkListeners()
   resetRefreshRetry()
@@ -643,6 +721,10 @@ async function applyAuthBundle(baseUrl: string, bundle: AuthBundle, opts: { prof
   const now = Date.now()
   const fallbackHost = typeof location !== 'undefined' && location.host ? location.host : 'localhost'
   const label = opts.profileName?.trim() || existing?.name || (normalized ? new URL(normalized).host : fallbackHost)
+  const sameOrigin = isSameOriginUrl(normalized)
+  const resolvedCookieAuth = sameOrigin
+    ? (opts.cookieAuth ?? (bundle.cookieSet === false ? false : bundle.cookieSet === true ? true : existing?.cookieAuth))
+    : undefined
   const profile: ServerProfile = {
     id: existing?.id ?? `srv_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name: label,
@@ -651,10 +733,14 @@ async function applyAuthBundle(baseUrl: string, bundle: AuthBundle, opts: { prof
     deviceName: bundle.device.name,
     scopes: bundle.device.scopes,
     ...(opts.insecureAllowed || existing?.insecureAllowed ? { insecureAllowed: true } : {}),
+    ...(resolvedCookieAuth === false ? { cookieAuth: false } : {}),
     createdAt: existing?.createdAt ?? now,
     lastConnectedAt: now,
   }
-  await saveProfileToStorage(profile, bundle.refreshToken)
+  await saveProfileToStorage(profile, bundle.refreshToken, now, bundle.session.id)
+  inMemoryRefreshFallback = bundle.refreshToken
+    ? { serverKey: nextServerKey, sessionId: bundle.session.id, token: bundle.refreshToken }
+    : null
   if (prevServerKey !== null && (prevServerKey !== nextServerKey || (prevProfileId && prevProfileId !== profile.id))) {
     notifyConnectionReset()
   }
@@ -683,7 +769,10 @@ async function applyAuthBundle(baseUrl: string, bundle: AuthBundle, opts: { prof
       tabId: TAB_ID,
     })
   }
-  broadcastAuthSync(normalized, profile, { rotatedAt: now })
+  broadcastAuthSync(normalized, profile, {
+    rotatedAt: now,
+    ...(bundle.refreshToken ? { refreshToken: bundle.refreshToken } : {}),
+  })
   resolveMatchingWaiters(serverKey, bundle.accessToken)
   scheduleProactiveRefresh(bundle.expiresAt)
   await notifyDesktopActive(profile, bundle.accessToken)
@@ -888,7 +977,6 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
 
   let run: Promise<string | null> | null = null
   run = (async () => {
-    const useCookie = isSameOriginUrl(baseUrl)
     const sharedStore = isSharedRefreshStore(baseUrl)
     try {
       return await withCrossTabRefreshLock(serverKey, async lockWaitMs => {
@@ -922,23 +1010,92 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
           }
         }
 
+        const currentProfile = (profileOverride
+          ? conn.profiles.find(p => p.id === profileOverride.id) ?? profileOverride
+          : conn.profiles.find(p => p.id === conn.activeProfileId)) ?? profile
+        const useCookie = usesCookieAuth(baseUrl, currentProfile)
+
         // Read refresh token INSIDE the cross-tab lock (critical for Electron vault shared between win & quick).
-        const storedRefresh = profile ? await getStoredRefreshToken(profile.id) : undefined
+        let storedRefresh = (desktop?.vault || !useCookie) && currentProfile
+          ? await getStoredRefreshToken(currentProfile.id, serverKey)
+          : undefined
         if (myGen !== connGeneration) return null
+        if (!storedRefresh && !useCookie && sharedStore && hasBroadcastChannel()) {
+          const peerToken = await requestTokenFromPeers(serverKey, {
+            timeoutMs: PEER_LOCK_TIMEOUT_MS,
+            ...(opts.staleToken ? { excludeToken: opts.staleToken } : {}),
+          })
+          if (myGen !== connGeneration) return null
+          if (peerToken) return peerToken
+          if (currentProfile) storedRefresh = await getStoredRefreshToken(currentProfile.id, serverKey)
+          if (myGen !== connGeneration) return null
+        }
         if (!storedRefresh && !useCookie) {
+          inMemoryRefreshFallback = null
           resetRefreshRetry()
           update({ status: 'unauthenticated', accessToken: '', error: null, networkError: null })
           notifyConnectionReset()
           return null
         }
 
-        const res = await fetch(apiUrl('/auth/refresh', baseUrl), {
+        let res = await fetch(apiUrl('/auth/refresh', baseUrl), {
           method: 'POST',
           credentials: useCookie ? 'include' : 'omit',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ ...(storedRefresh ? { refreshToken: storedRefresh } : {}), cookie: useCookie }),
         })
         if (myGen !== connGeneration) return null
+
+        let forcedCookieAuth: boolean | undefined
+        let errData: any
+        if (res.status === 401 || res.status === 403) {
+          errData = await res.json().catch(() => ({}))
+          if (myGen !== connGeneration) return null
+          const errCode = typeof errData?.error?.code === 'string' ? errData.error.code : ''
+
+          // Single-shot self-healing fallback when a proxy/WebView prevented `nuonuo_refresh` cookie delivery
+          // AND the server did NOT consume or invalidate the token (`origin_mismatch` or `missing_refresh`).
+          const unconsumedCookieFailure =
+            useCookie &&
+            !storedRefresh &&
+            ((res.status === 403 && errCode === 'origin_mismatch') || (res.status === 401 && errCode === 'missing_refresh'))
+
+          if (unconsumedCookieFailure && inMemoryRefreshFallback) {
+            const meta = sharedStore ? readSyncMeta(serverKey) : null
+            const peerRotatedSince = Boolean(
+              meta &&
+              meta.sessionId === inMemoryRefreshFallback.sessionId &&
+              meta.tabId !== TAB_ID &&
+              meta.rotatedAt > lastRotatedAt,
+            )
+            const matchesCurrentSession =
+              inMemoryRefreshFallback.serverKey === serverKey &&
+              (!conn.sessionId || inMemoryRefreshFallback.sessionId === conn.sessionId)
+            if (peerRotatedSince || !matchesCurrentSession) {
+              inMemoryRefreshFallback = null
+            } else {
+              const fallbackToken = inMemoryRefreshFallback.token
+              res = await fetch(apiUrl('/auth/refresh', baseUrl), {
+                method: 'POST',
+                credentials: 'omit',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ refreshToken: fallbackToken, cookie: false }),
+              })
+              if (myGen !== connGeneration) return null
+              if (res.ok) {
+                forcedCookieAuth = false
+                errData = undefined
+              } else {
+                inMemoryRefreshFallback = null
+                if (res.status === 401 || res.status === 403) {
+                  errData = await res.json().catch(() => ({}))
+                  if (myGen !== connGeneration) return null
+                }
+              }
+            }
+          }
+        }
+
         if (res.status === 401 || res.status === 403) {
           // On non-secure origins without navigator.locks, a peer may have just rotated; check peers once before logging out.
           if (!hasWebLocks() && sharedStore && hasBroadcastChannel()) {
@@ -949,12 +1106,14 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
             if (myGen !== connGeneration) return null
             if (peerToken) return peerToken
           }
+          inMemoryRefreshFallback = null
           clearProactiveRefresh()
           resetRefreshRetry()
           accessExpiresAt = 0
-          const data = await res.json().catch(() => ({}))
+          const data = errData ?? (await res.json().catch(() => ({})))
           if (myGen !== connGeneration) return null
-          const message = data?.error?.message ?? null
+          const errCode = typeof data?.error?.code === 'string' ? data.error.code : ''
+          const message = !hadSession && errCode === 'missing_refresh' ? null : (data?.error?.message ?? null)
           if (sharedStore) clearSyncMeta(serverKey)
           update({ status: 'unauthenticated', accessToken: '', deviceId: null, sessionId: null, scopes: [], error: message, networkError: null })
           notifyConnectionReset()
@@ -965,7 +1124,10 @@ export async function refreshSession(profileOverride?: ServerProfile, opts: Refr
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const bundle = (await res.json()) as AuthBundle
         if (myGen !== connGeneration) return null
-        await applyAuthBundle(baseUrl, bundle, { existingId: profile?.id })
+        await applyAuthBundle(baseUrl, bundle, {
+          ...(currentProfile?.id ? { existingId: currentProfile.id } : {}),
+          ...(forcedCookieAuth !== undefined ? { cookieAuth: forcedCookieAuth } : {}),
+        })
         // Briefly hold the cross-tab lock after posting `auth-sync` so queued peer tabs receive the BroadcastChannel message before entering.
         if (sharedStore && hasBroadcastChannel() && hasWebLocks()) {
           await new Promise(resolve => setTimeout(resolve, LOCK_RELEASE_YIELD_MS))
@@ -1056,6 +1218,7 @@ export async function switchProfile(profileId: string): Promise<void> {
   else try { localStorage.setItem(ACTIVE_KEY, profileId) } catch { /* ignore */ }
   clearProactiveRefresh()
   resetRefreshRetry()
+  inMemoryRefreshFallback = null
   accessExpiresAt = 0
   lastRotatedAt = 0
   update({ status: 'booting', activeProfileId: target.id, baseUrl: target.baseUrl, accessToken: '', sessionId: null, error: null, networkError: null })
@@ -1068,6 +1231,7 @@ export async function switchProfile(profileId: string): Promise<void> {
 
 export async function disconnectCurrent(revokeRemote = true): Promise<void> {
   bumpGeneration(true)
+  inMemoryRefreshFallback = null
   clearProactiveRefresh()
   resetRefreshRetry()
   const prevBaseUrl = conn.baseUrl
@@ -1121,6 +1285,7 @@ export async function removeSavedProfile(profileId: string): Promise<void> {
 
 export function openConnectionCenter(): void {
   bumpGeneration(false)
+  inMemoryRefreshFallback = null
   clearProactiveRefresh()
   resetRefreshRetry()
   update({ status: 'unauthenticated', error: null, networkError: null })

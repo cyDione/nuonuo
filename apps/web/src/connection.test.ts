@@ -15,6 +15,7 @@ class FakeStorage implements Storage {
 /** Realistic async in-memory BroadcastChannel bus simulating multi-tab IPC delivery. */
 class FakeBroadcastChannel {
   static channels = new Map<string, Set<FakeBroadcastChannel>>()
+  static onDeliverWrapper: ((ch: FakeBroadcastChannel, run: () => void) => void) | null = null
   onmessage: ((ev: MessageEvent) => void) | null = null
   closed = false
 
@@ -32,7 +33,10 @@ class FakeBroadcastChannel {
     for (const peer of peers) {
       if (peer === this || peer.closed) continue
       setTimeout(() => {
-        if (!peer.closed) peer.onmessage?.({ data: structuredClone(payload) } as MessageEvent)
+        if (peer.closed) return
+        const deliver = () => peer.onmessage?.({ data: structuredClone(payload) } as MessageEvent)
+        if (FakeBroadcastChannel.onDeliverWrapper) FakeBroadcastChannel.onDeliverWrapper(peer, deliver)
+        else deliver()
       }, 2)
     }
   }
@@ -47,6 +51,7 @@ class FakeBroadcastChannel {
       for (const ch of set) ch.closed = true
     }
     FakeBroadcastChannel.channels.clear()
+    FakeBroadcastChannel.onDeliverWrapper = null
   }
 }
 
@@ -477,6 +482,345 @@ describe('multi-tab auth sync & refresh serialization (connection.ts)', () => {
       { event: 'message', id: 'deadbeef:6', data: '{"type":"session.state","role":"router","sessionId":"ses_router","state":"running"}' },
     ])
     await tab.disconnectCurrent(false)
+  })
+
+  it('switches same-origin profile to sessionStorage refresh when login returns cookieSet: false, surviving F5 reload with zero localStorage secrets', async () => {
+    const sessionStore = new FakeStorage()
+    vi.stubGlobal('sessionStorage', sessionStore)
+
+    let activeRefresh = 'nnr_login_1'
+    const refreshBodies: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/auth/password/login')) {
+        return new Response(JSON.stringify({
+          protocol: '2.0',
+          accessToken: 'nna_login_1',
+          expiresIn: 900,
+          expiresAt: Date.now() + 900_000,
+          refreshToken: activeRefresh,
+          refreshExpiresAt: Date.now() + 30 * 86_400_000,
+          cookieSet: false,
+          device: { id: 'dev_p', name: 'Web', kind: 'web', scopes: ['chat', 'admin'] },
+          session: { id: 'asess_p', familyId: 'afam_p' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/v1/auth/refresh')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        refreshBodies.push(body)
+        if (body.refreshToken !== activeRefresh) {
+          return new Response(JSON.stringify({ error: { code: 'missing_refresh', message: '缺少刷新令牌' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        activeRefresh = 'nnr_login_2'
+        return new Response(JSON.stringify({
+          protocol: '2.0',
+          accessToken: 'nna_login_2',
+          expiresIn: 900,
+          expiresAt: Date.now() + 900_000,
+          refreshToken: activeRefresh,
+          refreshExpiresAt: Date.now() + 30 * 86_400_000,
+          cookieSet: false,
+          device: { id: 'dev_p', name: 'Web', kind: 'web', scopes: ['chat', 'admin'] },
+          session: { id: 'asess_p', familyId: 'afam_p' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200 })
+    }))
+
+    const tab = await loadTabModule()
+    await tab.loginWithPassword('', 'owner-pass')
+    expect(tab.getConnection().status).toBe('ready')
+    const profileId = tab.getConnection().activeProfileId!
+    expect(tab.getConnection().profiles[0]?.cookieAuth).toBe(false)
+    expect(sessionStore.getItem(`nuonuo:refresh:${profileId}`)).toBe('nnr_login_1')
+
+    // Simulate F5 reload in the same tab (FakeBroadcastChannel reset so no peer tab exists; localStorage + sessionStorage persist).
+    FakeBroadcastChannel.reset()
+    const reloadedTab = await loadTabModule()
+    await reloadedTab.bootstrapConnection()
+    expect(reloadedTab.getConnection().status).toBe('ready')
+    expect(reloadedTab.getConnection().accessToken).toBe('nna_login_2')
+    expect(refreshBodies).toEqual([{ refreshToken: 'nnr_login_1', cookie: false }])
+    expect(sessionStore.getItem(`nuonuo:refresh:${profileId}`)).toBe('nnr_login_2')
+
+    for (let i = 0; i < localStore.length; i++) {
+      const v = localStore.getItem(localStore.key(i)!) ?? ''
+      expect(v).not.toContain('nna_')
+      expect(v).not.toContain('nnr_')
+    }
+    await reloadedTab.disconnectCurrent(false)
+  })
+
+  it('self-heals via single-shot body fallback on 403 origin_mismatch / 401 missing_refresh without losing ready state, and never retries real auth rejections', async () => {
+    for (const unconsumed of [
+      { status: 403, code: 'origin_mismatch' },
+      { status: 401, code: 'missing_refresh' },
+    ] as const) {
+      FakeBroadcastChannel.reset()
+      localStore.clear()
+      const sessionStore = new FakeStorage()
+      vi.stubGlobal('sessionStorage', sessionStore)
+
+      const calls: Array<{ cookie?: boolean; refreshToken?: string }> = []
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/auth/password/login')) {
+          return new Response(JSON.stringify({
+            protocol: '2.0',
+            accessToken: 'nna_initial',
+            expiresIn: 900,
+            expiresAt: Date.now() + 900_000,
+            refreshToken: 'nnr_fallback_1',
+            refreshExpiresAt: Date.now() + 30 * 86_400_000,
+            cookieSet: true, // e.g. server set cookie, but intermediate proxy/WebView stripped Set-Cookie
+            device: { id: 'dev_f', name: 'Web', kind: 'web', scopes: ['chat', 'admin'] },
+            session: { id: 'asess_f', familyId: 'afam_f' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.endsWith('/v1/auth/refresh')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { cookie?: boolean; refreshToken?: string }
+          calls.push(body)
+          if (!body.refreshToken) {
+            return new Response(JSON.stringify({ error: { code: unconsumed.code, message: 'Cookie 未送达或源失配' } }), {
+              status: unconsumed.status,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+          expect(body.refreshToken).toBe('nnr_fallback_1')
+          return new Response(JSON.stringify({
+            protocol: '2.0',
+            accessToken: 'nna_recovered_2',
+            expiresIn: 900,
+            expiresAt: Date.now() + 900_000,
+            refreshToken: 'nnr_recovered_2',
+            refreshExpiresAt: Date.now() + 30 * 86_400_000,
+            cookieSet: false,
+            device: { id: 'dev_f', name: 'Web', kind: 'web', scopes: ['chat', 'admin'] },
+            session: { id: 'asess_f', familyId: 'afam_f' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response('{}', { status: 200 })
+      }))
+
+      const tab = await loadTabModule()
+      await tab.loginWithPassword('', 'owner-pass')
+      const profileId = tab.getConnection().activeProfileId!
+      expect(sessionStore.getItem(`nuonuo:refresh:${profileId}`)).toBeNull()
+
+      // First refresh tries cookie, gets unconsumed 403/401, immediately retries once with in-memory token and downgrades to sessionStorage!
+      const nextAccess = await tab.refreshSession(undefined, { staleToken: 'nna_initial' })
+      expect(nextAccess).toBe('nna_recovered_2')
+      expect(tab.getConnection().status).toBe('ready')
+      expect(tab.getConnection().profiles[0]?.cookieAuth).toBe(false)
+      expect(sessionStore.getItem(`nuonuo:refresh:${profileId}`)).toBe('nnr_recovered_2')
+      expect(calls).toEqual([
+        { cookie: true },
+        { refreshToken: 'nnr_fallback_1', cookie: false },
+      ])
+      await tab.disconnectCurrent(false)
+    }
+
+    // Real auth rejections MUST NOT trigger fallback retry:
+    for (const fatalCode of ['invalid_refresh', 'token_reused', 'refresh_expired', 'device_revoked'] as const) {
+      FakeBroadcastChannel.reset()
+      localStore.clear()
+      vi.stubGlobal('sessionStorage', new FakeStorage())
+      let refreshCount = 0
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/auth/password/login')) {
+          return new Response(JSON.stringify({
+            protocol: '2.0',
+            accessToken: 'nna_init',
+            expiresIn: 900,
+            expiresAt: Date.now() + 900_000,
+            refreshToken: 'nnr_init',
+            refreshExpiresAt: Date.now() + 30 * 86_400_000,
+            cookieSet: true,
+            device: { id: 'dev_x', name: 'Web', kind: 'web', scopes: ['chat'] },
+            session: { id: 'asess_x', familyId: 'afam_x' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.endsWith('/v1/auth/refresh')) {
+          refreshCount++
+          return new Response(JSON.stringify({ error: { code: fatalCode, message: '令牌已失效' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response('{}', { status: 200 })
+      }))
+
+      const tab = await loadTabModule()
+      await tab.loginWithPassword('', 'owner-pass')
+      const res = await tab.refreshSession(undefined, { staleToken: 'nna_init' })
+      expect(res).toBeNull()
+      expect(refreshCount, `${fatalCode} must not retry fallback`).toBe(1)
+      expect(tab.getConnection().status).toBe('unauthenticated')
+    }
+  })
+
+  it('clears stale in-memory fallback token upon peer tab auth-sync so it never triggers replay_detected', async () => {
+    let cookieCleared = false
+    const baseFetch = server.fetchMock
+    const refreshPayloads: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/auth/refresh')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        refreshPayloads.push(body)
+        if (cookieCleared && !body.refreshToken) {
+          return new Response(JSON.stringify({ error: { code: 'missing_refresh', message: '缺少刷新令牌' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+      }
+      return baseFetch(input, init)
+    }))
+
+    // Tab A boots and gets v1 (`nnr_v1` in Tab A's inMemoryRefreshFallback).
+    const tabA = await loadTabModule()
+    await tabA.bootstrapConnection()
+    expect(tabA.getConnection().accessToken).toBe('nna_v1')
+
+    // Tab B boots (adopts `nna_v1`), then rotates shared cookie to `nna_v2` (`nnr_v1` is now retired!) and broadcasts `auth-sync`.
+    const tabB = await loadTabModule()
+    await tabB.bootstrapConnection()
+    server.expireCurrentAccessTokens()
+    const rotated = await tabB.refreshSession(undefined, { staleToken: 'nna_v1' })
+    expect(rotated).toBe('nna_v2')
+    await new Promise(r => setTimeout(r, 25))
+    expect(tabA.getConnection().accessToken).toBe('nna_v2')
+
+    // If cookies are later cleared (`401 missing_refresh`), Tab A MUST NOT replay retired `nnr_v1`!
+    cookieCleared = true
+    refreshPayloads.length = 0
+    const afterClear = await tabA.refreshSession(undefined, { staleToken: 'nna_v2' })
+    expect(afterClear).toBeNull()
+    expect(refreshPayloads).toEqual([{ cookie: true }])
+    expect(server.stats().replayRevocations).toBe(0)
+    expect(tabA.getConnection().status).toBe('unauthenticated')
+  })
+
+  it('keeps second same-origin tab rotatable across 13-minute refresh in cookieSet: false mode (with isolated per-tab sessionStorage & legacy cookieSet: undefined compatibility)', async () => {
+    // Simulate genuine per-tab HTML5 sessionStorage instances while sharing localStorage & BroadcastChannel!
+    const tabASessionStore = new FakeStorage()
+    const tabBSessionStore = new FakeStorage()
+    let currentSessionStore = tabASessionStore
+    const channelToStore = new Map<FakeBroadcastChannel, FakeStorage>()
+    FakeBroadcastChannel.onDeliverWrapper = (ch, run) => {
+      const prev = currentSessionStore
+      currentSessionStore = channelToStore.get(ch) ?? prev
+      try { run() } finally { currentSessionStore = prev }
+    }
+    const perTabSessionStorage: Storage = {
+      get length() { return currentSessionStore.length },
+      clear() { currentSessionStore.clear() },
+      getItem(k) { return currentSessionStore.getItem(k) },
+      key(i) { return currentSessionStore.key(i) },
+      removeItem(k) { currentSessionStore.removeItem(k) },
+      setItem(k, v) { currentSessionStore.setItem(k, v) },
+    }
+    vi.stubGlobal('sessionStorage', perTabSessionStorage)
+
+    let activeRefresh = 'nnr_mt_1'
+    let ver = 1
+    let replayCount = 0
+    const retired = new Set<string>()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/auth/password/login')) {
+        return new Response(JSON.stringify({
+          protocol: '2.0',
+          accessToken: `nna_mt_${ver}`,
+          expiresIn: 900,
+          expiresAt: Date.now() + 900_000,
+          refreshToken: activeRefresh,
+          refreshExpiresAt: Date.now() + 30 * 86_400_000,
+          cookieSet: false,
+          device: { id: 'dev_mt', name: 'Web', kind: 'web', scopes: ['chat', 'admin'] },
+          session: { id: 'asess_mt', familyId: 'afam_mt' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/v1/auth/refresh')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { refreshToken?: string; cookie?: boolean }
+        if (!body.refreshToken || retired.has(body.refreshToken) || body.refreshToken !== activeRefresh) {
+          if (body.refreshToken && retired.has(body.refreshToken)) replayCount++
+          return new Response(JSON.stringify({ error: { code: body.refreshToken ? 'token_reused' : 'missing_refresh' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        retired.add(activeRefresh)
+        ver++
+        activeRefresh = `nnr_mt_${ver}`
+        return new Response(JSON.stringify({
+          protocol: '2.0',
+          accessToken: `nna_mt_${ver}`,
+          expiresIn: 900,
+          expiresAt: Date.now() + 900_000,
+          refreshToken: activeRefresh,
+          refreshExpiresAt: Date.now() + 30 * 86_400_000,
+          // Also omit `cookieSet` (`undefined`) here to verify backward-compat preservation of `cookieAuth: false`!
+          device: { id: 'dev_mt', name: 'Web', kind: 'web', scopes: ['chat', 'admin'] },
+          session: { id: 'asess_mt', familyId: 'afam_mt' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200 })
+    }))
+
+    // 1. Tab A logs in (`cookieSet: false`) -> `nnr_mt_1` in Tab A's sessionStorage.
+    currentSessionStore = tabASessionStore
+    const tabA = await loadTabModule()
+    await tabA.loginWithPassword('', 'owner-pass')
+    for (const ch of FakeBroadcastChannel.channels.get('nuonuo:auth-sync:v1') ?? []) {
+      if (!channelToStore.has(ch)) channelToStore.set(ch, tabASessionStore)
+    }
+    const profileId = tabA.getConnection().activeProfileId!
+    expect(tabASessionStore.getItem(`nuonuo:refresh:${profileId}`)).toBe('nnr_mt_1')
+    expect(tabBSessionStore.getItem(`nuonuo:refresh:${profileId}`)).toBeNull()
+
+    // 2. Tab B opens fresh (empty tabBSessionStore!) and adopts session from Tab A over same-origin BroadcastChannel.
+    currentSessionStore = tabBSessionStore
+    const tabB = await loadTabModule()
+    const bootP = tabB.bootstrapConnection()
+    for (const ch of FakeBroadcastChannel.channels.get('nuonuo:auth-sync:v1') ?? []) {
+      if (!channelToStore.has(ch)) channelToStore.set(ch, tabBSessionStore)
+    }
+    await bootP
+    expect(tabB.getConnection().status).toBe('ready')
+    expect(tabB.getConnection().accessToken).toBe('nna_mt_1')
+    expect(tabBSessionStore.getItem(`nuonuo:refresh:${profileId}`)).toBe('nnr_mt_1')
+
+    // 3. Tab B (visible foreground tab) hits minute-13 proactive refresh FIRST -> rotates `nnr_mt_1 -> nnr_mt_2` cleanly
+    //    and syncs `nnr_mt_2` back to Tab A's sessionStorage via BroadcastChannel!
+    const nextB = await tabB.refreshSession(undefined, { staleToken: 'nna_mt_1' })
+    expect(nextB).toBe('nna_mt_2')
+    expect(tabB.getConnection().status).toBe('ready')
+    await new Promise(r => setTimeout(r, 25))
+
+    currentSessionStore = tabASessionStore
+    expect(tabA.getConnection().accessToken).toBe('nna_mt_2')
+    expect(tabASessionStore.getItem(`nuonuo:refresh:${profileId}`)).toBe('nnr_mt_2')
+
+    // 4. Even after Tab B is closed, Tab A refreshes cleanly at minute 26 (`nnr_mt_2 -> nnr_mt_3`) with zero replay!
+    for (const [ch, store] of channelToStore) {
+      if (store === tabBSessionStore) ch.close()
+    }
+    const nextA = await tabA.refreshSession(undefined, { staleToken: 'nna_mt_2' })
+    expect(nextA).toBe('nna_mt_3')
+    expect(replayCount).toBe(0)
+
+    // Security invariant: localStorage still contains ZERO access or refresh tokens!
+    for (let i = 0; i < localStore.length; i++) {
+      const v = localStore.getItem(localStore.key(i)!) ?? ''
+      expect(v).not.toContain('nna_')
+      expect(v).not.toContain('nnr_')
+    }
   })
 })
 
