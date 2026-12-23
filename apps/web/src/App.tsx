@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { Inbox, Menu } from 'lucide-react'
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { api, ApiError, type Health } from './api'
+import { api, type Health } from './api'
 import { Chat } from './Chat'
 import { bootstrapConnection, isInsecureRemoteUrl, openConnectionCenter, useConnection } from './connection'
 import { go, useRoute } from './route'
@@ -43,9 +43,10 @@ export function App() {
   useDesktopChrome()
   useEffect(() => { void bootstrapConnection() }, [])
   const health = useQuery({
-    queryKey: ['health', conn.activeProfileId, conn.baseUrl],
-    queryFn: () => api.get<Health>('/health'),
-    enabled: conn.status === 'ready',
+    queryKey: ['health', conn.activeProfileId, conn.baseUrl, conn.sessionId],
+    queryFn: ({ signal }) => api.get<Health>('/health', { signal }),
+    // Let the connection retry a failed refresh. Re-enabling refetches the stale health check.
+    enabled: conn.status === 'ready' && !conn.networkError,
     refetchInterval: 30_000,
   })
   const [nav, setNav] = useState(false)
@@ -58,16 +59,16 @@ export function App() {
   useWaitingLink(route.page === 'waiting' && conn.status === 'ready')
 
   if (conn.status === 'booting') return <Splash />
-  if (conn.status === 'unauthenticated' || (health.error instanceof ApiError && health.error.status === 401)) {
+  if (conn.status === 'unauthenticated') {
     return <ErrorBoundary resetKey="connect"><Suspense fallback={<Splash />}><Connect /></Suspense></ErrorBoundary>
   }
   if (conn.status === 'offline') return <Offline message={conn.error || tx('服务端当前不可达')} />
+  // A poll may still report the original 401 while refresh recovers. Keep the verified session mounted.
+  if (health.isLoadingError) return <Offline message={health.error.message} />
   if (health.isPending) return <Splash />
-  if (health.error) return <Offline message={health.error.message} />
 
-  const authed = health.isSuccess
   const insecure = isInsecureRemoteUrl(conn.baseUrl)
-  return <Shell authed={authed}>
+  return <Shell>
     {insecure && <div className="flex items-center justify-center gap-2 bg-warn-soft px-3 py-1 text-[11px] text-warn">
       <span>{tx('当前通过非加密 HTTP 连接远程服务（{0}），生产环境请改用 HTTPS 或 Tailscale。', conn.baseUrl)}</span>
     </div>}
@@ -159,9 +160,9 @@ function MainChat() {
 }
 
 /** Mounted only once logged in, so the event stream never opens without the session cookie. */
-function Shell({ authed, children }: { authed: boolean; children: React.ReactNode }) {
+function Shell({ children }: { children: React.ReactNode }) {
   useLiveEvents()
-  return <>{authed && children}</>
+  return children
 }
 
 

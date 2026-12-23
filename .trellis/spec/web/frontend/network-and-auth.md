@@ -32,7 +32,7 @@
 ## Scenario: Draft-Preserving Sleep/Wake Refresh & State Snapshot Reconciliation
 
 ### 1. Scope / Trigger
-- Trigger: 修改 `apps/web/src/connection.ts` 刷新错误分支、`apps/web/src/live.ts` SSE 重连逻辑或 `apps/web/src/tasks.tsx` 运行态/审批卡片渲染时触发。
+- Trigger: 修改 `apps/web/src/connection.ts` 刷新错误分支、`App.tsx` 健康检查、`live.ts` SSE 重连逻辑或 `tasks.tsx` 运行态/审批卡片渲染时触发。
 
 ### 2. Signatures
 - `streamAuthedSSE(path: string, onEvent: (event: string, data: string, id?: string) => void, signal: AbortSignal, opts?: { lastEventId?: string }): Promise<void>`
@@ -41,11 +41,13 @@
 
 ### 3. Contracts
 - `ConnectionState`: 含 `networkError: string | null`；已登录会话刷新遇网络异常保持 `status: 'ready'`，不触发 `App.tsx` 卸载 `<Shell>`。
+- `App.tsx` 以连接状态决定是否显示登录页。健康检查按 `['health', activeProfileId, baseUrl, sessionId]` 隔离，仅在 `ready` 且没有 `networkError` 时启用。续期重试期间暂停轮询，恢复后重新获取。
 - `applyStateSnapshot`: 仅保留 `snap.activeTickets` 中 `sessionState === 'running'` 的工单，其余残留 `workerState`/`workerText` 一律清空。
 
 ### 4. Validation & Error Matrix
 - `/v1/auth/refresh` 返回 `401 / 403`（且同行标签无新令牌） → 清空会话转 `status: 'unauthenticated'`。
 - `/v1/auth/refresh` 抛 `Failed to fetch` 或 `502/503/504` → 已登录态维持 `status: 'ready'` + 记录 `networkError` + 退避及 `online`/`visibilitychange` 自愈；冷启动无会话置 `status: 'offline'` 并自动监听恢复。
+- `GET /v1/health` 返回 401 后，若续期暂时失败，`authedFetch` 可能返回原请求的 401。当前会话已有成功数据时保留 `Shell` 和草稿。仅首次加载失败（`health.isLoadingError`）显示离线页。避免用 `health.error` 判定退出或用 `health.isSuccess` 控制聊天内容挂载。
 - `GET /v1/tickets` 对轻客户端返回 `403` → 若含 `approvals` scope 自动回退 `GET /v1/approvals`。
 
 ### 5. Good/Base/Bad Cases
@@ -54,6 +56,7 @@
 - Bad: 任何 `refreshSession` `catch` 都无脑 `update({ status: 'offline' })` 卸载 `<Shell>`，或让残留 `liveRunning` 覆盖 `t.stage === 'ended'` 隐藏最终交付产物。
 
 ### 6. Tests Required
+- `apps/web/src/app-health.test.ts` 覆盖首次失败、已加载后轮询 401 且续期 503、恢复后仍有旧错误、明确拒绝续期、同一服务新会话隔离。
 - `apps/web/src/connection.test.ts`：断言已登录刷新网络报错保持 `status === 'ready'` 且 `online` 自动恢复，冷启动 `offline` 在 `online` 后自动恢复。
 - `apps/web/src/live.test.ts`：断言 `Last-Event-ID` 传递、`reset` 与 `/v1/state` 清除僵尸 `routerState`/`workerState`、`ended` 优先级、`ApprovalCardView` key 更新及轻客户端审批回退。
 
