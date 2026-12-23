@@ -111,3 +111,35 @@ Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello
 ### Status
 
 [OK] **Completed**
+
+
+## Session 5: 浏览器只读预览与主动接管分离
+<!-- trellis-session: v=2 fp=c9c533fcfbeac22f -->
+
+**Date**: 2026-12-23
+**Task**: 浏览器只读预览与主动接管分离
+**Package**: web
+**Branch**: `main`
+
+### Summary
+
+打开浏览器默认只读预览，明确点击接管并成功后才能操作，关闭预览不会唤醒任务。
+
+### Main Changes
+
+- 右栏、网址、云桌面与任务卡共用预览流程，隔离焦点与控制请求，优先匹配本次刷新的任务页。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `18f2b4c` | fix(web): require explicit browser takeover after preview |
+
+### Testing
+
+- [OK] pnpm check 通过，544 项通过，Docker 沙箱和 Instabox 真机测试 2 项跳过。提交前重跑浏览器会话测试 11 项通过。
+- [OK] 真实 React 组件使用模拟接口验证 AC-01 至 AC-05，覆盖快速双击、旧缓存和失败重试。
+
+### Status
+
+[OK] **Completed**
