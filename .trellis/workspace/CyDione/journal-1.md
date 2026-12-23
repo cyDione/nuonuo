@@ -212,3 +212,37 @@ Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello
 ### Status
 
 [OK] **Completed**
+
+
+## Session 8: 修复局域网反代与同源模式下 Web 会话续期失败
+<!-- trellis-session: v=2 fp=8377779ada573946 -->
+
+**Date**: 2026-12-23
+**Task**: 修复局域网反代与同源模式下 Web 会话续期失败
+**Package**: daemon
+**Branch**: `fix/web-proxy-cookie-refresh`
+
+### Summary
+
+修复局域网/容器反向代理下 Cookie 同源校验 403 与前后端令牌握手不对称导致的 13-15 分钟退回密码页问题，补充无重放 sessionStorage 自愈回退、单测、隔离浏览器实测与双端规范同步。
+
+### Main Changes
+
+- 服务端新增 isPrivateNetworkSocket + Sec-Fetch-Site: same-origin 同源反代识别、NUONUO_TRUSTED_ORIGINS、isSecureRequest 协议对齐、cookieSet 对称返回与 401 missing_refresh 错误码细分，严守 local-admin 与 clientIp 边界
+- 前端支持 cookieSet: false 自动降级 sessionStorage（同源 BroadcastChannel 跨标签同步）、Cookie 受阻（403 origin_mismatch / 401 missing_refresh）单飞锁内单次内存回退保草稿，并在同行 auth-sync 时清空过期备用令牌杜绝 replay_detected
+- 同步更新 .trellis/spec/daemon/backend/auth-and-rbac.md 与 .trellis/spec/web/frontend/network-and-auth.md
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `1ccd694` | fix(daemon): support LAN/container reverse-proxy cookie origin trust and symmetric cookieSet handshake |
+| `c7c9054` | fix(web): fall back to replay-safe sessionStorage refresh when same-origin cookies are blocked |
+
+### Testing
+
+- [OK] pnpm test apps/daemon/src/ apps/web/src/ (22 files / 209 tests) 与全仓 pnpm check (11 包 typecheck + 63 files / 565 tests + 生产构建) 全绿，隔离临时端口浏览器实测通过
+
+### Status
+
+[OK] **Completed**
