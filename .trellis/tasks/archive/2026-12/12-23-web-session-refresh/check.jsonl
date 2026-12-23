@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/web/frontend/network-and-auth.md", "reason": "续期、跨标签同步与保留草稿的约束"}
+{"file": ".trellis/spec/web/frontend/state-and-routing.md", "reason": "查询状态和缓存隔离"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "Web 端测试范围与质量检查"}
+{"file": ".trellis/tasks/archive/2026-12/12-23-web-session-refresh/research/health-refresh.md", "reason": "模拟复现与反例"}

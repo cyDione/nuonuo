@@ -1,0 +1,30 @@
+{
+  "id": "web-session-refresh",
+  "name": "web-session-refresh",
+  "title": "修复 Web 端会话续期时误回登录页",
+  "description": "排查 Web 长时间打开后要求重新输入密码的问题，确保可恢复的续期中断不触发登录页，保持失效会话的重新认证。",
+  "status": "completed",
+  "dev_type": "frontend",
+  "scope": "web",
+  "package": "web",
+  "priority": "P2",
+  "creator": "CyDione",
+  "assignee": "CyDione",
+  "createdAt": "2026-12-23",
+  "completedAt": "2026-12-23",
+  "branch": "fix/web-session-refresh",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": "1d62161b019ea56b975a9c8a726ccd6741eabce4",
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    ".trellis/spec/web/frontend/network-and-auth.md",
+    "apps/web/src/App.tsx",
+    "apps/web/src/app-health.test.ts"
+  ],
+  "notes": "",
+  "meta": {}
+}
