@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "服务端认证内核、Cookie 同源隔离与反代防伪造护栏"}
+{"file": ".trellis/spec/daemon/backend/http-sse-and-errors.md", "reason": "HTTP 错误码与协议兼容规范"}
+{"file": ".trellis/spec/web/frontend/network-and-auth.md", "reason": "前端 Token 存储隔离、跨标签单飞刷新与保草稿自愈规范"}
+{"file": ".trellis/spec/web/frontend/state-and-routing.md", "reason": "连接状态机与页面挂载边界"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "前后端认证契约跨层一致性检查"}
+{"file": ".trellis/tasks/12-23-web-proxy-cookie-refresh/research/proxy-cookie-refresh.md", "reason": "生产库审计日志证据与根因链路"}
