@@ -409,4 +409,9 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX IF NOT EXISTS usage_ledger_ref ON usage_ledger(ref);
   CREATE INDEX IF NOT EXISTS uploads_message ON uploads(message_id);
   `,
+  /* 15: memory auto-verification pending reason and independent batch evidence */ `
+  ALTER TABLE memories ADD COLUMN pending_reason TEXT;
+  ALTER TABLE memories ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]';
+  UPDATE memories SET pending_reason = 'unknown' WHERE status = 'pending' AND pending_reason IS NULL;
+  `,
 ]

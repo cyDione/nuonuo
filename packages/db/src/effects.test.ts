@@ -1,7 +1,14 @@
+import Database from 'better-sqlite3'
+import { eq } from 'drizzle-orm'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openStore, type Store } from './database'
 import { Effects, Later } from './effects'
 import { kvGet, kvSet } from './kv'
+import { MIGRATIONS } from './migrations'
+import * as schema from './schema'
 
 let store: Store
 afterEach(() => store?.close())
@@ -103,6 +110,71 @@ describe('kv and migrations', () => {
     store = openStore(':memory:')
     kvSet(store, 'a', { x: 1 })
     expect(kvGet(store, 'a')).toEqual({ x: 1 })
-    expect(store.sqlite.pragma("user_version", { simple: true })).toBe(14)
+    expect(store.sqlite.pragma("user_version", { simple: true })).toBe(15)
+  })
+
+  it('upgrades a v14 database compatibly: preserves active entries, marks legacy pending as unknown, and tolerates legacy inserts', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nuonuo-mig15-'))
+    const file = join(dir, 'state.db')
+    try {
+      const legacy = new Database(file)
+      for (let i = 0; i < 14; i++) {
+        legacy.exec(MIGRATIONS[i]!)
+        legacy.pragma(`user_version = ${i + 1}`)
+      }
+      legacy.prepare(`INSERT INTO memories (id, kind, scope, text, status, trust, confidence, source_refs, supersedes, created_by, valid_from, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?)`).run('mem_act_old', 'profile', null, '主人住在上海', 'active', 'user', 1, 'owner', 100, 100, 100)
+      legacy.prepare(`INSERT INTO memories (id, kind, scope, text, status, trust, confidence, source_refs, supersedes, created_by, valid_from, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?)`).run('mem_pnd_old', 'profile', null, '主人可能喜欢美式', 'pending', 'user', 0.65, 'distiller', 200, 200, 200)
+      legacy.close()
+
+      // First open migrates 14 -> 15 and backfills legacy pending rows to pending_reason = 'unknown'
+      store = openStore(file)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(15)
+      const act = store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_act_old')).get()!
+      const pnd = store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_pnd_old')).get()!
+      expect(act).toMatchObject({ status: 'active', pendingReason: null, evidence: [] })
+      expect(pnd).toMatchObject({ status: 'pending', pendingReason: 'unknown', evidence: [] })
+
+      // Reopen is idempotent and does not alter existing pending_reason or evidence
+      store.db.insert(schema.memories).values({
+        id: 'mem_obs_new',
+        kind: 'profile',
+        scope: null,
+        text: '周报先写结论',
+        status: 'pending',
+        trust: 'user',
+        confidence: 0.7,
+        pendingReason: 'observing',
+        evidence: [{ batchId: 'b1', messageIds: ['msg_1'], triggerIds: ['trg_1'], confidence: 0.7, at: 300 }],
+        sourceRefs: ['msg_1'],
+        supersedes: [],
+        createdBy: 'distiller',
+        validFrom: 300,
+        createdAt: 300,
+        updatedAt: 300,
+      }).run()
+      store.close()
+
+      store = openStore(file)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(15)
+      expect(store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_pnd_old')).get()!.pendingReason).toBe('unknown')
+      expect(store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_obs_new')).get()).toMatchObject({
+        pendingReason: 'observing',
+        evidence: [{ batchId: 'b1', messageIds: ['msg_1'], triggerIds: ['trg_1'], confidence: 0.7, at: 300 }],
+      })
+
+      // Small-scope code rollback compatibility: legacy SQL INSERT omitting pending_reason & evidence still succeeds
+      store.sqlite.prepare(`INSERT INTO memories (id, kind, scope, text, status, trust, confidence, source_refs, supersedes, created_by, valid_from, created_at, updated_at)
+        VALUES ('mem_rollback_compat', 'profile', NULL, '旧代码写入兼容', 'pending', 'external', 0.9, '[]', '[]', 'legacy', 400, 400, 400)`).run()
+      expect(store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_rollback_compat')).get()).toMatchObject({
+        status: 'pending',
+        pendingReason: null,
+        evidence: [],
+      })
+    } finally {
+      store?.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

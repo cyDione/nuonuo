@@ -265,6 +265,18 @@ export const uploads = sqliteTable('uploads', {
   createdAt: integer('created_at').notNull(),
 })
 
+/** One independent owner dialogue batch supporting an observing memory entry (stores IDs only, never raw chat text). */
+export interface MemoryEvidenceRecord {
+  batchId: string
+  conversationId?: string
+  messageIds: string[]
+  triggerIds: string[]
+  confidence: number
+  at: number
+}
+
+export type MemoryPendingReason = 'observing' | 'external' | 'heated' | 'unverified' | 'unknown'
+
 /** One long-term memory entry: what it says, where it came from, how far it is trusted, and how long it holds. */
 export const memories = sqliteTable('memories', {
   id: text('id').primaryKey(),
@@ -274,6 +286,8 @@ export const memories = sqliteTable('memories', {
   status: text('status', { enum: ['active', 'pending', 'superseded', 'expired', 'rejected', 'deleted'] }).notNull(),
   trust: text('trust', { enum: ['user', 'system', 'external'] }).notNull(),
   confidence: real('confidence').notNull().default(1),
+  pendingReason: text('pending_reason').$type<MemoryPendingReason | null>(),
+  evidence: json<MemoryEvidenceRecord[]>('evidence').notNull().default([]),
   sourceRefs: json<string[]>('source_refs').notNull().default([]),
   supersedes: json<string[]>('supersedes').notNull().default([]),
   createdBy: text('created_by').notNull(),
