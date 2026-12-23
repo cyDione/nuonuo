@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 5
+- **Total Sessions**: 6
 - **Last Active**: 2026-12-23
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~145 | Active |
+| `journal-1.md` | ~177 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 6 | 2026-12-23 | Web 会话续期时保留聊天页面和草稿 | `1d62161` | `fix/web-session-refresh` |
 | 5 | 2026-12-23 | 浏览器只读预览与主动接管分离 | `18f2b4c` | `main` |
 | 4 | 2026-12-14 | Web端全链路流畅度与渲染性能优化 | `e74855a`, `871f362` | `main` |
 | 3 | 2026-12-08 | 架构止血与日常轻聊秒回（PR 1–3） | `d145709`, `84786e2`, `3217caf`, `4f41170` | `main` |

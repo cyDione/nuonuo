@@ -143,3 +143,35 @@ Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello
 ### Status
 
 [OK] **Completed**
+
+
+## Session 6: Web 会话续期时保留聊天页面和草稿
+<!-- trellis-session: v=2 fp=d67a22cdaa0bb50c -->
+
+**Date**: 2026-12-23
+**Task**: Web 会话续期时保留聊天页面和草稿
+**Package**: web
+**Branch**: `fix/web-session-refresh`
+
+### Summary
+
+健康检查按会话隔离，短暂续期失败时保留已加载的页面，明确失效时仍要求登录。
+
+### Main Changes
+
+- 增加 App 健康检查回归测试，记录续期重试及新会话隔离规则。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `1d62161` | fix(web): preserve active sessions during transient refresh failures |
+
+### Testing
+
+- [OK] pnpm check 通过，545 项测试通过、2 项跳过，Web 和 daemon 构建成功。
+- [OK] Kettu 浏览器配合模拟服务验证主动续期、瞬时故障后保留草稿、明确失效和首次加载失败。未连接实际部署环境。
+
+### Status
+
+[OK] **Completed**
