@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/web/frontend/index.md", "reason": "Web 分层与开发前检查"}
+{"file": ".trellis/spec/web/frontend/state-and-routing.md", "reason": "查询与客户端状态"}
+{"file": ".trellis/spec/web/frontend/network-and-auth.md", "reason": "截图及请求使用统一鉴权"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "界面双语和类型"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "前端纯逻辑回归及校验"}
