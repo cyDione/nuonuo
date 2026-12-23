@@ -13,7 +13,7 @@ import { Hono } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import QRCode from 'qrcode'
 import { z } from 'zod'
-import { clientIp, isSocketLoopback, isTrustedCookieOrigin, REFRESH_COOKIE, requireAuth, type AuthEnv } from './auth'
+import { clientIp, isSecureRequest, isTrustedCookieOrigin, REFRESH_COOKIE, requireAuth, type AuthEnv, type CookieOriginConfig } from './auth'
 import {
   AuthError,
   buildPairUri,
@@ -94,20 +94,12 @@ const PasswordClearSchema = z.object({
   currentPassword: z.string().max(256).optional(),
 }).optional().default({})
 
-function isSecureRequest(c: Context): boolean {
-  if (isSocketLoopback(c)) {
-    const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
-    if (proto) return proto === 'https'
-  }
-  return c.req.url.startsWith('https://')
-}
-
-function maybeSetRefreshCookie(c: Context, bundle: AuthTokenBundle, useCookie?: boolean): void {
-  if (!useCookie) return
+function maybeSetRefreshCookie(c: Context, bundle: AuthTokenBundle, shouldSetCookie: boolean, config?: CookieOriginConfig): void {
+  if (!shouldSetCookie) return
   setCookie(c, REFRESH_COOKIE, bundle.refreshToken, {
     httpOnly: true,
     sameSite: 'Strict',
-    secure: isSecureRequest(c),
+    secure: isSecureRequest(c, config),
     path: '/v1/auth',
     maxAge: Math.floor((bundle.refreshExpiresAt - Date.now()) / 1000),
   })
@@ -148,18 +140,22 @@ export function mountAuthRoutes(v1: Hono<AuthEnv>, rt: Runtime, localAdminKey: s
 
   v1.post('/auth/pair/exchange', async c => {
     const input = await parseJson(c, PairExchangeSchema)
+    const trustedOrigin = isTrustedCookieOrigin(c, rt.config)
     const bundle = auth.exchangePairingCode(input.code, input.device, requestMeta(c))
-    maybeSetRefreshCookie(c, bundle, input.cookie)
+    const cookieSet = Boolean(trustedOrigin && input.cookie)
+    maybeSetRefreshCookie(c, bundle, cookieSet, rt.config)
     rt.bus.emit({ type: 'activity.updated' })
-    return c.json({ ...bundle, protocol: PROTOCOL_VERSION }, 201)
+    return c.json({ ...bundle, cookieSet, protocol: PROTOCOL_VERSION }, 201)
   })
 
   v1.post('/auth/password/login', async c => {
     const input = await parseJson(c, PasswordLoginSchema)
+    const trustedOrigin = isTrustedCookieOrigin(c, rt.config)
     const bundle = await auth.loginWithPassword(input.password, input.device, requestMeta(c))
-    maybeSetRefreshCookie(c, bundle, input.cookie)
+    const cookieSet = Boolean(trustedOrigin && input.cookie)
+    maybeSetRefreshCookie(c, bundle, cookieSet, rt.config)
     rt.bus.emit({ type: 'activity.updated' })
-    return c.json({ ...bundle, protocol: PROTOCOL_VERSION })
+    return c.json({ ...bundle, cookieSet, protocol: PROTOCOL_VERSION })
   })
 
   v1.post('/auth/passkey/login/options', async c => {
@@ -170,10 +166,12 @@ export function mountAuthRoutes(v1: Hono<AuthEnv>, rt: Runtime, localAdminKey: s
 
   v1.post('/auth/passkey/login/verify', async c => {
     const input = await parseJson(c, PasskeyFinishLoginSchema)
+    const trustedOrigin = isTrustedCookieOrigin(c, rt.config)
     const bundle = await passkeys.finishLogin(input.challengeId, input.response, input.device, requestMeta(c))
-    maybeSetRefreshCookie(c, bundle, input.cookie)
+    const cookieSet = Boolean(trustedOrigin && input.cookie)
+    maybeSetRefreshCookie(c, bundle, cookieSet, rt.config)
     rt.bus.emit({ type: 'activity.updated' })
-    return c.json({ ...bundle, protocol: PROTOCOL_VERSION })
+    return c.json({ ...bundle, cookieSet, protocol: PROTOCOL_VERSION })
   })
 
   v1.post('/auth/refresh', async c => {
@@ -184,10 +182,12 @@ export function mountAuthRoutes(v1: Hono<AuthEnv>, rt: Runtime, localAdminKey: s
       throw new AuthError(403, 'origin_mismatch', '跨源请求不允许使用 Cookie 刷新会话，请在请求体传递 refreshToken')
     }
     const token = input.refreshToken || (trustedOrigin ? cookieToken : undefined) || ''
-    if (!token) throw new AuthError(401, 'invalid_refresh', '缺少刷新令牌')
+    if (!token) throw new AuthError(401, 'missing_refresh', '缺少刷新令牌')
     const bundle = auth.refresh(token, requestMeta(c))
-    maybeSetRefreshCookie(c, bundle, trustedOrigin && (input.cookie ?? Boolean(cookieToken && !input.refreshToken)))
-    return c.json({ ...bundle, protocol: PROTOCOL_VERSION })
+    const wantCookie = input.cookie ?? Boolean(cookieToken && !input.refreshToken)
+    const cookieSet = Boolean(trustedOrigin && wantCookie)
+    maybeSetRefreshCookie(c, bundle, cookieSet, rt.config)
+    return c.json({ ...bundle, cookieSet, protocol: PROTOCOL_VERSION })
   })
 
   // ── Authenticated session self-service ────────────────────────────────────
@@ -197,7 +197,12 @@ export function mountAuthRoutes(v1: Hono<AuthEnv>, rt: Runtime, localAdminKey: s
     if (!principal.isLocalAdmin) {
       auth.revokeSession(principal.sessionId, 'user_logout', { deviceId: principal.deviceId, ip: clientIp(c) })
     }
-    deleteCookie(c, REFRESH_COOKIE, { path: '/v1/auth' })
+    deleteCookie(c, REFRESH_COOKIE, {
+      path: '/v1/auth',
+      httpOnly: true,
+      sameSite: 'Strict',
+      secure: isSecureRequest(c, rt.config),
+    })
     return c.body(null, 204)
   })
 

@@ -7,6 +7,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { join } from 'node:path'
 import type { Context, MiddlewareHandler } from 'hono'
 import { AuthError, FULL_ADMIN_SCOPES, hasScope, PROTOCOL_VERSION, safeEqual, type AuthPrincipal, type AuthService, type Scope } from './auth-service'
@@ -85,32 +86,195 @@ export function isLoopbackSocket(c: Context): boolean {
 }
 
 /**
- * Checks whether `Origin` matches the server's own HTTP origin or configured Vite `devOrigins`.
- * Prevents cross-port `SameSite` origins (e.g. `http://127.0.0.1:3000` -> `http://127.0.0.1:7420`) from reading
- * or redeeming the `HttpOnly` `nuonuo_refresh` cookie.
- * `X-Forwarded-Proto` / `X-Forwarded-Host` are honored ONLY when the immediate TCP peer is loopback.
+ * True when an IP literal belongs to loopback, RFC1918 private LAN (`10/8`, `172.16/12`, `192.168/16`),
+ * CGNAT / Tailscale (`100.64/10`), or IPv6 loopback / ULA / link-local (`::1`, `fc00::/7`, `fe80::/10`).
  */
-export function isTrustedCookieOrigin(c: Context, config?: Pick<DaemonConfig, 'devOrigins'>): boolean {
-  const origin = c.req.header('origin')
-  if (!origin) return true
-  const trustProxy = isSocketLoopback(c)
-  const proto = trustProxy ? c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase() : undefined
-  const host = (trustProxy ? c.req.header('x-forwarded-host')?.split(',')[0]?.trim() : undefined) || c.req.header('host')
-  const selfOrigin = host
-    ? `${proto || (c.req.url.startsWith('https://') ? 'https' : 'http')}://${host}`
-    : new URL(c.req.url).origin
-  if (origin === selfOrigin) return true
-  return Boolean(config?.devOrigins?.includes(origin))
+export function isPrivateNetworkAddress(raw: string): boolean {
+  const cleaned = raw.trim().replace(/^\[|\]$/g, '').split('%')[0]?.replace(/^::ffff:/i, '') ?? ''
+  if (!cleaned) return false
+  if (cleaned === 'localhost' || cleaned === '::1') return true
+  const kind = isIP(cleaned)
+  if (kind === 4) {
+    const parts = cleaned.split('.').map(Number)
+    const a = parts[0]!
+    const b = parts[1]!
+    if (a === 127 || a === 10) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    return false
+  }
+  if (kind === 6) {
+    const lower = cleaned.toLowerCase()
+    if (lower === '::1') return true
+    if (lower.startsWith(':')) return false
+    const firstWord = Number.parseInt(lower.split(':')[0] || '0', 16)
+    if (Number.isNaN(firstWord)) return false
+    // fc00::/7 (Unique Local) or fe80::/10 (Link-Local)
+    return (firstWord & 0xfe00) === 0xfc00 || (firstWord & 0xffc0) === 0xfe80
+  }
+  return false
+}
+
+/**
+ * True when the immediate TCP peer is loopback or a private LAN / container / Tailscale address
+ * (or in socketless in-memory unit tests). Never used to relax `isLoopbackSocket` or `clientIp`.
+ */
+export function isPrivateNetworkSocket(c: Context): boolean {
+  const raw = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress
+  if (!raw) return true
+  return isPrivateNetworkAddress(raw)
+}
+
+function parseHttpOrigin(raw: string | undefined): URL | null {
+  if (!raw) return null
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed || trimmed.toLowerCase() === 'null') return null
+  try {
+    const u = new URL(trimmed)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+    if (u.username || u.password || u.pathname !== '/' || u.search || u.hash) return null
+    return u
+  } catch {
+    return null
+  }
+}
+
+function safeOriginString(raw: string): string | null {
+  return parseHttpOrigin(raw)?.origin ?? null
+}
+
+function hostHasPort(host: string): boolean {
+  return host.startsWith('[') ? host.includes(']:') : host.includes(':')
+}
+
+function applyForwardedPort(host: string | undefined, port: string | undefined, proto: string): string | undefined {
+  if (!host || !port || hostHasPort(host)) return host
+  const cleanPort = port.trim()
+  if (!/^\d+$/.test(cleanPort)) return host
+  if ((proto === 'https' && cleanPort === '443') || (proto === 'http' && cleanPort === '80')) return host
+  return `${host}:${cleanPort}`
+}
+
+function parseForwardedHeader(raw: string | undefined): { proto?: string; host?: string } {
+  const first = raw?.split(',')[0]
+  if (!first) return {}
+  let proto: string | undefined
+  let host: string | undefined
+  for (const part of first.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq <= 0) continue
+    const k = part.slice(0, eq).trim().toLowerCase()
+    const v = part.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1').trim()
+    if (!v) continue
+    if (k === 'proto') proto = v.toLowerCase()
+    else if (k === 'host') host = v
+  }
+  return { ...(proto ? { proto } : {}), ...(host ? { host } : {}) }
+}
+
+function extractForwardedOrigin(c: Context): { proto?: string; host?: string; port?: string } {
+  const std = parseForwardedHeader(c.req.header('forwarded'))
+  const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase() || std.proto
+  const host = c.req.header('x-forwarded-host')?.split(',')[0]?.trim() || std.host
+  const port = c.req.header('x-forwarded-port')?.split(',')[0]?.trim()
+  return {
+    ...(proto ? { proto } : {}),
+    ...(host ? { host } : {}),
+    ...(port ? { port } : {}),
+  }
+}
+
+export type CookieOriginConfig = Pick<DaemonConfig, 'devOrigins' | 'trustedOrigins'>
+
+/**
+ * Checks whether `Origin` matches the server's own HTTP origin, configured `devOrigins` / `trustedOrigins`,
+ * a loopback reverse proxy, or a private-network reverse proxy carrying browser-enforced `Sec-Fetch-Site: same-origin`.
+ *
+ * Prevents cross-port `SameSite` origins (e.g. `http://127.0.0.1:3000` -> `http://127.0.0.1:7420`, where browsers send
+ * `Sec-Fetch-Site: same-site`) and cross-site pages (`Sec-Fetch-Site: cross-site`) from reading or redeeming the
+ * `HttpOnly` `nuonuo_refresh` cookie.
+ */
+export function isTrustedCookieOrigin(c: Context, config?: CookieOriginConfig): boolean {
+  const rawOrigin = c.req.header('origin')?.trim()
+  const secFetchSite = c.req.header('sec-fetch-site')?.trim().toLowerCase()
+  if (!rawOrigin) {
+    return !secFetchSite || secFetchSite === 'same-origin' || secFetchSite === 'none'
+  }
+
+  const parsedOrigin = parseHttpOrigin(rawOrigin)
+  const normalizedOrigin = parsedOrigin?.origin ?? rawOrigin.replace(/\/+$/, '')
+  if (config?.devOrigins?.some(o => (safeOriginString(o) ?? o.replace(/\/+$/, '')) === normalizedOrigin)) return true
+  if (config?.trustedOrigins?.some(o => (safeOriginString(o) ?? o.replace(/\/+$/, '')) === normalizedOrigin)) return true
+  if (!parsedOrigin) return false
+
+  const directProto = c.req.url.startsWith('https://') ? 'https' : 'http'
+  const directHost = c.req.header('host')?.trim()
+  const directOrigin = directHost ? safeOriginString(`${directProto}://${directHost}`) : new URL(c.req.url).origin
+  if (directOrigin === parsedOrigin.origin) return true
+
+  const fwd = extractForwardedOrigin(c)
+  if (isSocketLoopback(c)) {
+    const proto = fwd.proto || directProto
+    const host = applyForwardedPort(fwd.host || directHost, fwd.port, proto)
+    if (host && safeOriginString(`${proto}://${host}`) === parsedOrigin.origin) return true
+  }
+
+  // LAN / Docker / Tailscale reverse proxy forwarding same-origin browser WebUI traffic:
+  // `Sec-Fetch-Site` is a W3C Forbidden Request Header that browsers set to `same-origin` ONLY when
+  // the document's (scheme, host, port) strictly equals the fetched URL's (scheme, host, port).
+  if (isPrivateNetworkSocket(c) && secFetchSite === 'same-origin') {
+    const originProto = parsedOrigin.protocol.slice(0, -1)
+    if (fwd.proto || fwd.host) {
+      const candidateProto = fwd.proto || originProto
+      if (candidateProto !== originProto) return false
+      if (fwd.host) {
+        const candidateHost = applyForwardedPort(fwd.host, fwd.port, candidateProto)!
+        if (safeOriginString(`${candidateProto}://${candidateHost}`) === parsedOrigin.origin) return true
+        if (!hostHasPort(fwd.host) && !fwd.port && fwd.host.toLowerCase() === parsedOrigin.hostname) return true
+        return false
+      }
+      // `X-Forwarded-Proto` matched without `X-Forwarded-Host` (proxy either kept `Host` or rewrote `Host` to upstream).
+      return true
+    }
+    if (directHost) {
+      const candidateHost = applyForwardedPort(directHost, fwd.port, originProto)!
+      if (safeOriginString(`${originProto}://${candidateHost}`) === parsedOrigin.origin) return true
+      if (!hostHasPort(directHost) && !fwd.port && directHost.toLowerCase() === parsedOrigin.hostname) return true
+    }
+    if (hasProxyHeaders(c)) return true
+  }
+
+  return false
+}
+
+/**
+ * Determines whether `nuonuo_refresh` cookie should carry the `Secure` attribute.
+ * Honors `X-Forwarded-Proto` / `Forwarded` from loopback or trusted private-network reverse proxies,
+ * falling back to the verified `Origin` scheme so HTTPS proxies set `Secure` while plain HTTP proxies do not.
+ */
+export function isSecureRequest(c: Context, config?: CookieOriginConfig): boolean {
+  if (c.req.url.startsWith('https://')) return true
+  const trusted = isTrustedCookieOrigin(c, config)
+  if (trusted) {
+    const parsedOrigin = parseHttpOrigin(c.req.header('origin'))
+    if (parsedOrigin) return parsedOrigin.protocol === 'https:'
+  }
+  if (isSocketLoopback(c) || (isPrivateNetworkSocket(c) && trusted)) {
+    const fwd = extractForwardedOrigin(c)
+    if (fwd.proto === 'https' || fwd.proto === 'http') return fwd.proto === 'https'
+  }
+  return false
 }
 
 /**
  * Bearer CORS for `/v1/*`:
- * - Same-origin (`--web`) and explicit `devOrigins` get credentialed CORS so `HttpOnly` refresh cookies work.
+ * - Same-origin (`--web`) and explicit `devOrigins` / `trustedOrigins` get credentialed CORS so `HttpOnly` refresh cookies work.
  * - All external origins (`app://nuonuo`, hosted Web UIs, third-party apps) get `Access-Control-Allow-Origin: *`
  *   WITHOUT `Access-Control-Allow-Credentials`, preventing cross-port localhost cookie exfiltration while keeping
  *   `Authorization: Bearer` + JSON `{ refreshToken }` open to all clients.
  */
-export function v1Cors(config?: Pick<DaemonConfig, 'devOrigins'>): MiddlewareHandler {
+export function v1Cors(config?: CookieOriginConfig): MiddlewareHandler {
   return async (c, next) => {
     const origin = c.req.header('origin')
     const credentialed = Boolean(origin && isTrustedCookieOrigin(c, config))

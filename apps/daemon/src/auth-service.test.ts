@@ -12,7 +12,18 @@ import { Hono } from 'hono'
 import { openStore } from '@nuonuo/db'
 import { describe, expect, it } from 'vitest'
 import { AuthError, AuthService, buildPairUri, FULL_ADMIN_SCOPES } from './auth-service'
-import { clientIp, isLoopbackSocket, isTrustedCookieOrigin, REFRESH_COOKIE, v1Cors, type AuthEnv } from './auth'
+import {
+  authenticateRequest,
+  clientIp,
+  isLoopbackSocket,
+  isPrivateNetworkAddress,
+  isSecureRequest,
+  isTrustedCookieOrigin,
+  LOCAL_ADMIN_HEADER,
+  REFRESH_COOKIE,
+  v1Cors,
+  type AuthEnv,
+} from './auth'
 import { mountAuthRoutes } from './auth-routes'
 import { PasskeyService, resolveWebAuthnContext } from './passkey'
 import { allowsResourceTicket, eventAllowedForScopes, requiredScopeFor } from './v1-rbac'
@@ -360,6 +371,282 @@ describe('CORS credential isolation & X-Forwarded-For anti-spoofing', () => {
       headers: { origin: 'https://app.example.com' },
     })
     expect((preflight.headers.get('access-control-allow-headers') ?? '').toLowerCase()).not.toContain('x-nuonuo-local-admin')
+  })
+
+  it('classifies private LAN / Docker / Tailscale / IPv6 addresses accurately without trusting public IPs', () => {
+    for (const priv of [
+      '127.0.0.1',
+      'localhost',
+      '10.0.0.11',
+      '172.16.0.1',
+      '172.31.255.254',
+      '192.168.1.1',
+      '100.64.0.1',
+      '100.127.255.254',
+      '::ffff:10.0.0.11',
+      '::1',
+      'fd12:3456:789a::1',
+      'fc00::1',
+      'fe80::1%en0',
+    ]) {
+      expect(isPrivateNetworkAddress(priv), `${priv} should be private`).toBe(true)
+    }
+
+    for (const pub of [
+      '8.8.8.8',
+      '1.1.1.1',
+      '203.0.113.50',
+      '172.15.255.255',
+      '172.32.0.1',
+      '100.63.255.255',
+      '100.128.0.1',
+      '192.169.1.1',
+      '2001:db8::1',
+      'fc::1',
+      '127.evil.example',
+    ]) {
+      expect(isPrivateNetworkAddress(pub), `${pub} should be public`).toBe(false)
+    }
+  })
+
+  it('supports LAN/Docker reverse-proxy HttpOnly cookie login & rotation with Sec-Fetch-Site: same-origin while keeping security redlines intact', async () => {
+    const store = openStore(':memory:')
+    try {
+      const auth = new AuthService(store)
+      await auth.setPassword('owner-lan-pass-123')
+      const passkeys = new PasskeyService(auth)
+      const config = {
+        home: '/tmp',
+        host: '0.0.0.0',
+        port: 7420,
+        web: true,
+        dev: false,
+        devOrigins: [] as string[],
+        trustedOrigins: ['https://public-cdn.example.com'],
+        sources: { host: 'flag', port: 'default', web: 'flag' } as const,
+      }
+      const localAdminKey = 'secret-local-cli-key'
+      const app = new Hono()
+      app.onError((err, c) => err instanceof AuthError ? c.json({ error: { code: err.code, message: err.message } }, err.status) : c.json({ error: { code: 'internal' } }, 500))
+      const v1 = new Hono<AuthEnv>()
+      v1.use('*', v1Cors(config))
+      v1.get('/whoami', c => {
+        const p = authenticateRequest(c, auth, localAdminKey)
+        return c.json({ isLocalAdmin: Boolean(p?.isLocalAdmin), ip: clientIp(c), loopback: isLoopbackSocket(c), secure: isSecureRequest(c, config) })
+      })
+      mountAuthRoutes(v1, { auth, passkeys, config, bus: { emit() {} } } as any, localAdminKey, () => 7420)
+      app.route('/v1', v1)
+
+      const lanProxySocket = { incoming: { socket: { remoteAddress: '::ffff:10.0.0.11' } } }
+      const dockerProxySocket = { incoming: { socket: { remoteAddress: '172.18.0.2' } } }
+      const publicProxySocket = { incoming: { socket: { remoteAddress: '203.0.113.50' } } }
+
+      // 1. LAN HTTPS reverse proxy (`10.0.0.11` -> `10.0.0.49:7420`): login sets Secure HttpOnly cookie & cookieSet: true.
+      const loginRes = await app.request('http://10.0.0.49:7420/v1/auth/password/login', {
+        method: 'POST',
+        headers: {
+          host: '10.0.0.49:7420',
+          origin: 'https://nuonuo.home.lan',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'nuonuo.home.lan',
+          'x-forwarded-for': '198.51.100.88',
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ password: 'owner-lan-pass-123', cookie: true }),
+      }, lanProxySocket)
+      expect(loginRes.status).toBe(200)
+      expect(loginRes.headers.get('access-control-allow-origin')).toBe('https://nuonuo.home.lan')
+      expect(loginRes.headers.get('access-control-allow-credentials')).toBe('true')
+      const setCookie1 = loginRes.headers.get('set-cookie') ?? ''
+      expect(setCookie1).toContain(`${REFRESH_COOKIE}=nnr_`)
+      expect(setCookie1).toContain('HttpOnly')
+      expect(setCookie1).toContain('SameSite=Strict')
+      expect(setCookie1).toContain('Secure')
+      const loginData = await loginRes.json() as { refreshToken: string; cookieSet: boolean; session: { id: string } }
+      expect(loginData.cookieSet).toBe(true)
+
+      // 1b. Security redline: LAN reverse proxy NEVER grants `x-nuonuo-local-admin` and NEVER trusts spoofed X-Forwarded-For in clientIp.
+      const redlineRes = await app.request('http://10.0.0.49:7420/v1/whoami', {
+        headers: {
+          [LOCAL_ADMIN_HEADER]: localAdminKey,
+          origin: 'https://nuonuo.home.lan',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'nuonuo.home.lan',
+          'x-forwarded-for': '1.2.3.4',
+          'sec-fetch-site': 'same-origin',
+        },
+      }, lanProxySocket)
+      expect(await redlineRes.json()).toEqual({
+        isLocalAdmin: false,
+        ip: '10.0.0.11',
+        loopback: false,
+        secure: true,
+      })
+
+      // 2. 13-minute proactive / F5 cookie refresh through LAN HTTPS reverse proxy rotates cleanly (`token_refreshed`).
+      const refreshRes = await app.request('http://10.0.0.49:7420/v1/auth/refresh', {
+        method: 'POST',
+        headers: {
+          host: '10.0.0.49:7420',
+          origin: 'https://nuonuo.home.lan',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'nuonuo.home.lan',
+          'sec-fetch-site': 'same-origin',
+          cookie: `${REFRESH_COOKIE}=${loginData.refreshToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ cookie: true }),
+      }, lanProxySocket)
+      expect(refreshRes.status).toBe(200)
+      const refreshData = await refreshRes.json() as { refreshToken: string; cookieSet: boolean }
+      expect(refreshData.cookieSet).toBe(true)
+      expect(refreshData.refreshToken).not.toBe(loginData.refreshToken)
+      expect(refreshRes.headers.get('set-cookie') ?? '').toContain('Secure')
+      expect(auth.listAudit().some(a => a.event === 'token_refreshed' && a.sessionId === loginData.session.id)).toBe(true)
+
+      // 3. Minimal HTTP LAN/Docker proxy (keeps Host, omits X-Forwarded-Proto): trusted, sets cookie WITHOUT `Secure` flag.
+      const minimalHttpRes = await app.request('http://172.18.0.3:7420/v1/auth/refresh', {
+        method: 'POST',
+        headers: {
+          host: 'nuonuo.local:8080',
+          origin: 'http://nuonuo.local:8080',
+          'sec-fetch-site': 'same-origin',
+          cookie: `${REFRESH_COOKIE}=${refreshData.refreshToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ cookie: true }),
+      }, dockerProxySocket)
+      expect(minimalHttpRes.status).toBe(200)
+      const minimalHttpCookie = minimalHttpRes.headers.get('set-cookie') ?? ''
+      expect(minimalHttpCookie).toContain(`${REFRESH_COOKIE}=nnr_`)
+      expect(minimalHttpCookie).not.toContain('Secure')
+      const afterHttp = await minimalHttpRes.json() as { refreshToken: string; cookieSet: boolean }
+      expect(afterHttp.cookieSet).toBe(true)
+
+      // 4. Cross-port `same-site` and cross-site `cross-site` requests MUST still be rejected with 403 `origin_mismatch`.
+      const crossPortLan = await app.request('http://10.0.0.49:7420/v1/auth/refresh', {
+        method: 'POST',
+        headers: {
+          host: '10.0.0.49:7420',
+          origin: 'http://10.0.0.49:3000',
+          'sec-fetch-site': 'same-site',
+          cookie: `${REFRESH_COOKIE}=${afterHttp.refreshToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ cookie: true }),
+      }, lanProxySocket)
+      expect(crossPortLan.status).toBe(403)
+      expect((await crossPortLan.json() as any).error.code).toBe('origin_mismatch')
+      expect(crossPortLan.headers.get('access-control-allow-credentials')).toBeNull()
+
+      const crossSiteProxy = await app.request('http://10.0.0.49:7420/v1/auth/refresh', {
+        method: 'POST',
+        headers: {
+          host: '10.0.0.49:7420',
+          origin: 'https://evil.example',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'nuonuo.home.lan',
+          'sec-fetch-site': 'cross-site',
+          cookie: `${REFRESH_COOKIE}=${afterHttp.refreshToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ cookie: true }),
+      }, lanProxySocket)
+      expect(crossSiteProxy.status).toBe(403)
+      expect(crossSiteProxy.headers.get('access-control-allow-credentials')).toBeNull()
+
+      // 5. Untrusted public IP proxy returns `cookieSet: false` (no Set-Cookie) on login so frontend falls back cleanly;
+      //    explicitly configured `NUONUO_TRUSTED_ORIGINS` (`https://public-cdn.example.com`) succeeds with `Secure` cookie.
+      const untrustedPubLogin = await app.request('http://10.0.0.49:7420/v1/auth/password/login', {
+        method: 'POST',
+        headers: {
+          host: '10.0.0.49:7420',
+          origin: 'https://unlisted-public.example.com',
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ password: 'owner-lan-pass-123', cookie: true }),
+      }, publicProxySocket)
+      expect(untrustedPubLogin.status).toBe(200)
+      expect(untrustedPubLogin.headers.get('set-cookie')).toBeNull()
+      expect((await untrustedPubLogin.json() as any).cookieSet).toBe(false)
+
+      const trustedPubRefresh = await app.request('http://10.0.0.49:7420/v1/auth/refresh', {
+        method: 'POST',
+        headers: {
+          host: '10.0.0.49:7420',
+          origin: 'https://public-cdn.example.com',
+          cookie: `${REFRESH_COOKIE}=${afterHttp.refreshToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ cookie: true }),
+      }, publicProxySocket)
+      expect(trustedPubRefresh.status).toBe(200)
+      expect(trustedPubRefresh.headers.get('access-control-allow-credentials')).toBe('true')
+      expect(trustedPubRefresh.headers.get('set-cookie') ?? '').toContain('Secure')
+      const afterPub = await trustedPubRefresh.json() as { refreshToken: string }
+
+      // 5b. Multi-layer HTTPS proxy (`NUONUO_TRUSTED_ORIGINS` outer HTTPS -> inner Docker/LAN HTTP proxy setting `X-Forwarded-Proto: http`)
+      //     MUST still preserve `Secure` on the cookie based on the verified `https://` Origin (F-02 regression).
+      const multiLayerHttpsRes = await app.request('http://172.18.0.3:7420/v1/auth/refresh', {
+        method: 'POST',
+        headers: {
+          host: '172.18.0.3:7420',
+          origin: 'https://public-cdn.example.com',
+          'x-forwarded-proto': 'http',
+          cookie: `${REFRESH_COOKIE}=${afterPub.refreshToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ cookie: true }),
+      }, dockerProxySocket)
+      expect(multiLayerHttpsRes.status).toBe(200)
+      expect(multiLayerHttpsRes.headers.get('set-cookie') ?? '').toContain('Secure')
+      const afterMultiLayer = await multiLayerHttpsRes.json() as { refreshToken: string }
+
+      // 5c. Stripped `Origin` header with browser `Sec-Fetch-Site: same-site` or `cross-site` MUST fail closed with 403 (F-04 regression).
+      for (const badSite of ['same-site', 'cross-site'] as const) {
+        const strippedOriginRes = await app.request('http://10.0.0.49:7420/v1/auth/refresh', {
+          method: 'POST',
+          headers: {
+            host: '10.0.0.49:7420',
+            'sec-fetch-site': badSite,
+            cookie: `${REFRESH_COOKIE}=${afterMultiLayer.refreshToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ cookie: true }),
+        }, lanProxySocket)
+        expect(strippedOriginRes.status).toBe(403)
+        expect((await strippedOriginRes.json() as any).error.code).toBe('origin_mismatch')
+      }
+
+      // 6. Distinguish `missing_refresh` (no token delivered) vs `invalid_refresh` (bad token).
+      const missingRes = await app.request('http://10.0.0.49:7420/v1/auth/refresh', {
+        method: 'POST',
+        headers: {
+          host: '10.0.0.49:7420',
+          origin: 'http://10.0.0.49:7420',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ cookie: true }),
+      }, lanProxySocket)
+      expect(missingRes.status).toBe(401)
+      expect((await missingRes.json() as any).error.code).toBe('missing_refresh')
+
+      const invalidRes = await app.request('http://10.0.0.49:7420/v1/auth/refresh', {
+        method: 'POST',
+        headers: {
+          host: '10.0.0.49:7420',
+          origin: 'http://10.0.0.49:7420',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ refreshToken: 'nnr_nonexistent_token' }),
+      }, lanProxySocket)
+      expect(invalidRes.status).toBe(401)
+      expect((await invalidRes.json() as any).error.code).toBe('invalid_refresh')
+    } finally {
+      store.close()
+    }
   })
 
   it('clears pairing lockout when an operator mints a fresh pairing code and rate-limits current-password checks', async () => {

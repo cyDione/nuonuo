@@ -2,7 +2,7 @@ import { mkdtempSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { connectHost, isLoopback, loadEnvFile, networkUrls, readSavedConfig, resolveConfig, writeSavedConfig } from './config'
+import { connectHost, isLoopback, loadEnvFile, networkUrls, parseTrustedOrigins, readSavedConfig, resolveConfig, writeSavedConfig } from './config'
 
 describe('loadEnvFile', () => {
   it('reads KEY=value lines without overriding the environment, and keeps the file private', () => {
@@ -24,6 +24,7 @@ describe('resolveConfig', () => {
     delete process.env.NUONUO_HOST
     delete process.env.NUONUO_PORT
     delete process.env.NUONUO_WEB
+    delete process.env.NUONUO_TRUSTED_ORIGINS
     return home
   }
 
@@ -66,5 +67,23 @@ describe('resolveConfig', () => {
     expect(connectHost('0.0.0.0')).toBe('127.0.0.1')
     expect(connectHost('::1')).toBe('[::1]')
     expect(isLoopback('127.0.0.1') && !isLoopback('0.0.0.0')).toBe(true)
+  })
+
+  it('parses NUONUO_TRUSTED_ORIGINS into deduplicated canonical http(s) origins', () => {
+    withHome()
+    expect(resolveConfig().trustedOrigins).toEqual([])
+
+    process.env.NUONUO_TRUSTED_ORIGINS = ' https://Nuonuo.Example.com:443/ , https://ai.home.lan:8443/sub , http://10.0.0.11:8080/ , *, null, app://nuonuo, not a url, https://nuonuo.example.com '
+    expect(parseTrustedOrigins(process.env.NUONUO_TRUSTED_ORIGINS)).toEqual([
+      'https://nuonuo.example.com',
+      'https://ai.home.lan:8443',
+      'http://10.0.0.11:8080',
+    ])
+    expect(resolveConfig().trustedOrigins).toEqual([
+      'https://nuonuo.example.com',
+      'https://ai.home.lan:8443',
+      'http://10.0.0.11:8080',
+    ])
+    delete process.env.NUONUO_TRUSTED_ORIGINS
   })
 })

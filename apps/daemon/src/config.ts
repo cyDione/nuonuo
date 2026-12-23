@@ -28,6 +28,8 @@ export interface DaemonConfig {
   dev: boolean
   /** Extra origins allowed in dev mode (Vite dev server). */
   devOrigins: string[]
+  /** Extra origins explicitly trusted for credentialed WebUI cookies (via `NUONUO_TRUSTED_ORIGINS`). */
+  trustedOrigins?: string[]
 }
 
 /** What settings (or `nuonuo config`) saves in `<home>/config.json`; applied on the next start. */
@@ -86,6 +88,25 @@ function parseEnvBool(raw: string | undefined): boolean | undefined {
   return undefined
 }
 
+/** Parses comma-separated `NUONUO_TRUSTED_ORIGINS` into normalized `http(s)://host[:port]` origins. */
+export function parseTrustedOrigins(raw: string | undefined): string[] {
+  if (!raw) return []
+  const out: string[] = []
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim().replace(/\/+$/, '')
+    if (!trimmed || trimmed === '*' || trimmed.toLowerCase() === 'null') continue
+    try {
+      const u = new URL(trimmed)
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin !== 'null') {
+        if (!out.includes(u.origin)) out.push(u.origin)
+      }
+    } catch {
+      // Ignore malformed entries rather than failing daemon startup.
+    }
+  }
+  return out
+}
+
 export function resolveConfig(opts: { port?: number; host?: string; web?: boolean; dev?: boolean } = {}): DaemonConfig {
   const home = homeDir()
   const saved = readSavedConfig(home)
@@ -111,6 +132,7 @@ export function resolveConfig(opts: { port?: number; host?: string; web?: boolea
     sources: { host: hostSource, port: portSource, web: webSource },
     dev,
     devOrigins: dev ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : [],
+    trustedOrigins: parseTrustedOrigins(process.env.NUONUO_TRUSTED_ORIGINS),
   }
 }
 
