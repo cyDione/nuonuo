@@ -175,3 +175,40 @@ Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello
 ### Status
 
 [OK] **Completed**
+
+
+## Session 7: 记忆自动验证与纠错 v1
+<!-- trellis-session: v=2 fp=e306dc7d9e335b0c -->
+
+**Date**: 2026-12-23
+**Task**: 记忆自动验证与纠错 v1
+**Package**: core
+**Branch**: `feat/memory-auto-verification`
+
+### Summary
+
+完成记忆自动验证与纠错 v1（AC-01~AC-06）：新增向后兼容的 pending_reason 与 evidence 迁移，在主聊后台实现观察中条目的两批次独立印证晋升与过时已生效事实安全替代，隔离外部/气话/历史未知来源，并在 Daemon 与 Web MemorySheet 落地折叠分组、草稿保留及 409 版本冲突保护。
+
+### Main Changes
+
+- packages/db: 新增 migration 15（pending_reason 与 evidence 列），将旧库已有 pending 保守归为 unknown，补齐隔离临时库升级与回退兼容单测
+- packages/core: 扩展 Memory 与 Distiller 支持观察中静默隔离、贝叶斯对数几率合并与跨批次独立证据校验、已生效同类同范围安全纠错、单次例外跳过与墓碑防复活
+- apps/daemon & apps/web: /v1/memories 返回 pendingGroup 与版本冲突 409 保护，移除右侧栏常驻待确认区块，升级 MemorySheet 默认折叠观察中/仅你可确认分组与 Markdown 草稿冲突合并，同步更新 docs 与 .trellis/spec
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `68d068b` | feat(db): add backward-compatible pending reason and batch evidence columns to memories |
+| `cc013ad` | feat(core): add silent memory observation, two-batch corroboration and safe auto-correction |
+| `5c00ddf` | feat(daemon,web): add memory pending groups, 409 conflict guards and folded memory sheet UI |
+
+### Testing
+
+- [OK] pnpm check（11 个工作区 typecheck + 64 套 Vitest 单元测试 + web/daemon 生产构建全部通过）
+- [OK] pnpm eval（15 passed | 3 skipped 零 token 离线回归检查通过）
+- [OK] Kettu 浏览器隔离临时库实测侧栏纯净态、空态、折叠分组展开/记住/忽略、503 失败保留重试、Markdown 409 冲突保留草稿及中英双语切换
+
+### Status
+
+[OK] **Completed**
