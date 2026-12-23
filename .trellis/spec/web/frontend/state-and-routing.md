@@ -4,13 +4,13 @@
 
 | 状态类型 | 标准方案 | 真实示例 |
 | --- | --- | --- |
-| **服务端异步状态** | **TanStack Query v5**（`@tanstack/react-query`） | `['health', ...]`, `['conversations']`, `['messages', id]`, `['main-conversation']`, `['tickets']`, `['ticket', id]`, `['persona']`, `['catalog']`, `['providers']`, `['roles']`, `['models', providerId, role]`, `['notify']`, `['feed']`, `['goals']`, `['ideas']`, `['artifacts']`, `['browsers']` |
+| **服务端异步状态** | **TanStack Query v5**（`@tanstack/react-query`） | `['health', ...]`, `['conversations']`, `['messages', id]`, `['main-conversation']`, `['tickets']`, `['ticket', id]`, `['persona']`, `['memories']`, `['memories', 'markdown']`, `['catalog']`, `['providers']`, `['roles']`, `['models', providerId, role]`, `['notify']`, `['feed']`, `['goals']`, `['ideas']`, `['artifacts']`, `['browsers']` |
 | **全局/瞬态客户端状态** | 模块级变量 + 订阅 Set + React 19 **`useSyncExternalStore`** | `useConnection` (`connection.ts`), `useLive` / `useActivityOpen` / `useOpenTask` (`live.ts`), `usePrefs` (`prefs.ts`), `usePanes` (`shell.tsx`), `usePaneTab` (`RightPane.tsx`) |
 | **组件局部交互状态** | React `useState` / `useReducer` / `useRef` | 表单草稿、浮层开关、选中态 |
 
 **缓存更新模式**：
 - **每个不同返回结构的后端端点必须使用互不冲突的 `queryKey`**：例如权限访问控制 `GET /v1/settings/access` 使用 `['access']`（对齐服务端 `settings.updated` 事件 key），而服务端网络配置 `GET /v1/system/access` 必须使用 `['system-access']`，严禁两个不同结构的端点共用同一 `queryKey` 导致切页时命中异构缓存引发运行时崩溃。
-- 变更操作（Mutation）优先使用 `qc.setQueryData` 做乐观更新 + `onSettled`/`onSuccess` 触发 `qc.invalidateQueries`。
+- 变更操作（Mutation）优先使用 `qc.setQueryData` 做乐观更新 + `onSettled`/`onSuccess` 触发 `qc.invalidateQueries`；对可能与后台旁路并发冲突的长文本编辑（如 `MemorySheet` `PUT /v1/memories/markdown`），在进入编辑态时快照 `baseVersion`（参见 `memory-state.ts` `syncServerMarkdown`），禁止后台刷新重置用户正在输入的 `draft`，并在收到 `409` 时保留草稿提示核对。
 - 全局 `QueryClient`（`main.tsx`）禁用 `refetchOnWindowFocus`，并在 `401` 时跳过重试（交由 `authedFetch` 刷新认证）。
 - 聊天兜底轮询严格通过 `pendingReplyPollInterval()`（`live.ts`）控制：空闲时返回 `false`（零轮询），仅在等待助手回复的 120s 窗口内开启（在线 3.5s / 离线 1.5s）。
 

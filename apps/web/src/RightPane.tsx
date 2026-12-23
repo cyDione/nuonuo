@@ -8,7 +8,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Ban, Brain, CalendarDays, CheckCircle2, ChevronDown, ChevronRight, Cloud, CreditCard, FileText, Folder, GitBranch, Globe, Image, ListChecks, Loader2, Lock, Mail, Pencil, Plus, ScrollText, Send, ShieldCheck, SquareTerminal, Trash2, Upload, Users, X, XCircle } from 'lucide-react'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { api, type AccessSettings, type AppLevel, type AuditEntry, type ExecutionSettings, type InstructionsState, type Level, type LocalApp, type Persona, type ReviewSettings, type Routine, type SourceInfo, type Ticket } from './api'
+import { api, type AccessSettings, type AppLevel, type AuditEntry, type ExecutionSettings, type InstructionsState, type Level, type LocalApp, type MemoriesResponse, type Persona, type ReviewSettings, type Routine, type SourceInfo, type Ticket } from './api'
 import { BrowserWatch } from './watch'
 import { SkillsSection } from './skills'
 import { MoodSection } from './mood'
@@ -323,22 +323,17 @@ function ActivityTab() {
 
 // ── 它是谁 ──────────────────────────────────────────────────────────────────
 
-interface MemoryRow { id: string; kind: string; text: string; status: 'active' | 'pending' }
-interface Memories { memories: MemoryRow[]; kinds: { id: string; label: string }[] }
 /** How many parts the 灵魂 document has: its ## sections, or 1 for a document without headings. */
 const soulParts = (body: string) => body.trim() ? Math.max(1, (body.match(/^#{1,3}\s/gm) ?? []).length) : 0
 
 function WhoTab() {
-  const qc = useQueryClient()
   const raw = useQuery({ queryKey: ['persona'], queryFn: () => api.get<{ persona: Persona }>('/persona') }).data?.persona
   const instructions = useQuery({ queryKey: ['instructions'], queryFn: () => api.get<InstructionsState>('/instructions') }).data
-  const memories = useQuery({ queryKey: ['memories'], queryFn: () => api.get<Memories>('/memories') }).data
+  const memories = useQuery({ queryKey: ['memories'], queryFn: () => api.get<MemoriesResponse>('/memories') }).data
   const [modal, setModal] = useState<'soul' | 'memory' | null>(null)
   // A new pair of colours each time 它是谁 opens (Figma section 24).
   const [hues] = useState(() => pickHues())
-  const decide = useMutation({ mutationFn: (v: { id: string; action: 'confirm' | 'reject' }) => api.patch(`/memories/${v.id}`, { action: v.action }), onSuccess: () => qc.invalidateQueries({ queryKey: ['memories'] }) })
   const active = memories?.memories.filter(m => m.status === 'active') ?? []
-  const pending = memories?.memories.filter(m => m.status === 'pending') ?? []
   const soul = instructions?.current
   const parts = soulParts(soul?.body ?? '')
   return <div className="space-y-5">
@@ -351,14 +346,6 @@ function WhoTab() {
     </section>
     <MoodSection Head={Head} />
     <SkillsSection Head={Head} LinkBtn={LinkBtn} />
-    {pending.length > 0 && <section className="rounded-2xl bg-sunken px-3.5 py-3">
-      <Head title={tx('新学到的，等你确认')} count={pending.length} />
-      <div className="space-y-2.5">{pending.slice(0, 5).map(m => <div key={m.id} className="flex items-start gap-3 text-sm">
-        <span className="min-w-0 flex-1">{m.text}</span>
-        <button onClick={() => decide.mutate({ id: m.id, action: 'confirm' })} disabled={decide.isPending} className="shrink-0 text-xs font-medium text-accent">{tx('记住')}</button>
-        <button onClick={() => decide.mutate({ id: m.id, action: 'reject' })} disabled={decide.isPending} className="shrink-0 text-xs text-muted hover:text-fg">{tx('不要')}</button>
-      </div>)}</div>
-    </section>}
     {modal === 'soul' && <Suspense fallback={null}><SoulSheet hues={hues.soul} onClose={() => setModal(null)} /></Suspense>}
     {modal === 'memory' && <Suspense fallback={null}><MemorySheet hues={hues.memory} count={active.length} onClose={() => setModal(null)} /></Suspense>}
   </div>

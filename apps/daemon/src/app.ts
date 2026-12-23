@@ -17,7 +17,7 @@ import { Conversations, type Message } from './conversations'
 import { EventHub, type SseOutgoingFrame } from './events'
 import { buildTicketTimeline, extractRouterActionRuns } from './activity-runs'
 import { dispositionText, reportsOf, ticketView, transcript } from './views'
-import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice } from '@nuonuo/core'
+import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, pendingGroupOf, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice } from '@nuonuo/core'
 import { kvGet, kvSet, newId, schema } from '@nuonuo/db'
 import { findBrowser } from '@nuonuo/agent-runtime'
 import { BRIDGE_JS, ComputerError, fireRoutine, WINDOW_HEADERS, type BrowserInfo } from '@nuonuo/sources'
@@ -150,7 +150,13 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     await next()
   })
 
-  const guard = <T>(fn: () => T): T => { try { return fn() } catch (error) { throw error instanceof HttpError || error instanceof AuthError ? error : new HttpError(400, 'invalid', (error as Error).message) } }
+  const guard = <T>(fn: () => T): T => {
+    try { return fn() } catch (error) {
+      throw error instanceof HttpError || error instanceof AuthError || error instanceof DomainError
+        ? error
+        : new HttpError(400, 'invalid', (error as Error).message)
+    }
+  }
 
   const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
 
@@ -1019,29 +1025,55 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   })
 
   // Memory
+  const VALID_MEMORY_STATUSES = new Set<MemoryStatus>(['active', 'pending', 'superseded', 'expired', 'rejected', 'deleted'])
   api.get('/memories', c => {
-    const status = (c.req.query('status') ?? 'active,pending').split(',') as MemoryStatus[]
+    const rawStatus = (c.req.query('status') ?? 'active,pending').split(',').map(s => s.trim()).filter(Boolean)
+    const status = rawStatus.filter((s): s is MemoryStatus => VALID_MEMORY_STATUSES.has(s as MemoryStatus))
+    if (!status.length) throw new HttpError(400, 'invalid', '无效的记忆状态过滤条件')
     const rows = rt.memory.list({ status })
     const scopes = [...new Set(rows.map(r => r.scope).filter(Boolean))] as string[]
-    return c.json({ memories: rows.map(({ embedding: _e, ...m }) => m), scopes: Object.fromEntries(scopes.map(s => [s, rt.memory.scopeName(s)])),
-      kinds: MEMORY_KINDS.map(id => ({ id, label: KIND_LABEL[id] })) })
+    return c.json({
+      memories: rows.map(({ embedding: _e, ...m }) => ({ ...m, pendingGroup: pendingGroupOf(m) })),
+      scopes: Object.fromEntries(scopes.map(s => [s, rt.memory.scopeName(s)])),
+      kinds: MEMORY_KINDS.map(id => ({ id, label: KIND_LABEL[id] })),
+      version: rt.memory.markdownVersion(),
+    })
   })
   api.post('/memories', async c => {
     const input = await body(c, z.object({ kind: z.enum(MEMORY_KINDS), text: z.string().trim().min(2).max(500), scope: z.string().trim().max(200).optional(), ttlDays: z.number().int().min(1).max(365).optional() }))
     return c.json(guard(() => rt.memory.add({ ...input, trust: 'user', createdBy: 'owner' })), 201)
   })
   api.patch('/memories/:id', async c => {
-    const { action, text } = await body(c, z.object({ action: z.enum(['confirm', 'reject', 'edit']), text: z.string().trim().min(2).max(500).optional() }))
-    guard(() => action === 'confirm' ? rt.memory.confirm(c.req.param('id'), text) : action === 'reject' ? rt.memory.reject(c.req.param('id')) : rt.memory.edit(c.req.param('id'), text ?? ''))
-    return c.json({ memory: rt.memory.get(c.req.param('id')) })
+    const { action, text, expectedUpdatedAt } = await body(c, z.object({
+      action: z.enum(['confirm', 'reject', 'edit']),
+      text: z.string().trim().min(2).max(500).optional(),
+      expectedUpdatedAt: z.number().int().optional(),
+    }))
+    const id = c.req.param('id')
+    const opts = expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : undefined
+    guard(() =>
+      action === 'confirm'
+        ? rt.memory.confirm(id, text, opts)
+        : action === 'reject'
+          ? rt.memory.reject(id, opts)
+          : rt.memory.edit(id, text ?? '', opts),
+    )
+    const updated = rt.memory.get(id)
+    return c.json({
+      memory: updated ? (({ embedding: _e, ...m }) => ({ ...m, pendingGroup: pendingGroupOf(m) }))(updated) : null,
+    })
   })
   api.delete('/memories/:id', c => { rt.memory.remove(c.req.param('id')); return c.body(null, 204) })
   // The active entries as one Markdown document (## 关于你 / ## 项目 · 名字 / ## 近期 / ## 经验, one line each); saving it
-  // forgets the lines that were removed and remembers the new ones.
-  api.get('/memories/markdown', c => c.json({ markdown: rt.memory.markdown() }))
+  // forgets the lines that were removed and remembers the new ones. Optional `version` returns 409 on concurrent drift.
+  api.get('/memories/markdown', c => c.json({ markdown: rt.memory.markdown(), version: rt.memory.markdownVersion() }))
   api.put('/memories/markdown', async c => {
-    const { markdown } = await body(c, z.object({ markdown: z.string().max(200_000) }))
-    return c.json(guard(() => rt.memory.applyMarkdown(markdown, 'owner')))
+    const { markdown, version } = await body(c, z.object({
+      markdown: z.string().max(200_000),
+      version: z.string().trim().min(1).max(64).optional(),
+    }))
+    const res = guard(() => rt.memory.applyMarkdown(markdown, 'owner', version !== undefined ? { expectedVersion: version } : undefined))
+    return c.json({ ...res, version: rt.memory.markdownVersion() })
   })
   // 从别的 AI 带过来: paste what another assistant remembers, tick the lines to keep, import them as the owner's.
   api.post('/memories/import/preview', async c => {
@@ -1096,11 +1128,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     c.header('content-disposition', `attachment; filename="nuonuo-${day}.json"`)
     return c.json(data)
   })
-  api.delete('/memories', c => {
-    const all = rt.memory.list({ status: ['active', 'pending'] })
-    for (const m of all) rt.memory.remove(m.id)
-    return c.json({ removed: all.length })
-  })
+  api.delete('/memories', c => c.json({ removed: rt.memory.clear() }))
   api.delete('/conversations', c => {
     const keep = [rt.engine.mainConversation(), rt.watchdog.conversation()]
     for (const id of sideChats(rt.store, keep)) for (const t of rt.engine.tickets({ threadId: rt.engine.threadOf(id), open: true })) rt.engine.stopTask(t.id, 'person', '聊天记录已清除')

@@ -342,6 +342,108 @@ describe('Muse features (backend)', () => {
     expect(done).toEqual({ added: 2, existing: 0, skipped: 0 })
   })
 
+  it('serves memory pendingGroup classifications, enforces RBAC, rejects stale confirm/reject/edit/markdown conflicts with 409, and clears atomically', async () => {
+    // 1) Seed active, observing, external, heated, and legacy unknown rows
+    const act = rt.memory.add({ kind: 'profile', text: '住在上海', trust: 'user', createdBy: 'owner' }) as { id: string }
+    const obs = rt.memory.add({ kind: 'profile', text: '周报先看结论', trust: 'user', confidence: 0.7, createdBy: 'distiller' }) as { id: string }
+    const ext = rt.memory.add({ kind: 'profile', text: '希望每晚收到进度邮件', trust: 'external', confidence: 0.95, createdBy: 'tkt_mail' }) as { id: string }
+    const hot = rt.memory.add({ kind: 'profile', text: '以后再也不开会了', trust: 'user', confidence: 0.9, heated: true, createdBy: 'distiller' }) as { id: string }
+    rt.store.db.insert(schema.memories).values({
+      id: 'mem_legacy_pnd',
+      kind: 'profile',
+      scope: null,
+      text: '升级前的旧待确认项',
+      status: 'pending',
+      trust: 'user',
+      confidence: 0.65,
+      pendingReason: 'unknown',
+      evidence: [],
+      sourceRefs: [],
+      supersedes: [],
+      createdBy: 'distiller',
+      validFrom: 10,
+      createdAt: 10,
+      updatedAt: 10,
+    }).run()
+
+    // 2) RBAC: chat-only device gets 403; tasks:read device can read but cannot mutate; tasks:write can mutate
+    const chatOnly = rt.auth.issueDeviceSession({ name: 'Watch', kind: 'watch' }, ['chat'], {}, 'test')
+    const readOnly = rt.auth.issueDeviceSession({ name: 'Reader', kind: 'phone' }, ['tasks:read'], {}, 'test')
+    expect((await app.request(`${base}/v1/memories`, { headers: { authorization: `Bearer ${chatOnly.accessToken}` } })).status).toBe(403)
+    const readRes = await app.request(`${base}/v1/memories`, { headers: { authorization: `Bearer ${readOnly.accessToken}` } })
+    expect(readRes.status).toBe(200)
+    expect((await app.request(`${base}/v1/memories/${obs.id}`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${readOnly.accessToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'confirm' }),
+    })).status).toBe(403)
+
+    const listed = await readRes.json() as any
+    const byId = Object.fromEntries(listed.memories.map((m: any) => [m.id, m]))
+    expect(byId[act.id].pendingGroup).toBeNull()
+    expect(byId[obs.id].pendingGroup).toBe('observing')
+    expect(byId[ext.id].pendingGroup).toBe('review_only')
+    expect(byId[hot.id].pendingGroup).toBe('review_only')
+    expect(byId.mem_legacy_pnd.pendingGroup).toBe('review_only')
+
+    // 3) Confirming obs succeeds once (also via X-HTTP-Method-Override: PATCH); stale repeat confirm/reject returns 409
+    const confirmRes = await call(`/v1/memories/${obs.id}`, {
+      method: 'POST',
+      headers: { 'x-http-method-override': 'PATCH' },
+      body: JSON.stringify({ action: 'confirm' }),
+    })
+    expect(confirmRes.status).toBe(200)
+    expect((await confirmRes.json() as any).memory).toMatchObject({ id: obs.id, status: 'active', pendingGroup: null })
+
+    const staleConfirm = await call(`/v1/memories/${obs.id}`, json('PATCH', { action: 'confirm' }))
+    expect(staleConfirm.status).toBe(409)
+    expect(((await staleConfirm.json()) as any).error.code).toBe('conflict')
+
+    const staleReject = await call(`/v1/memories/${obs.id}`, json('PATCH', { action: 'reject' }))
+    expect(staleReject.status).toBe(409)
+
+    // Rejecting external row succeeds; editing an already-rejected row returns 409; missing row returns 404
+    expect((await call(`/v1/memories/${ext.id}`, json('PATCH', { action: 'reject' }))).status).toBe(200)
+    expect((await call(`/v1/memories/${ext.id}`, json('PATCH', { action: 'edit', text: '试图编辑已忽略记录' }))).status).toBe(409)
+    expect((await call('/v1/memories/mem_nonexistent', json('PATCH', { action: 'confirm' }))).status).toBe(404)
+
+    // 4) Markdown versioned PUT returns 409 when active memories changed concurrently, while legacy PUT (no version) stays compatible
+    const mdSnap = await (await call('/v1/memories/markdown')).json() as { markdown: string; version: string }
+    expect(mdSnap.version).toBeTruthy()
+    expect(mdSnap.markdown).toContain('- 周报先看结论')
+    expect(mdSnap.markdown).not.toContain('升级前的旧待确认项')
+
+    // Simulate background promotion changing active snapshot
+    rt.memory.add({ kind: 'profile', text: '后台刚生效的偏好', trust: 'user', createdBy: 'distiller' })
+    const conflictPut = await call('/v1/memories/markdown', json('PUT', {
+      markdown: `${mdSnap.markdown.trimEnd()}\n- 用户草稿新增的一行\n`,
+      version: mdSnap.version,
+    }))
+    expect(conflictPut.status).toBe(409)
+    expect(((await conflictPut.json()) as any).error.code).toBe('conflict')
+    // Background preference was preserved!
+    const freshSnap = await (await call('/v1/memories/markdown')).json() as { markdown: string; version: string }
+    expect(freshSnap.markdown).toContain('- 后台刚生效的偏好')
+
+    // Saving with refreshed version succeeds
+    const okPut = await call('/v1/memories/markdown', json('PUT', {
+      markdown: `${freshSnap.markdown.trimEnd()}\n- 用户核对后新增的一行\n`,
+      version: freshSnap.version,
+    }))
+    expect(okPut.status).toBe(200)
+
+    // Legacy client omitting `version` continues to work
+    const legacyPut = await call('/v1/memories/markdown', json('PUT', {
+      markdown: '## 关于你\n- 住在上海\n- 旧客户端兼容保存\n',
+    }))
+    expect(legacyPut.status).toBe(200)
+
+    // 5) Bulk clear deletes all active and pending entries
+    const cleared = await (await call('/v1/memories', { method: 'DELETE' })).json() as { removed: number }
+    expect(cleared.removed).toBeGreaterThanOrEqual(4)
+    expect(((await (await call('/v1/memories')).json()) as any).memories).toEqual([])
+  })
+
   it('has mood on by default, records stopping a task as a faint mood signal, and stays quiet when switched off', async () => {
     const before = ((await (await call('/v1/mood')).json()) as any).mood
     expect(before.enabled).toBe(true)

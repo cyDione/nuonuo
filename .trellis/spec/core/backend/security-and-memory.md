@@ -73,11 +73,73 @@ const jobRes = await this.runtime.jobs.run({ sessionId, command: wrapped.command
    - 使用按实例隔离的 `WeakMap<Engine, RouterContext>`（`routerContextOf(engine)`），严禁模块级全局共享状态。
    - Router 每次 `formatInbox` 重算 `trust`：仅当本批次含请求触发且**每一条**都满足 `engine.isOwnerChat(id)`（主人 WebChat/Cron 或白名单聊天渠道，绝不含 GitHub/邮件，也不含纯汇报/审批批次）时才为 `'user'`。
    - Worker 仅当 `mandate.strength === 'explicit'`、全部源触发为主人且会话未被污染（`!engine.tainted(sessionId)`）时才为 `'system'`；一旦收到任何非主人触发，该 Worker 会话永久标记 `tainted`；静默主动任务固定 `'external'`。
-2. **`active` vs `pending` 写入门禁（`memory.ts`）**：
-   - 仅当 `trust !== 'external' && !heated && confidence >= WRITE_AT (0.8)` 才直接写 `'active'`；否则进入 `'pending'` 待审；`< REVIEW_AT (0.5)` 直接 `'dropped'`。
-   - `SECRET` 正则直接拒收任何 API Key / Token / 私钥。
-   - **高情绪吐槽门禁（`isHeatedText` + mood 插件 `heated` 回调）**：主人气话/吐槽强制进 `'pending'`，防止情绪宣泄污染长期记忆（验证见 `memory.test.ts`）。
-3. **分级召回与零热路径向量调用**：
+2. **`active` vs `pending`（`observing` / `review_only`）写入门禁（`memory.ts`）**：
+   - 仅当 `trust !== 'external' && !hearsay && !heated && confidence >= WRITE_AT (0.8)` 才直接写 `'active'`（`pendingReason: null`）；`< REVIEW_AT (0.5)` 直接 `'dropped'`；一次性临时例外（`isTemporaryExceptionText`）在即时 `remember` 工具与后台 `Distiller` 双入口直接丢弃，不写长期记忆。
+   - `status === 'pending'` 按持久化 `pendingReason`（迁移 v15，`pending_reason` + `evidence`）严格隔离为两类：
+     - **`observing`（静默观察池）**：仅限平稳主人直聊（`trust === 'user' && !heated && !hearsay`）且 `0.5 <= confidence < 0.8` 的 `profile` / `project` 条目。静默观察项绝不进入 `prompt()`（含待确认计数提示）、`recall()`、`inline()`、`search_memory`、`/v1/search`、`markdown()` 或 `MEMORY.md`。
+     - **`review_only`（仅主人本人可确认）**：覆盖 `external`（外部来源/混合批次/转述 `isHearsayText`）、`heated`（`isHeatedText` + mood 插件 `heated` 回调）、`unverified`（低置信 `episodic` / `lesson` 或非主人直聊 `system`）及旧库升级回填的 `unknown`（或缺失 `pendingReason`）。隔离项永不进入 `observingCandidates()`、永不继承信任或自动晋升，同时不吞没主人在正常直聊中独立形成的新证据（同文不同信任分桶去重）。
+   - `SECRET` 正则直接拒收任何 API Key / Token / 私钥（覆盖 `add`、`confirm`、`edit`、`applyMarkdown` 全写入边界）。
+3. **分级召回、二次独立印证与自动纠错（`memory.ts`, `distiller.ts`）**：
    - 对话热路径 `memory.inline()` 仅做 0ms 本地关键词 + CJK bigram 匹配（`vector: false`，严格 0 次 embedding 调用，验证见 `memory.test.ts`）。
    - `search_memory` 工具与 `Distiller` 使用关键词（0.45）+ 向量余弦（0.55）混合检索（4s 超时回退纯关键词）；`prompt()` 输出按确定性排序的索引 + 2,500 字符上限的画像摘要以保 Prompt Cache。
-   - `Distiller` 在回复路径外按会话游标（`memory:cursor:${cnv}`）防抖触发，`filter` 分流 + `summarizer` 提炼 0-3 条（`'review'` 分流将置信度封顶 `0.79` 强制进 `pending`）；`consolidate()` 清理过期情景记忆并合并 Jaccard `>= 0.85` 近似重复项。
+   - `Distiller` 在回复路径外按会话游标（`memory:cursor:${cnv}`）防抖触发，模型调用保持在 SQLite 事务外，最终状态复核、证据追加、晋升、替代与游标推进在同一同步 `store.atomic()` 事务内原子提交：
+     - **二次独立印证（`corroborate`）**：服务端核验本批真实主人 `msg_*` 引用、原文 `quote` 匹配、否定极性一致（`hasNegationPolarityFlip`）与反助手复述，且通过 `isIndependentEvidence` 强制要求不重叠的 `batchId`、`messageIds` 与 `triggerIds`（拦截同批重复、重放、即时 `remember` 同轮 `trg_*` 重叠与跨项目 `scope`）；满 `>= 2` 个独立批次且贝叶斯对数赔率 `combineEvidenceConfidence >= 0.8` 才晋升 `active`（低置信信号如 `0.53 + 0.54` 不会简单相加过线）。
+     - **明确长期纠错（`correctActive`）**：仅在平稳主人直聊、`confidence >= 0.8`、目标当前仍 `active`、严格同 `kind` 同 `scope` 且 `updatedAt` 与快照一致（未被用户中途或防抖窗口内手动修改/删除）时，将旧条目标记为 `superseded`（`supersededBy = newId`）；歧义冲突（`relation: 'uncertain'`）与低置信观察绝不推翻已生效事实。
+     - **防旧证据复活**：`reject` / `remove` / `edit` / `confirm` 清空 `evidence`；`clear()` 原子记录 `memory:cleared_at`（`{ at, maxMsgAt }`）；`distill()` 提交前核验清空水位与墓碑（含在途删除及 2 分钟防抖窗口内的消息后删除），严禁复活用户刚删/拒/改的内容。
+   - `consolidate()` 清理过期 `active`/`pending` 条目，并通过 `canMergeNearDuplicate`（校验 `kind`、`scope`、否定词签名与数值/星期字面量一致且 Jaccard `>= 0.85`）安全合并近似重复项。
+
+## Scenario: Memory Silent Observation, Two-Batch Independent Corroboration & Optimistic Conflict Guard
+
+### 1. Scope / Trigger
+- Trigger: 修改 `packages/db` `memories` 表结构、`packages/core/src/memory.ts` 写入/晋升/纠错/Markdown 边界、`packages/core/src/distiller.ts` 旁路提炼，或 `apps/daemon` `/v1/memories*` 与 `apps/web` `MemorySheet` 状态同步时触发。
+
+### 2. Signatures
+- DB Migration 15 (`memories`): `pending_reason TEXT`, `evidence TEXT NOT NULL DEFAULT '[]'`（升级回填 `status = 'pending' AND pending_reason IS NULL -> 'unknown'`）
+- `pendingGroupOf(entry: Pick<MemoryEntry, 'status' | 'kind' | 'pendingReason'>): 'observing' | 'review_only' | null`
+- `combineEvidenceConfidence(evidences: readonly Pick<MemoryEvidence, 'confidence'>[]): number`
+- `isIndependentEvidence(existing, incoming, batchAllOwnerMsgIds?, batchAllTriggerIds?): boolean`
+- `Memory.corroborate(candidateId, { evidence, batchOwnerMsgIds?, batchTriggerIds?, expectedUpdatedAt?, refinedText? }): { status: 'active' | 'pending' | 'skipped'; id: string }`
+- `Memory.correctActive({ kind, scope?, text, targetIds, expectedUpdatedAt?, confidence, sources?, createdBy }): { status: 'active' | 'exists' | 'skipped'; id?: string; supersededIds: string[] }`
+- `Memory.markdownVersion(): string`
+- `Memory.applyMarkdown(md: string, by: string, opts?: { expectedVersion?: string }): { added: number; removed: number; kept: number }`
+
+### 3. Contracts
+- `GET /v1/memories` → `{ memories: (MemoryEntry & { pendingGroup: 'observing' | 'review_only' | null })[], scopes: Record<string, string>, kinds: { id, label }[], version: string }`
+- `PATCH /v1/memories/:id` → Request: `{ action: 'confirm' | 'reject' | 'edit', text?: string, expectedUpdatedAt?: number }`; Response: `{ memory }`
+- `GET /v1/memories/markdown` → `{ markdown: string, version: string }`
+- `PUT /v1/memories/markdown` → Request: `{ markdown: string, version?: string }`（`version` 可选以兼容旧客户端）; Response: `{ added: number, removed: number, kept: number, version: string }`
+- Web `groupMemories(rows)`: 仅 `pendingGroup === 'observing'` 归入 `observing`，缺失或其余值一律保守归入 `reviewOnly`。
+
+### 4. Validation & Error Matrix
+- `PATCH /v1/memories/:id` 目标不存在 → `DomainError('missing')` → HTTP `404`。
+- `confirm` / `reject` 目标非 `'pending'`（或已过期）、`edit` 目标非 `'active' | 'pending'`、或 `expectedUpdatedAt` 不匹配 → `DomainError('conflict')` → HTTP `409`。
+- `PUT /v1/memories/markdown` 携带的 `version` 与当前已生效快照 `markdownVersion()` 不一致 → `DomainError('conflict')` → HTTP `409`（服务端零写入，前端 `MemorySheet` 保留 `draft` 并展示最新服务端正文供核对）。
+- 含 `SECRET` 凭据或超长/非法分段 → HTTP `400 code: 'invalid'`。
+- 同一批次重复、游标重放、即时 `remember` 同轮 `trg_*` 重叠、助手复述、否定反转、跨 `scope`、一次性例外或 `combineEvidenceConfidence < 0.8` → 不晋升 `active`。
+
+### 5. Good/Base/Bad Cases
+- Good: 主人在两次独立 Web 对话批次分别表达“周报先看结论比较省时间”与“周报我更习惯先读结论”，后台核验双批次不重叠且贝叶斯合并置信度 `>= 0.8`，自动从 `observing` 晋升为 `active` 并刷新 `MEMORY.md`。
+- Base: 用户打开 `MemorySheet` 编辑草稿期间后台自动晋升了一条新偏好，首次点保存返回 `409` 且草稿完好保留，核对最新内容后重基线保存成功。
+- Bad: 把旧库 `unknown` 或外部邮件 `pending` 当作第 1 次证据与主人单次对话合并晋升；或在 `MemorySheet` 编辑态收到后台 SSE 刷新时直接用 `data.markdown` 覆盖用户正在输入的 `draft` / `baseVersion`。
+
+### 6. Tests Required
+- `packages/db/src/effects.test.ts`：断言隔离临时库 v14 → v15 迁移、旧 `pending` 回填 `'unknown'`、重复打开幂等及旧 SQL 插入兼容。
+- `packages/core/src/memory.test.ts`：断言 `observing` 全检索面零泄漏、双批次同义印证、同批/重放/工具同轮/助手复述/跨项目/低置信相加/否定反转全部拒晋升、明确纠错 vs 临时例外 vs 歧义冲突、2 分钟防抖窗口删除与在途清空零复活、`consolidate` 防否定与异值误合并。
+- `apps/daemon/src/app.test.ts` & `apps/web/src/memory-state.test.ts`：断言 RBAC、`pendingGroup` 分组与旧服务端回退、过时操作与 Markdown 版本漂移 `409`、草稿保留与失败重试状态机。
+
+### 7. Wrong vs Correct
+#### Wrong
+```ts
+// 错误 1：对所有 pending 不区分信任来源直接按同文 exists 吞掉，或简单把两次低置信度相加
+if (samePending) return { status: 'exists', id: samePending.id }
+if (c1 + c2 >= 0.8) promoteToActive()
+// 错误 2：前端编辑态在后台查询刷新时直接覆盖草稿与 baseVersion，导致静默吞掉后台新晋升记忆
+useEffect(() => { if (data) { setDraft(data.markdown); setVersion(data.version) } }, [data])
+```
+#### Correct
+```ts
+// 正确 1：仅同 scope 的 observing 参与不重叠批次印证，使用贝叶斯对数赔率合并并在同步事务中复核快照与墓碑
+if (isIndependentEvidence(m, evidence, batchOwnerMsgIds, batchTriggerIds) && combineEvidenceConfidence(next) >= WRITE_AT) { ... }
+// 正确 2：前端编辑态锁定 draft 与进入编辑时的 baseVersion，遇后台变更触发 409 保留草稿由用户核对
+useEffect(() => { if (data) setEditState(prev => syncServerMarkdown(prev, data.markdown, data.version)) }, [data?.markdown, data?.version])
+```

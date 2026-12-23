@@ -160,7 +160,11 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
       await reviewer.executeApproved(approvalId)
     }, { concurrency: 4 })
     const conversationTitle = (id: string) => store.sqlite.prepare('SELECT title FROM conversations WHERE id = ?').get(id) as { title: string } | undefined
-    const memory = new Memory(store, config.home, { embedder: () => hub.embeddingModel(), label: scope => (scope.startsWith('cnv_') ? conversationTitle(scope)?.title : undefined) })
+    const memory = new Memory(store, config.home, {
+      embedder: () => hub.embeddingModel(),
+      label: scope => (scope.startsWith('cnv_') ? conversationTitle(scope)?.title : undefined),
+      onChange: () => bus.emit({ type: 'settings.updated', keys: ['memories'] }),
+    })
     memory.importLegacy()
     const moodState = () => plugins.stateOf(MOOD_PLUGIN_ID)
     const distiller = new Distiller(store, hub, memory, cnv => engine.scopeOfThread(`webchat:${cnv}`), (from, to) => hadHeatedTurn(moodState(), from, to))

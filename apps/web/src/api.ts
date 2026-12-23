@@ -144,6 +144,31 @@ export interface ActivityEvent { id: string; source: string; actor: string; huma
 export interface ProactiveSettings { mode: 'off' | 'observe' | 'auto'; strategy: string; sources: string[]; ignoreActors: string[]; budget: { concurrent: number; daily: number }; version: number; by?: string; at?: number }
 export interface InstructionsVersion { version: number; body: string; at: number; by: string; note?: string }
 export interface InstructionsState { current: InstructionsVersion; history: InstructionsVersion[] }
+export type MemoryPendingReason = 'observing' | 'external' | 'heated' | 'unverified' | 'unknown'
+export type MemoryPendingGroup = 'observing' | 'review_only'
+export interface MemoryRow {
+  id: string
+  kind: string
+  scope?: string | null
+  text: string
+  status: 'active' | 'pending' | 'superseded' | 'expired' | 'rejected' | 'deleted'
+  trust?: 'user' | 'system' | 'external'
+  confidence?: number
+  pendingReason?: MemoryPendingReason | null
+  pendingGroup?: MemoryPendingGroup | null
+  updatedAt?: number
+  expiresAt?: number | null
+}
+export interface MemoriesResponse {
+  memories: MemoryRow[]
+  scopes?: Record<string, string>
+  kinds: { id: string; label: string }[]
+  version?: string
+}
+export interface MemoryMarkdownResponse {
+  markdown: string
+  version?: string
+}
 export type TranscriptItem =
   | { id: string; kind: 'input'; text: string; at: number }
   | { id: string; kind: 'text' | 'reasoning'; text: string; at: number }
