@@ -19,3 +19,10 @@
 - **设置页静默无动效**：`apps/web/src/settings/Settings.tsx` 根节点挂载 `.settings-static`（`index.css` 强制关闭全部 transition/animation），新增设置控件遵循该约束且优先复用 `settings/kit.tsx`。
 - **尊重减弱动效**：`main.tsx` 将 `usePrefs().reduceMotion` 透传给 `<MotionConfig>` 与 `html[data-motion="reduce"]`，新动效组件必须服从该开关。
 - **对话内搜索**：`chatparts.tsx` 的 `FindBar` 使用浏览器原生 CSS Custom Highlight API（`::highlight(find)` / `::highlight(find-current)`），无需破坏性拆分 DOM。
+
+## 4. 浏览器只读预览与主动接管
+
+- 右栏缩略图、打开页面成功、云桌面和任务卡「打开浏览器」均进入只读预览。用鉴权截图刷新画面。优先匹配任务对应的标签页，没有精确匹配时再回退到云桌面。轮询不切换预览目标。
+- 「接管」按钮的点击事件调用 `BrowserSession.takeOver`。同一次操作只允许一个 `POST /v1/browsers/handoff`。成功后才挂载键鼠输入、可编辑地址栏和交互式云桌面。失败保留只读画面并允许重试。
+- 挂载、卸载和关闭预览均不发送 `handoff`、`input` 或 `return`。`return` 可能唤醒等待中的任务。已接管的任务卡仅在明确交还时发送，已接管的临时窗口关闭时自动交还一次。
+- 修改这些入口时运行 `pnpm test apps/web/src/browser-session.test.ts`。在 React StrictMode 下检查预览的请求记录、Tab 焦点和 Esc 退出，确认背景的地址栏、关闭页面按钮和抽屉不响应预览内的操作。

@@ -7,17 +7,16 @@
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, Globe, LoaderCircle, Lock, RotateCw, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   api,
   safeExternalUrl,
-  type BrowserHandoffResult,
   type BrowserInputAction,
-  type BrowserInputResult,
   type BrowserOpenResult,
   type BrowsersOverview,
   type OpenPageItem,
 } from './api'
+import { BrowserSession, type BrowserView } from './browser-session'
 import { authedFetch } from './connection'
 import { tx } from './i18n'
 import { useIsDark } from './prefs'
@@ -162,6 +161,16 @@ function LiveScreenshot({
 // ── Board A: RightPane 浏览器 Tab ────────────────────────────────────────────
 
 export function BrowserPaneTab() {
+  const [session] = useState(() => new BrowserSession(api.post))
+  return (
+    <>
+      <BrowserPaneContent session={session} />
+      <BrowserModal session={session} />
+    </>
+  )
+}
+
+function BrowserPaneContent({ session }: { session: BrowserSession }) {
   const qc = useQueryClient()
   const dark = useIsDark()
   const browsers = useBrowsers(true)
@@ -170,29 +179,14 @@ export function BrowserPaneTab() {
 
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [urlInput, setUrlInput] = useState('')
-  const [takeover, setTakeover] = useState<{
-    key: string
-    initialUrl?: string
-    initialHasDesktop?: boolean
-    initialComputerId?: string
-    initialDesktopUrl?: string | null
-  } | null>(null)
-  const [desktopError, setDesktopError] = useState<string | null>(null)
-
   const active = pages.find(p => p.key === selectedKey) ?? pages[0] ?? null
 
   const openPage = useMutation({
     mutationFn: (url: string) => api.post<BrowserOpenResult>('/browsers/open', { url }),
     onSuccess: res => {
-      setDesktopError(null)
       setUrlInput('')
       setSelectedKey(res.key)
-      setTakeover({
-        key: res.key,
-        initialUrl: res.url,
-        initialHasDesktop: res.hasDesktop,
-        initialComputerId: res.computerId,
-      })
+      session.preview(res)
       void qc.invalidateQueries({ queryKey: ['browsers'] })
     },
   })
@@ -208,12 +202,7 @@ export function BrowserPaneTab() {
   }
 
   const openCloudDesktopModal = (computerId: string) => {
-    setDesktopError(null)
-    setTakeover({
-      key: `cloud:${computerId}:desktop:root`,
-      initialHasDesktop: true,
-      initialComputerId: computerId,
-    })
+    session.preview({ key: `cloud:${computerId}:desktop:root`, hasDesktop: true, computerId })
   }
 
   const submitUrl = (e: React.FormEvent) => {
@@ -223,7 +212,7 @@ export function BrowserPaneTab() {
     openPage.mutate(target)
   }
 
-  const inlineError = (openPage.error as Error | null)?.message ?? desktopError
+  const inlineError = openPage.error?.message
 
   if (!active) {
     // Board A0 & A0-Activating: Default Concentric Browser Card (16 = 8 + 8)
@@ -255,7 +244,7 @@ export function BrowserPaneTab() {
                     {computer ? tx('正在唤醒云电脑并打开浏览器…') : tx('正在打开浏览器…')}
                   </span>
                   <span className="mt-1 text-[11px] text-faint">
-                    {tx('就绪后直接进入实时交互画面并聚焦地址栏')}
+                    {tx('就绪后将打开只读预览')}
                   </span>
                 </>
               ) : (
@@ -323,16 +312,6 @@ export function BrowserPaneTab() {
             <ArrowUpRight size={12} />
           </button>
         )}
-        {takeover && (
-          <BrowserTakeoverModal
-            targetKey={takeover.key}
-            initialUrl={takeover.initialUrl}
-            initialHasDesktop={takeover.initialHasDesktop}
-            initialComputerId={takeover.initialComputerId}
-            initialDesktopUrl={takeover.initialDesktopUrl}
-            onClose={() => setTakeover(null)}
-          />
-        )}
       </div>
     )
   }
@@ -342,23 +321,15 @@ export function BrowserPaneTab() {
   const activeDomain = domainOf(active.url) || (active.kind === 'cloud' ? (computer?.title || tx('云电脑桌面')) : tx('已打开'))
   const showPagesList = pages.length > 1 || Boolean(computer?.hasDesktop)
 
-  const openActiveTakeover = () => {
-    setTakeover({
-      key: active.key,
-      initialUrl: active.url,
-      initialHasDesktop: active.hasDesktop,
-      initialComputerId: active.computerId,
-    })
-  }
-
   return (
     <div>
       {/* Concentric card: outer rounded-2xl (16px) = inner rounded-lg (8px) + p-2 (8px) */}
       <div className="rounded-2xl bg-sunken p-2">
         <button
           type="button"
-          onClick={openActiveTakeover}
-          aria-label={tx('接管 {0}', activeTitle)}
+          onClick={() => session.preview(active)}
+          disabled={openPage.isPending}
+          aria-label={tx('预览 {0}', activeTitle)}
           className={cx(
             'relative block aspect-[16/10] w-full cursor-pointer overflow-hidden rounded-lg bg-card text-left',
             'after:pointer-events-none after:absolute after:inset-0 after:rounded-lg after:ring-1 after:ring-inset',
@@ -379,7 +350,8 @@ export function BrowserPaneTab() {
           </div>
           <button
             type="button"
-            onClick={openActiveTakeover}
+            onClick={() => void session.takeOver(active)}
+            disabled={openPage.isPending}
             className="press h-[30px] shrink-0 rounded-lg bg-ink px-3 text-xs font-medium text-ink-fg transition-transform duration-150 active:scale-[0.96]"
           >
             {tx('接管')}
@@ -397,6 +369,7 @@ export function BrowserPaneTab() {
               <button
                 type="button"
                 onClick={() => openCloudDesktopModal(computer.id)}
+                disabled={openPage.isPending}
                 className="text-xs text-muted transition-colors duration-150 hover:text-fg"
               >
                 {tx('打开桌面')}
@@ -455,65 +428,203 @@ export function BrowserPaneTab() {
           : <span aria-hidden className="shrink-0 text-xs text-faint">↵</span>}
       </form>
       {inlineError && <p className="mt-1.5 px-1 text-xs text-danger">{inlineError}</p>}
-
-      {takeover && (
-        <BrowserTakeoverModal
-          targetKey={takeover.key}
-          initialUrl={takeover.initialUrl}
-          initialHasDesktop={takeover.initialHasDesktop}
-          initialComputerId={takeover.initialComputerId}
-          initialDesktopUrl={takeover.initialDesktopUrl}
-          onClose={() => setTakeover(null)}
-        />
-      )}
     </div>
   )
 }
 
 // ── Board B: 60fps Live Interactive Stream Takeover Modal ────────────────────
 
-export interface BrowserTakeoverModalProps {
-  targetKey: string
+export function BrowserModal({ session, reason, onClose }: {
+  session: BrowserSession
   reason?: string
-  initialUrl?: string
-  initialHasDesktop?: boolean
-  initialComputerId?: string
-  initialMode?: 'page' | 'desktop'
-  initialDesktopUrl?: string | null
-  onClose(): void
-}
-
-export function BrowserTakeoverModal({
-  targetKey,
-  reason,
-  initialUrl,
-  initialHasDesktop,
-  initialComputerId,
-  initialMode,
-  initialDesktopUrl,
-  onClose,
-}: BrowserTakeoverModalProps) {
+  onClose?(): void
+}) {
+  const view = useSyncExternalStore(session.subscribe, session.snapshot)
   const qc = useQueryClient()
-  const cached = qc.getQueryData<BrowsersOverview>(['browsers'])
 
-  const [activeKey, setActiveKey] = useState(targetKey)
-  const activeKeyRef = useRef(activeKey)
-  activeKeyRef.current = activeKey
+  useEffect(() => session.detach, [session])
 
   useEffect(() => {
-    setActiveKey(targetKey)
-    updateDraftDirty(false)
-  }, [targetKey])
+    if (view?.mode === 'active') void qc.invalidateQueries({ queryKey: ['browsers'] })
+  }, [view?.mode, qc])
 
-  const cachedPage = cached?.pages.find(p => p.key === activeKey) ?? cached?.pages.find(p => p.key === targetKey)
-  const isDesktopRoot = activeKey.endsWith(':desktop:root')
-  const isCloudKey = activeKey.startsWith('cloud:')
-  const parsedComputerId = isCloudKey ? activeKey.split(':')[1] : undefined
+  if (!view) return null
+  return (
+    <BrowserDialog
+      session={session}
+      view={view}
+      reason={reason}
+      onClose={() => {
+        session.close()
+        if (view.mode === 'active' || view.mode === 'returning') void qc.invalidateQueries({ queryKey: ['browsers'] })
+        onClose?.()
+      }}
+    />
+  )
+}
 
-  const initialPageUrl = initialUrl ?? cachedPage?.url ?? ''
-  const isBlankInitial = !initialPageUrl || initialPageUrl === 'about:blank' || targetKey.endsWith(':desktop:root')
-
+function BrowserDialog({ session, view, reason, onClose }: {
+  session: BrowserSession
+  view: BrowserView
+  reason?: string
+  onClose(): void
+}) {
+  const { target, mode } = view
+  const preview = mode === 'preview' || mode === 'requesting'
+  const pending = mode === 'requesting' || mode === 'returning'
   const [leaving, setLeaving] = useState(false)
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const takeoverClick = useRef<{ time: number; x: number; y: number } | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  // The pane's backdrop filter clips fixed descendants. A modal dialog escapes it
+  // in the browser's top layer and makes the rest of the document inert.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+  useLayoutEffect(() => {
+    if (preview || pending) dialogRef.current?.focus({ preventScroll: true })
+  }, [preview, pending])
+
+  useEffect(() => {
+    if (!leaving) return
+    const timer = setTimeout(() => onCloseRef.current(), 150)
+    return () => clearTimeout(timer)
+  }, [leaving])
+
+  const finishClose = () => {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      onCloseRef.current()
+      return
+    }
+    setLeaving(true)
+  }
+
+  const dismiss = () => {
+    if (!pending && !leaving) finishClose()
+  }
+  const takeOver = (e: React.MouseEvent<HTMLButtonElement>) => {
+    takeoverClick.current = e.detail ? { time: e.timeStamp, x: e.clientX, y: e.clientY } : null
+    void session.takeOver()
+  }
+  const guardDoubleClick = (e: React.MouseEvent<HTMLDialogElement>) => {
+    // A quick handoff puts “Hand back” under the second click of a double click.
+    const last = takeoverClick.current
+    if (last && e.detail && e.timeStamp - last.time < 300 && Math.hypot(e.clientX - last.x, e.clientY - last.y) <= 4) {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  }
+  const onDialogKey = (e: React.KeyboardEvent<HTMLDialogElement>) => {
+    if (e.key === 'Escape') {
+      // The address bar and remote keyboard handle their own Escape first.
+      e.stopPropagation()
+      e.preventDefault()
+      dismiss()
+    } else if (preview && e.key === 'Tab') {
+      const buttons = e.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')
+      const first = buttons[0]
+      const last = buttons[buttons.length - 1]
+      if (e.target === e.currentTarget || e.target === (e.shiftKey ? first : last)) {
+        e.preventDefault()
+        ;(e.shiftKey ? last : first)?.focus()
+      }
+    }
+  }
+
+  const closeButton = (
+    <button
+      type="button"
+      onClick={dismiss}
+      disabled={pending || leaving}
+      aria-label={tx('关闭')}
+      title={tx('关闭')}
+      className="press flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-sunken hover:text-fg disabled:opacity-50"
+    >
+      <X size={16} />
+    </button>
+  )
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-label={preview ? tx('浏览器预览') : tx('接管浏览器')}
+      className={cx(
+        'anim-fade fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none items-center justify-center border-0 bg-[var(--scrim)] p-4 text-fg outline-none backdrop:bg-transparent open:flex max-sm:p-0',
+        leaving && 'out-fade',
+      )}
+      onKeyDown={onDialogKey}
+      onClickCapture={mode === 'active' ? guardDoubleClick : undefined}
+      onCancel={e => { e.preventDefault(); dismiss() }}
+      onMouseDown={e => { if (e.target === e.currentTarget) dismiss() }}
+    >
+      <div
+        inert={leaving || mode === 'returning'}
+        className={cx(
+          'anim-pop flex max-h-[calc(100dvh-32px)] w-[min(780px,calc(100vw-32px))] flex-col overflow-hidden rounded-[20px] border border-line bg-panel shadow-2xl outline-none !duration-[180ms]',
+          'max-sm:h-dvh max-sm:max-h-none max-sm:w-full max-sm:rounded-none max-sm:border-0 max-sm:pb-[env(safe-area-inset-bottom)]',
+          leaving && 'out-pop',
+        )}
+      >
+        {preview ? (
+          <>
+            <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line px-3.5">
+              <span className="shrink-0 text-xs font-medium text-muted">{tx('只读预览')}</span>
+              <span className="min-w-0 flex-1 truncate rounded-lg bg-sunken px-3 py-2 text-xs text-muted">
+                {displayUrl(target.url ?? '') || (target.key.endsWith(':desktop:root') ? tx('云电脑桌面') : tx('新标签页'))}
+              </span>
+              <button
+                type="button"
+                onClick={takeOver}
+                disabled={pending || leaving}
+                className="press h-[30px] shrink-0 rounded-lg bg-ink px-3 text-xs font-medium text-ink-fg disabled:opacity-50"
+              >
+                {pending ? tx('接管中…') : tx('接管')}
+              </button>
+              {closeButton}
+            </header>
+            <div className="flex aspect-[16/10] min-h-0 w-full items-center justify-center overflow-hidden bg-sunken max-sm:flex-1 max-sm:aspect-auto">
+              <LiveScreenshot
+                srcBase={screenshotPath(target)}
+                intervalMs={2_000}
+                alt={tx('浏览器画面')}
+                emptyLabel={tx('正在连接浏览器…')}
+                className="block size-full object-contain select-none"
+              />
+            </div>
+            <footer className="shrink-0 border-t border-line bg-sunken/50 px-4 py-2 text-xs text-muted">
+              {view.error && <div role="alert" className="text-danger">{view.error}</div>}
+              {reason || tx('点击「接管」后即可操作')}
+            </footer>
+          </>
+        ) : (
+          <InteractiveBrowser session={session} view={view} reason={reason} finishClose={finishClose} closeButton={closeButton} />
+        )}
+      </div>
+    </dialog>
+  )
+}
+
+function screenshotPath({ key, computerId }: BrowserOpenResult) {
+  return key.endsWith(':desktop:root') && computerId
+    ? `/computers/${encodeURIComponent(computerId)}/desktop/screenshot`
+    : `/browsers/screenshot?key=${encodeURIComponent(key)}`
+}
+
+function InteractiveBrowser({ session, view, reason, finishClose, closeButton }: {
+  session: BrowserSession
+  view: BrowserView
+  reason?: string
+  finishClose(): void
+  closeButton: React.ReactNode
+}) {
+  const qc = useQueryClient()
+  const { key: activeKey, hasDesktop, computerId, url: initialPageUrl = '' } = view.target
+  const isDesktopRoot = activeKey.endsWith(':desktop:root')
+  const isBlankInitial = !initialPageUrl || initialPageUrl === 'about:blank' || isDesktopRoot
+  const returning = view.mode === 'returning'
   const [currentUrl, setCurrentUrl] = useState(initialPageUrl)
   const currentUrlRef = useRef(currentUrl)
   currentUrlRef.current = currentUrl
@@ -534,29 +645,12 @@ export function BrowserTakeoverModal({
     setDraftDirty(v)
   }
 
-  const [hasDesktop, setHasDesktop] = useState<boolean>(() =>
-    Boolean(
-      initialHasDesktop ??
-      cachedPage?.hasDesktop ??
-      (isCloudKey ? cached?.computer?.hasDesktop : false) ??
-      (initialMode === 'desktop' || targetKey.endsWith(':desktop:root')),
-    ),
-  )
-  const [computerId, setComputerId] = useState<string | undefined>(() =>
-    initialComputerId ?? cachedPage?.computerId ?? parsedComputerId ?? (isCloudKey ? cached?.computer?.id : undefined),
-  )
-  const [desktopStreamUrl, setDesktopStreamUrl] = useState<string | null | undefined>(initialDesktopUrl)
+  const [desktopStreamUrl, setDesktopStreamUrl] = useState<string | null>()
   const [iframeKey, setIframeKey] = useState(0)
   const [refreshSeq, setRefreshSeq] = useState(0)
-  const [ready, setReady] = useState(false)
   const [reloading, setReloading] = useState(false)
-  const [returning, setReturning] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const openerRef = useRef<Element | null>(typeof document !== 'undefined' ? document.activeElement : null)
-  const onCloseRef = useRef(onClose)
-  onCloseRef.current = onClose
-  const returnedRef = useRef(false)
   const urlInputRef = useRef<HTMLInputElement>(null)
   const viewportInputRef = useRef<HTMLTextAreaElement>(null)
   const composingRef = useRef(false)
@@ -575,53 +669,24 @@ export function BrowserTakeoverModal({
     }
   }, [])
 
-  // Start handoff on open so 糯糯 pauses acting on this page (runs in parallel with requestCloudDesktop).
+  // Load the interactive stream only after an explicit successful handoff.
   useEffect(() => {
+    if (!hasDesktop || !computerId) return
     let cancelled = false
-    setError(null)
-    api.post<BrowserHandoffResult>(
-      '/browsers/handoff',
-      { key: activeKey },
-    ).then(res => {
-      if (cancelled) return
-      if (res.url) {
-        setCurrentUrl(res.url)
-        currentUrlRef.current = res.url
-        if (!urlFocusedRef.current && !draftDirtyRef.current && document.activeElement !== urlInputRef.current) {
-          setUrlDraft(res.url === 'about:blank' ? '' : res.url)
-        }
-      }
-      if (res.hasDesktop !== undefined) setHasDesktop(Boolean(res.hasDesktop))
-      if (res.computerId) setComputerId(res.computerId)
-      setReady(true)
-      setRefreshSeq(n => n + 1)
-      void qc.invalidateQueries({ queryKey: ['browsers'] })
-    }).catch(e => {
-      if (cancelled) return
-      if (activeKey.endsWith(':desktop:root')) {
-        setReady(true)
-      } else {
-        setError((e as Error).message)
-      }
-    })
-    return () => { cancelled = true }
-  }, [activeKey, qc])
-
-  // Request live 60fps WebSocket desktop stream URL in parallel whenever hasDesktop && computerId.
-  useEffect(() => {
-    if (!hasDesktop || !computerId || desktopStreamUrl !== undefined) return
-    let cancelled = false
-    requestCloudDesktop(computerId, false)
-      .then(res => {
+    const load = async () => {
+      try {
+        const res = await requestCloudDesktop(computerId, false)
         if (cancelled) return
         setDesktopStreamUrl(safeExternalUrl(res.url))
         void qc.invalidateQueries({ queryKey: ['computers'] })
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled) setDesktopStreamUrl(null)
-      })
+      }
+    }
+    // Avoid making a second stream request during StrictMode's mount replay.
+    queueMicrotask(() => { if (!cancelled) void load() })
     return () => { cancelled = true }
-  }, [hasDesktop, computerId, desktopStreamUrl, qc])
+  }, [hasDesktop, computerId, qc])
 
   const useStreamIframe = hasDesktop && Boolean(desktopStreamUrl)
   const connectingStream = hasDesktop && desktopStreamUrl === undefined
@@ -639,84 +704,24 @@ export function BrowserTakeoverModal({
     ) {
       viewportInputRef.current?.focus({ preventScroll: true })
     }
-  }, [useStreamIframe, hasDesktop, ready, currentUrl])
-
-  const finishClose = () => {
-    const done = () => {
-      onCloseRef.current()
-      ;(openerRef.current as HTMLElement | null)?.focus?.()
-    }
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      done()
-      return
-    }
-    setLeaving(true)
-    setTimeout(done, 150)
-  }
-
-  // Closing via × or backdrop: if opened ad-hoc from 浏览器 tab (no task NeedsYou reason), release handoff automatically.
-  const dismissModal = () => {
-    if (!returnedRef.current && !reason) {
-      returnedRef.current = true
-      void api.post('/browsers/return', { key: activeKeyRef.current })
-        .catch(() => {})
-        .finally(() => { void qc.invalidateQueries({ queryKey: ['browsers'] }) })
-    }
-    finishClose()
-  }
+  }, [useStreamIframe, hasDesktop, currentUrl])
 
   const handleReturn = async () => {
-    if (returning) return
-    setReturning(true)
     setError(null)
-    try {
-      returnedRef.current = true
-      await api.post('/browsers/return', { key: activeKeyRef.current })
-      void qc.invalidateQueries({ queryKey: ['browsers'] })
+    if (await session.handBack()) {
       void qc.invalidateQueries({ queryKey: ['tickets'] })
       finishClose()
-    } catch (e) {
-      returnedRef.current = false
-      setError((e as Error).message)
-      setReturning(false)
     }
   }
 
-  // Escape closes the modal only when focus is outside the interactive page surface and URL bar.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      if (document.activeElement === viewportInputRef.current || document.activeElement === urlInputRef.current) return
-      e.preventDefault()
-      dismissModal()
-    }
-    addEventListener('keydown', onKey)
-    return () => removeEventListener('keydown', onKey)
-  }, [reason])
-
-  // Cleanup pending wheel timer on unmount, and release ad-hoc handoff if unmounted abruptly.
-  useEffect(() => {
-    return () => {
-      clearTimeout(wheelRef.current.timer)
-      if (!returnedRef.current && !reason) {
-        returnedRef.current = true
-        void api.post('/browsers/return', { key: activeKeyRef.current }).catch(() => {})
-      }
-    }
-  }, [reason])
+  useEffect(() => () => clearTimeout(wheelRef.current.timer), [])
 
   const sendAction = async (action: BrowserInputAction) => {
     try {
       setError(null)
-      const res = await api.post<BrowserInputResult>(
-        '/browsers/input',
-        { key: activeKeyRef.current, mode: 'page', action },
-      )
-      if (res.key && res.key !== activeKeyRef.current) {
-        activeKeyRef.current = res.key
-        setActiveKey(res.key)
-        updateDraftDirty(false)
-      }
+      const res = await session.input(action)
+      if (!res) return
+      if (res.key && res.key !== activeKey) updateDraftDirty(false)
       if (res.url) {
         setCurrentUrl(res.url)
         currentUrlRef.current = res.url
@@ -734,7 +739,7 @@ export function BrowserTakeoverModal({
   }
 
   const handleReload = async () => {
-    if (activeKeyRef.current.endsWith(':desktop:root')) {
+    if (isDesktopRoot) {
       if (desktopStreamUrl) setIframeKey(k => k + 1)
       else setRefreshSeq(n => n + 1)
       return
@@ -840,7 +845,7 @@ export function BrowserTakeoverModal({
       if (lower === 'a' || lower === 'z' || lower === 'x' || lower === 'c') {
         e.preventDefault()
         e.stopPropagation()
-        const prefix = activeKeyRef.current.startsWith('cloud:') || !/Mac|iPhone|iPad/.test(navigator.platform) ? 'Control' : 'Meta'
+        const prefix = activeKey.startsWith('cloud:') || !/Mac|iPhone|iPad/.test(navigator.platform) ? 'Control' : 'Meta'
         const chord = e.shiftKey ? `${prefix}+Shift+${lower.toUpperCase()}` : `${prefix}+${lower}`
         void sendAction({ type: 'key', key: chord })
         return
@@ -860,204 +865,169 @@ export function BrowserTakeoverModal({
     }
   }
 
-  const screenshotBase = isDesktopRoot && computerId
-    ? `/computers/${encodeURIComponent(computerId)}/desktop/screenshot`
-    : `/browsers/screenshot?key=${encodeURIComponent(activeKey)}`
-
   return (
-    <div
-      className={cx(
-        'anim-fade fixed inset-0 z-50 flex items-center justify-center bg-[var(--scrim)] p-4 max-sm:p-0',
-        leaving && 'out-fade',
-      )}
-      onMouseDown={e => { if (e.target === e.currentTarget) dismissModal() }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={tx('接管浏览器')}
-        className={cx(
-          'anim-pop flex max-h-[calc(100dvh-32px)] w-[min(780px,calc(100vw-32px))] flex-col overflow-hidden rounded-[20px] border border-line bg-panel shadow-2xl outline-none !duration-[180ms]',
-          'max-sm:h-dvh max-sm:max-h-none max-sm:w-full max-sm:rounded-none max-sm:border-0 max-sm:pb-[env(safe-area-inset-bottom)]',
-          leaving && 'out-pop',
-        )}
-      >
-        {/* Single Unified 52px Header Bar */}
-        <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line px-3.5">
-          <button
-            type="button"
-            onClick={() => void handleReload()}
-            aria-label={tx('刷新')}
-            title={tx('刷新')}
-            className="press flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-sunken hover:text-fg"
-          >
-            <RotateCw size={15} className={cx(reloading && 'animate-spin')} />
-          </button>
+    <>
+      {/* Single Unified 52px Header Bar */}
+      <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line px-3.5">
+        <button
+          type="button"
+          onClick={() => void handleReload()}
+          aria-label={tx('刷新')}
+          title={tx('刷新')}
+          className="press flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-sunken hover:text-fg"
+        >
+          <RotateCw size={15} className={cx(reloading && 'animate-spin')} />
+        </button>
 
-          <form
-            onSubmit={handleGoto}
-            className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg bg-sunken px-3 focus-within:bg-card focus-within:ring-1 focus-within:ring-fg"
-          >
-            {currentUrl.startsWith('https://') && !urlFocused && !draftDirty
-              ? <Lock size={13} className="shrink-0 text-faint" />
-              : <Globe size={13} className="shrink-0 text-faint" />}
-            <input
-              ref={urlInputRef}
-              autoFocus={isBlankInitial}
-              value={(urlFocused || draftDirty) ? urlDraft : displayUrl(currentUrl)}
-              onFocus={e => {
-                if (!draftDirtyRef.current) {
-                  setUrlDraft(currentUrlRef.current === 'about:blank' ? '' : currentUrlRef.current)
-                }
-                updateUrlFocused(true)
-                const el = e.currentTarget
-                if (!draftDirtyRef.current && el.value) {
-                  requestAnimationFrame(() => {
-                    if (!draftDirtyRef.current && document.activeElement === el) el.select()
-                  })
-                }
-              }}
-              onBlur={() => updateUrlFocused(false)}
-              onChange={e => {
-                updateDraftDirty(true)
-                setUrlDraft(e.target.value)
-              }}
-              onKeyDown={e => {
-                if (e.key === 'Escape') {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  updateDraftDirty(false)
-                  setUrlDraft(currentUrlRef.current === 'about:blank' ? '' : currentUrlRef.current)
-                  e.currentTarget.blur()
-                }
-              }}
-              placeholder={isDesktopRoot ? tx('输入网址在云电脑浏览器中打开…') : tx('输入网址或粘贴链接回车打开…')}
-              aria-label={tx('网页地址')}
-              className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-faint"
-            />
-            <span aria-hidden className="shrink-0 text-xs text-faint">↵</span>
-            {desktopStreamUrl && (
-              <>
-                <span aria-hidden className="h-3 w-px shrink-0 bg-line" />
-                <a
-                  href={desktopStreamUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={e => e.stopPropagation()}
-                  className="flex shrink-0 items-center gap-0.5 text-[11px] text-muted transition-colors duration-150 hover:text-fg"
-                >
-                  {tx('新窗口')}
-                  <ArrowUpRight size={11} />
-                </a>
-              </>
-            )}
-          </form>
-
-          <button
-            type="button"
-            onClick={() => void handleReturn()}
-            disabled={returning}
-            className="press h-[30px] shrink-0 rounded-lg bg-ink px-3 text-xs font-medium text-ink-fg transition-transform duration-150 active:scale-[0.96] disabled:opacity-50"
-          >
-            {tx('交还给糯糯')}
-          </button>
-
-          <button
-            type="button"
-            onClick={dismissModal}
-            aria-label={tx('关闭')}
-            title={tx('关闭')}
-            className="press flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-sunken hover:text-fg"
-          >
-            <X size={16} />
-          </button>
-        </header>
-
-        {/* Direct-Manipulation 16:10 Viewport */}
-        <div className="relative flex aspect-[16/10] min-h-0 w-full items-center justify-center overflow-hidden bg-sunken max-sm:flex-1 max-sm:aspect-auto">
-          {useStreamIframe ? (
-            <iframe
-              key={iframeKey}
-              src={desktopStreamUrl!}
-              title={tx('云电脑桌面')}
-              className="block size-full border-0"
-              allow="clipboard-read; clipboard-write"
-            />
-          ) : connectingStream ? (
-            <div className="flex size-full items-center justify-center gap-2 text-xs text-faint">
-              <LoaderCircle size={15} className="animate-spin text-muted" />
-              <span>{tx('正在连接实时画面…')}</span>
-            </div>
-          ) : (
-            <div
-              onContextMenu={e => e.preventDefault()}
-              onPointerDown={onPointerDown}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerCancel}
-              onWheel={onWheel}
-              className="relative aspect-[16/10] max-h-full w-full touch-none overflow-hidden bg-sunken outline-none select-none"
-            >
-              <textarea
-                ref={viewportInputRef}
-                aria-label={tx('网页键盘输入')}
-                autoCapitalize="off"
-                autoComplete="off"
-                autoCorrect="off"
-                spellCheck={false}
-                onCompositionStart={() => { composingRef.current = true }}
-                onCompositionEnd={e => {
-                  composingRef.current = false
-                  const text = e.data || e.currentTarget.value
-                  e.currentTarget.value = ''
-                  if (text) void sendAction({ type: 'type', text })
-                }}
-                onChange={e => {
-                  if (composingRef.current) return
-                  const text = e.currentTarget.value
-                  e.currentTarget.value = ''
-                  if (text) void sendAction({ type: 'type', text })
-                }}
-                onPaste={e => {
-                  e.preventDefault()
-                  const text = e.clipboardData.getData('text/plain')
-                  e.currentTarget.value = ''
-                  if (text) void sendAction({ type: 'paste', text })
-                }}
-                onKeyDown={onViewportKeyDown}
-                className="pointer-events-none absolute top-0 left-0 size-px text-base opacity-0"
-              />
-              {ready || isDesktopRoot ? (
-                <LiveScreenshot
-                  srcBase={screenshotBase}
-                  intervalMs={800}
-                  refreshKey={refreshSeq}
-                  alt={isDesktopRoot ? tx('云电脑桌面') : tx('浏览器画面')}
-                  emptyLabel={isDesktopRoot ? tx('正在连接桌面…') : tx('正在连接浏览器…')}
-                  className="pointer-events-none block size-full object-fill select-none"
-                />
-              ) : (
-                <div className="flex size-full items-center justify-center text-xs text-faint">
-                  {error ?? tx('正在连接浏览器…')}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Quiet 32px Bottom Status Strip */}
-        <footer className="flex h-8 shrink-0 items-center gap-2 border-t border-line bg-sunken/50 px-4 text-[11px] text-muted">
-          <span
-            aria-hidden
-            className={cx('size-1.5 shrink-0 rounded-full', (useStreamIframe || ready || isDesktopRoot) ? 'bg-ok' : 'bg-faint')}
+        <form
+          onSubmit={handleGoto}
+          className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg bg-sunken px-3 focus-within:bg-card focus-within:ring-1 focus-within:ring-fg"
+        >
+          {currentUrl.startsWith('https://') && !urlFocused && !draftDirty
+            ? <Lock size={13} className="shrink-0 text-faint" />
+            : <Globe size={13} className="shrink-0 text-faint" />}
+          <input
+            ref={urlInputRef}
+            autoFocus={isBlankInitial}
+            value={(urlFocused || draftDirty) ? urlDraft : displayUrl(currentUrl)}
+            onFocus={e => {
+              if (!draftDirtyRef.current) {
+                setUrlDraft(currentUrlRef.current === 'about:blank' ? '' : currentUrlRef.current)
+              }
+              updateUrlFocused(true)
+              const el = e.currentTarget
+              if (!draftDirtyRef.current && el.value) {
+                requestAnimationFrame(() => {
+                  if (!draftDirtyRef.current && document.activeElement === el) el.select()
+                })
+              }
+            }}
+            onBlur={() => updateUrlFocused(false)}
+            onChange={e => {
+              updateDraftDirty(true)
+              setUrlDraft(e.target.value)
+            }}
+            onKeyDown={e => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                updateDraftDirty(false)
+                setUrlDraft(currentUrlRef.current === 'about:blank' ? '' : currentUrlRef.current)
+                e.currentTarget.closest('dialog')?.focus({ preventScroll: true })
+              }
+            }}
+            placeholder={isDesktopRoot ? tx('输入网址在云电脑浏览器中打开…') : tx('输入网址或粘贴链接回车打开…')}
+            aria-label={tx('网页地址')}
+            className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-faint"
           />
-          <span className="min-w-0 flex-1 truncate">
-            {reason || (useStreamIframe
-              ? tx('实时交互连接 · 糯糯已暂停操作这一页，登录状态会自动留存')
-              : tx('糯糯已暂停操作这一页 · 登录状态会自动留存'))}
-          </span>
-          {error && <span className="max-w-[45%] shrink-0 truncate text-danger">{error}</span>}
-        </footer>
+          <span aria-hidden className="shrink-0 text-xs text-faint">↵</span>
+          {desktopStreamUrl && (
+            <>
+              <span aria-hidden className="h-3 w-px shrink-0 bg-line" />
+              <a
+                href={desktopStreamUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={e => e.stopPropagation()}
+                className="flex shrink-0 items-center gap-0.5 text-[11px] text-muted transition-colors duration-150 hover:text-fg"
+              >
+                {tx('新窗口')}
+                <ArrowUpRight size={11} />
+              </a>
+            </>
+          )}
+        </form>
+
+        <button
+          type="button"
+          onClick={() => void handleReturn()}
+          disabled={returning}
+          className="press h-[30px] shrink-0 rounded-lg bg-ink px-3 text-xs font-medium text-ink-fg transition-transform duration-150 active:scale-[0.96] disabled:opacity-50"
+        >
+          {tx('交还给糯糯')}
+        </button>
+
+        {closeButton}
+      </header>
+
+      {/* Direct-Manipulation 16:10 Viewport */}
+      <div className="relative flex aspect-[16/10] min-h-0 w-full items-center justify-center overflow-hidden bg-sunken max-sm:flex-1 max-sm:aspect-auto">
+        {useStreamIframe ? (
+          <iframe
+            key={iframeKey}
+            src={desktopStreamUrl!}
+            title={tx('云电脑桌面')}
+            className="block size-full border-0"
+            allow="clipboard-read; clipboard-write"
+          />
+        ) : connectingStream ? (
+          <div className="flex size-full items-center justify-center gap-2 text-xs text-faint">
+            <LoaderCircle size={15} className="animate-spin text-muted" />
+            <span>{tx('正在连接实时画面…')}</span>
+          </div>
+        ) : (
+          <div
+            onContextMenu={e => e.preventDefault()}
+            onPointerDown={onPointerDown}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerCancel}
+            onWheel={onWheel}
+            className="relative aspect-[16/10] max-h-full w-full touch-none overflow-hidden bg-sunken outline-none select-none"
+          >
+            <textarea
+              ref={viewportInputRef}
+              aria-label={tx('网页键盘输入')}
+              autoCapitalize="off"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+              onCompositionStart={() => { composingRef.current = true }}
+              onCompositionEnd={e => {
+                composingRef.current = false
+                const text = e.data || e.currentTarget.value
+                e.currentTarget.value = ''
+                if (text) void sendAction({ type: 'type', text })
+              }}
+              onChange={e => {
+                if (composingRef.current) return
+                const text = e.currentTarget.value
+                e.currentTarget.value = ''
+                if (text) void sendAction({ type: 'type', text })
+              }}
+              onPaste={e => {
+                e.preventDefault()
+                const text = e.clipboardData.getData('text/plain')
+                e.currentTarget.value = ''
+                if (text) void sendAction({ type: 'paste', text })
+              }}
+              onKeyDown={onViewportKeyDown}
+              className="pointer-events-none absolute top-0 left-0 size-px text-base opacity-0"
+            />
+            <LiveScreenshot
+              srcBase={screenshotPath(view.target)}
+              intervalMs={800}
+              refreshKey={refreshSeq}
+              alt={isDesktopRoot ? tx('云电脑桌面') : tx('浏览器画面')}
+              emptyLabel={isDesktopRoot ? tx('正在连接桌面…') : tx('正在连接浏览器…')}
+              className="pointer-events-none block size-full object-fill select-none"
+            />
+          </div>
+        )}
       </div>
-    </div>
+
+      {/* Quiet 32px Bottom Status Strip */}
+      <footer className="flex h-8 shrink-0 items-center gap-2 border-t border-line bg-sunken/50 px-4 text-[11px] text-muted">
+        <span
+          aria-hidden
+          className="size-1.5 shrink-0 rounded-full bg-ok"
+        />
+        <span className="min-w-0 flex-1 truncate">
+          {reason || (useStreamIframe
+            ? tx('实时交互连接 · 糯糯已暂停操作这一页，登录状态会自动留存')
+            : tx('糯糯已暂停操作这一页 · 登录状态会自动留存'))}
+        </span>
+        {(error || view.error) && <span role="alert" className="max-w-[45%] shrink-0 truncate text-danger">{error || view.error}</span>}
+      </footer>
+    </>
   )
 }

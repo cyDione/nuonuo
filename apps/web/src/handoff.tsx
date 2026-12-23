@@ -1,13 +1,17 @@
-/** Task-initiated browser takeover (NeedsYou handoff), powered by Figma section 34's BrowserTakeoverModal. */
-import { BrowserTakeoverModal, useBrowsers } from './browser'
+/** A task requesting help still opens in preview until the owner explicitly takes over. */
+import { useState } from 'react'
+import { api, type BrowserOpenResult } from './api'
+import { BrowserModal, useBrowsers } from './browser'
+import { BrowserSession, taskBrowserTarget } from './browser-session'
 
 export function HandoffModal({ ticketId, reason, onClose }: { ticketId: string; reason: string; onClose(): void }) {
   const browsers = useBrowsers(true)
-  if (browsers.isPending) return null
-  const pages = browsers.data?.pages ?? []
-  const computer = browsers.data?.computer ?? null
-  const cloudMatch = pages.find(p => p.kind === 'cloud' && (p.tab === ticketId || p.key.endsWith(`:${ticketId}`) || p.browser === 'desktop'))
-  const anyMatch = cloudMatch ?? pages.find(p => p.tab === ticketId || p.key === `local:${ticketId}` || p.key.endsWith(`:${ticketId}`))
-  const fallbackKey = computer?.hasDesktop ? `cloud:${computer.id}:desktop:browser` : `local:${ticketId}`
-  return <BrowserTakeoverModal targetKey={anyMatch?.key ?? fallbackKey} reason={reason} onClose={onClose} />
+  // Wait for the first refresh before pinning a possibly uncached task tab. Later polls keep the session mounted.
+  if (browsers.isPending || (browsers.isFetching && !browsers.isFetchedAfterMount)) return null
+  return <TaskPreview key={ticketId} target={taskBrowserTarget(ticketId, browsers.data)} reason={reason} onClose={onClose} />
+}
+
+function TaskPreview({ target, reason, onClose }: { target: BrowserOpenResult; reason: string; onClose(): void }) {
+  const [session] = useState(() => new BrowserSession(api.post, target))
+  return <BrowserModal session={session} reason={reason} onClose={onClose} />
 }
