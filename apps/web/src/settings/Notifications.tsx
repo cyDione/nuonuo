@@ -4,7 +4,7 @@
  */
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { api, type IdeaSettings, type NotifySettings } from '../api'
+import { api, type AttentionOverview, type IdeaSettings, type NotifySettings, type PauseAgreementView, type PauseRoutineView, type PauseSourceView, type PauseTaskView } from '../api'
 import { notificationsEnabled, setNotifications } from '../live'
 import { usePersona } from '../persona'
 import { desktop, isMacDesktop } from '../shell'
@@ -18,6 +18,7 @@ const CADENCE: Record<IdeaSettings['cadence'], string> = { daily: tx('每天早�
 export function Notifications() {
   const persona = usePersona()
   const notify = useNotify()
+  const attention = useQuery({ queryKey: ['attention'], queryFn: () => api.get<AttentionOverview>('/attention'), retry: false })
   const ideas = useQuery({ queryKey: ['ideas'], queryFn: () => api.get<{ settings: IdeaSettings }>('/ideas') }).data?.settings
   const [browser, setBrowser] = useState(notificationsEnabled())
   const supported = typeof Notification !== 'undefined'
@@ -29,9 +30,25 @@ export function Notifications() {
   })
   const s = notify.data?.settings
   if (!s) return <Page title={tx('通知')}><div /></Page>
-  const toggle = (key: keyof Omit<NotifySettings, 'quiet' | 'tone'>, label: string, sub?: string) =>
+  const toggle = (key: keyof Omit<NotifySettings, 'quiet' | 'tone' | 'muted'>, label: string, sub?: string) =>
     <Row label={label} sub={sub}><Toggle label={label} checked={s[key]} onChange={v => notify.save({ [key]: v })} /></Row>
+  const muted = Boolean(s.muted)
+  const impact = attention.data?.muteImpact
   return <Page title={tx('通知')}>
+    <Section title={tx('静音')} foot={tx('「静音」只停普通提醒；「暂停后台检查」会停止选中范围的定时读取、事件复核和模型调用，在右侧「活动」里按范围设置。')}>
+      <Row label={tx('静音')} sub={tx('只停普通提醒；定时检查、模型复核、站内结果和审批照常')}>
+        <Toggle label={tx('静音')} checked={muted} onChange={v => notify.save({ muted: v })} />
+      </Row>
+      <div className={`rounded-xl px-3 py-2.5 text-[12px] leading-5 ${muted ? 'bg-warn-soft text-warn' : 'bg-sunken text-muted'}`}>
+        {muted ? tx('已静音：普通提醒已停止，后台检查与站内结果照常更新。') : tx('普通提醒开启：普通变化会在对话停顿或下一次晨报汇总告知。')}
+      </div>
+      <div className="space-y-1 rounded-xl bg-sunken px-3 py-2.5 text-[12px] leading-5 text-muted">
+        <div className="break-words">{tx('停：普通横幅与聊天渠道提醒')}</div>
+        <div className="break-words">{tx('照常：定时读取与核实、模型复核与起草、站内动态与跟进结果')}</div>
+        <div className="break-words">{tx('不受影响：等你确认的审批、手动测试通知')}</div>
+        {impact && <AgreementList followups={impact.agreements.followups} routines={impact.agreements.routines} sources={impact.agreements.sources} tasks={impact.agreements.tasks} />}
+      </div>
+    </Section>
     {!desktop && <Section title={tx('这个浏览器')} foot={tx('网页在后台时，用系统通知告诉你；在前台时不打扰。')}>
       <Row label={tx('允许这个浏览器弹通知')} sub={!supported ? tx('这个浏览器不支持通知') : browser ? tx('已允许') : tx('打开后浏览器会问你一次')}>
         <Toggle label={tx('允许这个浏览器弹通知')} disabled={!supported} checked={browser} onChange={async on => setBrowser(await setNotifications(on))} />
@@ -61,4 +78,29 @@ export function Notifications() {
       </Row>
     </Section>
   </Page>
+}
+
+/** Compact list of agreements affected by mute / pause, readable on narrow screens. */
+export function AgreementList({ followups, routines, sources, tasks = [] }: { followups: PauseAgreementView[]; routines: PauseRoutineView[]; sources: PauseSourceView[]; tasks?: PauseTaskView[] }) {
+  if (!followups.length && !routines.length && !sources.length && !tasks.length) return <div className="text-faint">{tx('没有受影响的约定')}</div>
+  return <div className="mt-1 space-y-1 border-t border-line pt-1.5">
+    <div className="text-[11px] text-faint">{tx('涉及的约定')}</div>
+    {followups.map(f => <div key={f.id} className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+      <span className="shrink-0 rounded-full bg-card px-2 py-0.5 text-[11px] text-fg">{tx('跟进')}</span>
+      <span className="min-w-0 break-all">{f.targetLabel || f.targetEmail}</span>
+      {f.paused && <span className="shrink-0 text-[11px] text-warn">{tx('已暂停')}</span>}
+    </div>)}
+    {routines.map(r => <div key={r.id} className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+      <span className="shrink-0 rounded-full bg-card px-2 py-0.5 text-[11px] text-fg">{tx('定时任务')}</span>
+      <span className="min-w-0 break-all">{r.name} · {r.schedule}</span>
+    </div>)}
+    {sources.map(src => <div key={src.id} className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+      <span className="shrink-0 rounded-full bg-card px-2 py-0.5 text-[11px] text-fg">{tx('来源')}</span>
+      <span className="min-w-0 break-all">{src.title}</span>
+    </div>)}
+    {tasks.map(t => <div key={t.id} className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+      <span className="shrink-0 rounded-full bg-card px-2 py-0.5 text-[11px] text-fg">{tx('任务')}</span>
+      <span className="min-w-0 break-all">{t.title}</span>
+    </div>)}
+  </div>
 }

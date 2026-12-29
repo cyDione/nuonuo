@@ -502,6 +502,13 @@ export function createLiveController(deps: LiveControllerDeps) {
         break
       case 'feed.updated':
         void qc.invalidateQueries({ queryKey: ['feed'] })
+        void qc.invalidateQueries({ queryKey: ['digest'] })
+        break
+      case 'pause.updated':
+        void qc.invalidateQueries({ queryKey: ['attention'] })
+        void qc.invalidateQueries({ queryKey: ['tickets'] })
+        void qc.invalidateQueries({ queryKey: ['digest'] })
+        void qc.invalidateQueries({ queryKey: ['notify'] })
         break
       case 'activity.updated':
         soon('activity', () => { void qc.invalidateQueries({ queryKey: ['activity'] }) }, 500)

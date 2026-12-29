@@ -5,7 +5,7 @@
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
-import { api, type IdeaSettings, type NotifySettings, type ProactiveSettings } from '../api'
+import { api, type AttentionOverview, type IdeaSettings, type NotifySettings, type ProactiveSettings } from '../api'
 import { useMood } from '../mood'
 import { cx } from '../ui'
 import { Area, Block, Btn, Choice, Foot, NumberInput, Page, Row, SaveBar, Section, TextInput, Toggle } from './kit'
@@ -26,6 +26,7 @@ export function AssistantPage() {
     onSettled: () => { qc.invalidateQueries({ queryKey: ['proactive'] }); qc.invalidateQueries({ queryKey: ['activity'] }) },
   })
   const ideas = useQuery({ queryKey: ['ideas'], queryFn: () => api.get<{ settings: IdeaSettings }>('/ideas') }).data?.settings
+  const attention = useQuery({ queryKey: ['attention'], queryFn: () => api.get<AttentionOverview>('/attention'), retry: false }).data
   const { view: mood, update: toggleMood } = useMood()
   const setCadence = useMutation({
     mutationFn: (cadence: IdeaSettings['cadence']) => api.put('/settings/ideas', { cadence }),
@@ -94,6 +95,9 @@ export function AssistantPage() {
           <input type="time" aria-label={tx('到')} value={quiet.to} onChange={e => e.target.value && setQuiet({ to: e.target.value })} className="h-[30px] rounded-[8px] border border-line bg-card px-1.5 text-[13px] outline-none" />
         </span>
         <Toggle label={tx('安静时间')} checked={quiet.on} onChange={on => setQuiet({ on })} />
+      </Row>}
+      {attention && <Row label={tx('提醒与后台检查')} sub={attention.muted ? tx('已静音：普通提醒停止，后台检查照常') : tx('普通提醒开启；静音只停普通提醒，暂停后台检查在右侧「活动」里按范围设。')}>
+        <span className={cx('text-[12px]', attention.muted ? 'text-warn' : 'text-faint')}>{attention.pauses.length ? tx('已暂停 {0} 项后台检查', attention.pauses.length) : tx('无暂停')}</span>
       </Row>}
     </Section>
     {saveProactive.error && strategy === s.strategy && <Foot><span className="text-danger">{(saveProactive.error as Error).message}</span></Foot>}

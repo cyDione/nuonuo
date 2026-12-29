@@ -14,7 +14,10 @@ import {
 import { tx } from './i18n'
 import { moodOf, statusLine } from './persona'
 import {
+  GroupedQuestions,
+  NeedsYou,
   approvalsToTickets,
+  canWriteTaskScopes,
   computeTicketRunning,
   fetchTicketsWithFallback,
   renderApprovalCard,
@@ -254,6 +257,15 @@ describe('PR2: ended ticket precedence, lightweight approvals fallback, Approval
           confirm: '确认发布',
         },
         standing: false,
+        details: {
+          object: '本机命令',
+          action: '发布包',
+          content: 'npm publish',
+          attachments: [{ path: '/tmp/pkg.tgz', name: 'pkg.tgz', exists: true, size: 512, sha256: 'abcdef1234567890' }],
+          amount: '$12',
+          rows: [{ label: '对象', value: '本机命令' }, { label: '动作', value: '发布包' }],
+          truncated: false,
+        },
       },
     ]
 
@@ -280,9 +292,15 @@ describe('PR2: ended ticket precedence, lightweight approvals fallback, Approval
           id: 'apv_1',
           command: 'npm publish',
           card: expect.objectContaining({ title: '发布到 npm', confirm: '确认发布' }),
+          details: expect.objectContaining({ object: '本机命令', amount: '$12' }),
         }),
       ],
     })
+    const qcApv = new QueryClient()
+    const apvHtml = renderToStaticMarkup(createElement(QueryClientProvider, { client: qcApv }, renderApprovalCard(lightRes.tickets[0]!)))
+    expect(apvHtml).toContain(tx('真实参数'))
+    expect(apvHtml).toContain('pkg.tgz')
+    expect(apvHtml).toContain('$12')
 
     // Also gracefully falls back when `/tickets` returns 403 even if scopes wasn't pre-filtered
     calls.length = 0
@@ -341,6 +359,85 @@ describe('PR2: ended ticket precedence, lightweight approvals fallback, Approval
 
     const waitingTicket = baseTicket({ stage: 'person/approve', ended: null })
     expect(statusLine([waitingTicket], 'running').tone).toBe('waiting')
+  })
+
+  it('OBS-R1-1: GroupedQuestions and NeedsYou hide 稍后处理 for chat+tasks:read devices and for already-deferred tickets while preserving option & custom reply controls', () => {
+    const qc = new QueryClient()
+    const undeferred = baseTicket({
+      id: 'tkt_q_open',
+      title: '格式选择',
+      stage: 'person/answer',
+      ended: null,
+      attention: { question: '要哪种格式？', options: ['A', 'B'], recommended: 'B', reason: 'B 更清晰', at: 10 },
+      attentionDeferredAt: null,
+    })
+    const alreadyDeferred = baseTicket({
+      id: 'tkt_q_def',
+      title: '颜色选择',
+      stage: 'person/answer',
+      ended: null,
+      attention: { question: '要哪种颜色？', options: ['红', '蓝'], at: 20 },
+      attentionDeferredAt: 1_700_000_000_000,
+    })
+
+    // 1. Writer/admin scope: undeferred group renders 稍后处理.
+    const canWrite = canWriteTaskScopes(['chat', 'tasks:read', 'tasks:write'])
+    expect(canWrite).toBe(true)
+    const writerOpenHtml = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client: qc },
+        createElement(GroupedQuestions, {
+          tickets: [undeferred],
+          onAnswer: () => undefined,
+          ...(canWrite ? { onDefer: () => undefined } : {}),
+        }),
+      ),
+    )
+    expect(writerOpenHtml).toContain(tx('稍后处理'))
+    expect(writerOpenHtml).toContain(`B · ${tx('建议')}`)
+    expect(writerOpenHtml).toContain(tx('自己写'))
+
+    // 2. Expanded deferred group (even if onDefer were passed defensively): never repeats 稍后处理, keeps answer controls.
+    const deferredWithCallbackHtml = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client: qc },
+        createElement(GroupedQuestions, {
+          tickets: [alreadyDeferred],
+          onAnswer: () => undefined,
+          onDefer: () => undefined,
+        }),
+      ),
+    )
+    expect(deferredWithCallbackHtml).not.toContain(tx('稍后处理'))
+    expect(deferredWithCallbackHtml).toContain('红')
+    expect(deferredWithCallbackHtml).toContain(tx('自己写'))
+
+    const needsYouDeferredHtml = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client: qc },
+        createElement(NeedsYou, {
+          t: alreadyDeferred,
+          onAnswer: () => undefined,
+          onDefer: () => undefined,
+        }),
+      ),
+    )
+    expect(needsYouDeferredHtml).not.toContain(tx('稍后处理'))
+    expect(needsYouDeferredHtml).toContain('红')
+
+    // 3. Read-only task device (chat + tasks:read, no tasks:write/admin): hides 稍后处理 in both groups, keeps reply controls.
+    const readOnlyCanWrite = canWriteTaskScopes(['chat', 'tasks:read'])
+    expect(readOnlyCanWrite).toBe(false)
+    const readOnlyHtml = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client: qc },
+        createElement(GroupedQuestions, {
+          tickets: [undeferred, alreadyDeferred],
+          onAnswer: () => undefined,
+          ...(readOnlyCanWrite ? { onDefer: () => undefined } : {}),
+        }),
+      ),
+    )
+    expect(readOnlyHtml).not.toContain(tx('稍后处理'))
+    expect(readOnlyHtml).toContain(`B · ${tx('建议')}`)
+    expect(readOnlyHtml).toContain('红')
+    expect(readOnlyHtml).toContain(tx('自己写'))
   })
 })
 
@@ -514,5 +611,37 @@ describe('worker.part batching, dirty-write prevention, visibility & asset helpe
     expect(
       normalizeEntryAsset('<link rel="stylesheet" href="./assets/index-CSS123.css">'),
     ).toBeUndefined()
+  })
+})
+
+describe('P2-R2 B6/N5: feed.updated and pause.updated invalidation', () => {
+  it('invalidates digest on feed.updated and attention/tickets/digest/notify on pause.updated (non-admin devices too)', async () => {
+    const { qc, invalidated } = makeFakeQc()
+    let emitFrame: ((event: string, data: string, id?: string) => void) | undefined
+    const controller = createLiveController({
+      qc,
+      isReady: () => true,
+      onReadySideEffects: () => {},
+      fetchState: async () => ({ cursor: 'b1b2c3d4:1', bootId: 'b1b2c3d4', serverTime: 1, router: { state: 'idle' }, activeTickets: [], pendingApprovals: [] }),
+      streamSSE: async (_path, onEvent, signal) => {
+        emitFrame = onEvent
+        await new Promise<void>(resolve => {
+          if (signal.aborted) { resolve(); return }
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+      },
+    })
+    controller.start()
+    emitFrame!('ready', JSON.stringify({ bootId: 'b1b2c3d4', cursor: 'b1b2c3d4:1', replayed: false }), 'b1b2c3d4:1')
+    await new Promise(r => setTimeout(r, 10))
+    invalidated.length = 0
+    emitFrame!('message', JSON.stringify({ type: 'feed.updated' }), 'b1b2c3d4:2')
+    await new Promise(r => setTimeout(r, 10))
+    expect(invalidated).toEqual(expect.arrayContaining([['feed'], ['digest']]))
+    invalidated.length = 0
+    emitFrame!('message', JSON.stringify({ type: 'pause.updated' }), 'b1b2c3d4:3')
+    await new Promise(r => setTimeout(r, 10))
+    expect(invalidated).toEqual(expect.arrayContaining([['attention'], ['tickets'], ['digest'], ['notify']]))
+    controller.stop()
   })
 })

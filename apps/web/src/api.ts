@@ -90,7 +90,7 @@ export interface Health { ok: boolean; version: string; protocol?: string; webUi
 export type Stage = 'person/approve' | 'person/answer' | 'person/blocked' | 'person/failed' | 'queued' | 'working' | 'idle' | 'ended'
 export type StepIconKind = 'file' | 'terminal' | 'web' | 'settings' | 'memory' | 'error' | 'check'
 export interface CurrentStep { tool: string; label: string; status: 'running' | 'done' | 'failed'; command?: string }
-export interface Report { status: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; summary: string; humanAction?: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface }; at: number }
+export interface Report { status: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; summary: string; humanAction?: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface; recommended?: string; reason?: string }; at: number }
 export type ApprovalStatus = 'pending' | 'approved' | 'executing' | 'executed' | 'interrupted' | 'denied' | 'expired'
 export interface ApprovalItem {
   id: string
@@ -107,7 +107,18 @@ export interface ApprovalItem {
   createdAt: number
   card?: ApprovalCard | null
   standing?: boolean
+  /** AC-11b deterministic facts extracted by review.ts (never model-generated). */
+  details?: ApprovalDetails | null
   input?: { command?: string; summary?: string; card?: ApprovalCard | null; standing?: boolean; [k: string]: unknown }
+}
+export interface ApprovalDetails {
+  object: string
+  action: string
+  content: string
+  attachments: { path: string; name: string; exists: boolean; size: number | null; sha256: string | null }[]
+  amount: string | null
+  rows: { label: string; value: string }[]
+  truncated: boolean
 }
 export interface V1StateTicketSummary {
   id: string
@@ -125,10 +136,88 @@ export interface V1StateSnapshot {
   activeTickets: V1StateTicketSummary[]
   pendingApprovals: ApprovalItem[]
 }
+export type FollowupStatus = 'waiting' | 'checking' | 'draft_delivered' | 'replied_silent' | 'replied_expired' | 'needs_decision' | 'unverifiable' | 'cancelled' | 'handled'
+export interface TicketFollowupSummary {
+  id: string
+  version: number
+  status: FollowupStatus
+  targetEmail: string
+  targetLabel: string
+  dueAt: number
+  timezone: string
+  lastVerifiedAt: number | null
+  detail: string | null
+  outcomeReason: string | null
+  canReschedule: boolean
+  canCancel: boolean
+  canRedraft: boolean
+  canRestartFromFollowupSent: boolean
+  recommendedDueAt?: number
+  recommendedReason?: string
+  paused?: boolean
+  threadUrl?: string
+}
+export interface FollowupResultMeta {
+  id: string
+  version: number
+  kind: 'draft' | 'draft_failed' | 'needs_decision' | 'unverifiable'
+  status: FollowupStatus
+  targetEmail: string
+  targetLabel: string
+  subject: string
+  threadUrl: string | null
+  dueAt: number
+  timezone: string
+  lastVerifiedAt: number
+  outcomeReason: string | null
+  detail: string | null
+  draftFailed?: boolean
+  expired?: boolean
+  resentAnchorMessageId?: string
+  resentAnchorSentAt?: number
+  recommendedDueAt?: number
+  recommendedReason?: string
+}
+export interface FollowupSettings { enabled: boolean; halted: boolean; updatedAt: number }
+export interface FollowupStats { events: Record<string, number>; failures: Record<string, number>; updatedAt: number }
+export interface FollowupSettingsResponse { settings: FollowupSettings; stats?: FollowupStats }
+export type PauseKind = 'source' | 'followup' | 'routine' | 'proactive' | 'task'
+export interface PauseScope { kind: PauseKind; targetId?: string; reason?: string }
+export interface BackgroundPause {
+  id: string; kind: PauseKind; targetId: string; scopeKey: string; reason: string | null
+  pausedAt: number; pausedBy: string; resumedAt: number | null; active: boolean; version: number; createdAt: number; updatedAt: number
+}
+export interface PauseAgreementView {
+  id: string; ticketId: string; source: string; status: string; version: number; targetLabel: string; targetEmail: string
+  dueAt: number; timezone: string; paused: boolean; threadUrl?: string
+}
+export interface PauseRoutineView { id: string; name: string; schedule: string; enabled: boolean; next: number | null }
+export interface PauseSourceView { id: string; title: string; enabled: boolean; authorized?: boolean }
+export interface PauseTaskView { id: string; title: string; source: string; stage: string }
+export interface PauseImpact {
+  scopes: { kind: PauseKind; targetId: string; scopeKey: string }[]
+  sources: PauseSourceView[]; followups: PauseAgreementView[]; routines: PauseRoutineView[]; tasks: PauseTaskView[]; proactive: boolean
+  unaffected: { otherSources: PauseSourceView[]; manualWork: true; approvals: true }
+}
+export interface MuteImpact {
+  muted: boolean; ordinaryReminders: boolean; checksContinue: true; siteResultsContinue: true; approvalsUnaffected: true
+  agreements: { followups: PauseAgreementView[]; routines: PauseRoutineView[]; sources: PauseSourceView[]; tasks: PauseTaskView[] }
+}
+export interface AttentionOverview {
+  epoch: number; muted: boolean; pauses: (BackgroundPause & { impact: PauseImpact })[]; muteImpact: MuteImpact
+  agreements: MuteImpact['agreements']
+}
+export interface PauseResumeResult { scopeKey?: string; id?: string; status: 'resumed' | 'unverifiable' | 'cancelled' | 'still_paused' | 'disabled' | 'rescheduled' | 'preserved'; detail?: string }
+export interface DigestMatter {
+  id: string; matterKey: string; source: string; title: string; text: string
+  card: { label?: string; value: number; was?: number; unit?: string; note?: string; series?: number[] } | null
+  kind: 'price' | 'feed'; checkedAt: number; version: number; status: string
+}
 export interface Ticket {
   id: string; title: string; name: string; note: string | null; stage: Stage; stageLabel: string; conversationId: string | null; source: string; directory: string
-  latestReport: Report | null; attention: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface; at: number } | null
-  approvals: { id: string; command: string; reason: string; risk: string; status?: ApprovalStatus; createdAt: number; card?: ApprovalCard | null; standing?: boolean }[]
+  latestReport: Report | null; attention: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface; recommended?: string; reason?: string; at: number } | null
+  attentionDeferredAt?: number | null
+  approvals: { id: string; command: string; reason: string; risk: string; status?: ApprovalStatus; createdAt: number; card?: ApprovalCard | null; standing?: boolean; details?: ApprovalDetails | null }[]
   ended: { at: number; by: string; outcome: 'completed' | 'stopped' | 'dropped'; reason?: string } | null; createdAt: number; updatedAt: number
   proactive: boolean; why: string | null
   kind?: 'ticket' | 'action'
@@ -137,6 +226,8 @@ export interface Ticket {
   iconKind?: StepIconKind
   runningJobs?: number
   cardSummary?: string
+  followup?: TicketFollowupSummary
+  followupTask?: boolean
 }
 export interface Artifact { id: string; ticketId: string; path: string; name: string; size: number; createdAt: number; title: string; conversationId: string | null; text: boolean }
 export interface ActivityEvent { id: string; source: string; actor: string; human: boolean; at: number; text: string; url: string | null; conversationId: string | null; thread: string
@@ -271,10 +362,10 @@ export type Level = 'allow' | 'review' | 'ask' | 'deny'
 export interface ReviewSettings { external: Level; destructive: Exclude<Level, 'allow'>; mode: 'model' | 'ask'; rules: string[]; allow: string[]; deny: string[] }
 export interface AuditEntry { id: number; at: number; ticketId: string | null; actor: string; action: string; tool: string | null; input: string | null; risk: string | null; decision: string; reason: string | null }
 export interface Persona { name: string; avatar: string; color: string; personality: string; limits: string[]; role: 'all' | 'life' | 'work' | 'study'; language: 'zh' | 'en' | 'auto' }
-export interface NotifySettings { message: boolean; price: boolean; feed: boolean; ideas: boolean; banner: boolean; sound: boolean; tone: 'nuonuo' | 'system'; badge: boolean; quiet: { on: boolean; from: string; to: string } }
+export interface NotifySettings { message: boolean; price: boolean; feed: boolean; ideas: boolean; banner: boolean; sound: boolean; tone: 'nuonuo' | 'system'; badge: boolean; muted?: boolean; quiet: { on: boolean; from: string; to: string } }
 export interface PrivacySettings { keep: 'forever' | '365' | '90' | '30' }
 export interface UpdatePrefs { auto: boolean; channel: 'stable' | 'beta'; install: boolean }
-export interface Notice { type: 'notice'; id: string; kind: 'message' | 'price' | 'feed' | 'ideas' | 'approval' | 'test'; title: string; body: string; hash: string; silent: boolean; chime: boolean }
+export interface Notice { type: 'notice'; id: string; kind: 'message' | 'price' | 'feed' | 'ideas' | 'approval' | 'test'; title: string; body: string; hash: string; silent: boolean; chime: boolean; category?: 'approval' | 'agreement' | 'ordinary'; checkedAt?: number }
 
 export type ServerEvent =
   | { type: 'message.created'; conversationId: string; messageId: string; message?: Message }
@@ -293,6 +384,7 @@ export type ServerEvent =
   | { type: 'ideas.updated' }
   | { type: 'settings.updated'; keys: string[] }
   | { type: 'prefs.updated'; patch: Record<string, unknown> }
+  | { type: 'pause.updated' }
 
 type FieldLinks = { links?: { label: string; href: string }[] }
 export type FieldSpec = FieldLinks & (

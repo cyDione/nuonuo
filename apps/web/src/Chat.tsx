@@ -10,17 +10,18 @@ import { Particles, ParticlesEffect } from '@animate-ui/react/primitives/effects
 import { SplittingText } from '@animate-ui/react/primitives/texts/splitting'
 import { AlarmClock, AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Check, ChevronDown, ChevronLeft, Copy, ExternalLink, FileText, Layers, Mic, Paperclip, Pencil, Plane, Plus, Reply, RotateCcw, Scale, Square, Tag, Undo2, Upload as UploadIcon, type LucideIcon } from 'lucide-react'
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { getConnection, useConnection } from './connection'
 import { getPrefs, usePrefs } from './prefs'
 import { api, ApiError, safeExternalUrl, upload, type Artifact, type Conversation, type Message, type NuonuoSurface, type RolesResponse, type Upload } from './api'
 import { computeAwaitingDelivery, filterVisibleMessages, INITIAL_VISIBLE_MESSAGES, LOAD_MORE_STEP, MemoMarkdown, sliceMessageWindow } from './chat-perf'
-import { ChatCard, Compacted, FindBar, OpenChip, PendingFiles, QuoteBar, QuoteInBubble, SentFiles, type Pending } from './chatparts'
+import { ChatCard, Compacted, FindBar, FollowupCard, OpenChip, PendingFiles, QuoteBar, QuoteInBubble, SentFiles, type Pending } from './chatparts'
 import { SurfaceView } from './surface'
 import { getLiveState, pendingReplyPollInterval, useLive } from './live'
 import { Avatar, usePersona } from './persona'
 import { go } from './route'
 import { togglePane, usePanes } from './shell'
 import { Onboarding, useOnboarding } from './onboarding'
-import { LearnedNote, NeedsYou, needsOwner, useTickets, type Learned } from './tasks'
+import { GroupedQuestions, LearnedNote, NeedsYou, canWriteTaskScopes, groupOwnerAsks, needsOwner, useTickets, type Learned } from './tasks'
 import { SourceIcon, SourceName } from './icons'
 import { cx } from './ui'
 import { locale, tx } from './i18n'
@@ -72,6 +73,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
   const [finding, setFinding] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [note, setNote] = useState<string | null>(null)
+  const [showDeferred, setShowDeferred] = useState(false)
   const [windowState, setWindowState] = useState<{ id: string | undefined; limit: number }>({ id, limit: INITIAL_VISIBLE_MESSAGES })
   const visibleLimit = windowState.id === id ? windowState.limit : INITIAL_VISIBLE_MESSAGES
   const composerRef = useRef<ComposerHandle>(null)
@@ -96,6 +98,37 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     const ended = all.filter(t => t.stage === 'ended').sort((a, b) => (b.ended?.at ?? 0) - (a.ended?.at ?? 0))[0]
     return { all, asks, working, ended }
   }, [tickets.data?.tickets, id])
+  const connScopes = useConnection().scopes
+  const canWriteTasks = canWriteTaskScopes(connScopes)
+  const askGroups = useMemo(() => groupOwnerAsks(asks), [asks])
+  const deferAsk = async (ticketId: string) => {
+    if (!canWriteTaskScopes(getConnection().scopes)) return
+    try {
+      await api.post(`/tickets/${encodeURIComponent(ticketId)}/attention/defer`, {})
+      qc.invalidateQueries({ queryKey: ['tickets'] })
+      qc.invalidateQueries({ queryKey: ['ticket', ticketId] })
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : String(e))
+    }
+  }
+  const answerAsk = async (text: string, ticketId: string, asOption = false) => {
+    if (!id || !canWriteTaskScopes(getConnection().scopes)) {
+      await send(text, ticketId)
+      return
+    }
+    setError(null)
+    try {
+      await api.post(`/tickets/${encodeURIComponent(ticketId)}/answer`, asOption ? { option: text } : { text })
+      atBottom.current = true
+      setLastSentAt(Date.now())
+      void qc.invalidateQueries({ queryKey: ['tickets'] })
+      void qc.invalidateQueries({ queryKey: ['ticket', ticketId] })
+      void qc.invalidateQueries({ queryKey: ['messages', id] })
+      void qc.invalidateQueries({ queryKey: ['conversations'] })
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : tx('发送失败：{0}', (e as Error).message))
+    }
+  }
   const renderedSurfaceIds = useMemo(
     () =>
       new Set(
@@ -187,6 +220,10 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
           messages: [message],
         })
         qc.invalidateQueries({ queryKey: ['conversations'] })
+      if (replyTo) {
+        void qc.invalidateQueries({ queryKey: ['tickets'] })
+        void qc.invalidateQueries({ queryKey: ['ticket', replyTo] })
+      }
         go(`/c/${conversation.id}`)
       } catch (e) {
         setError(e instanceof ApiError ? e.message : tx('发送失败：{0}', (e as Error).message))
@@ -209,6 +246,10 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
         void qc.cancelQueries({ queryKey: key }).finally(() => qc.invalidateQueries({ queryKey: key }))
       }
       qc.invalidateQueries({ queryKey: ['conversations'] })
+      if (replyTo) {
+        void qc.invalidateQueries({ queryKey: ['tickets'] })
+        void qc.invalidateQueries({ queryKey: ['ticket', replyTo] })
+      }
     } catch (e) {
       setError(e instanceof ApiError ? e.message : tx('发送失败：{0}', (e as Error).message))
     }
@@ -410,10 +451,17 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
           })}
           {busy && <div className="mt-4"><Bubble fresh><Typing /></Bubble></div>}
           {learned.map(l => <div key={l.id} className="anim-rise mt-2"><LearnedNote l={l} name={persona.name} onUndone={() => setLearned(v => v.filter(x => x.id !== l.id))} /></div>)}
-          {asks.map(t => {
+          {askGroups.priority.map(t => {
             const hideSurface = Boolean(t.attention?.surface && renderedSurfaceIds.has(t.attention.surface.surfaceId))
-            return <div key={t.id} className="anim-rise mt-2 max-w-[min(100%,580px)]"><NeedsYou t={t} hideSurface={hideSurface} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => send(text, ticketId)} onEdit={v => composerRef.current?.setDraft(v, true)} /></div>
+            return <div key={t.id} className="anim-rise mt-2 max-w-[min(100%,580px)]"><NeedsYou t={t} hideSurface={hideSurface} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => void answerAsk(text, ticketId, true)} onEdit={v => composerRef.current?.setDraft(v, true)} /></div>
           })}
+          {askGroups.questions.length > 0 && <div className="anim-rise mt-2 max-w-[min(100%,580px)]">
+            <GroupedQuestions tickets={askGroups.questions} renderedSurfaceIds={renderedSurfaceIds} onAnswer={(text, ticketId, asOption) => void answerAsk(text, ticketId, asOption)} {...(canWriteTasks ? { onDefer: deferAsk } : {})} onEdit={v => composerRef.current?.setDraft(v, true)} />
+          </div>}
+          {askGroups.deferred.length > 0 && <div className="anim-rise mt-2 max-w-[min(100%,580px)] rounded-2xl bg-sunken/70 px-4 py-2.5 text-xs text-muted">
+            <button type="button" onClick={() => setShowDeferred(v => !v)} className="press hover:text-fg">{tx('已稍后处理 {0} 项，活动栏里仍可查看', askGroups.deferred.length)} · {showDeferred ? tx('收起') : tx('显示')}</button>
+            {showDeferred && <div className="mt-2"><GroupedQuestions tickets={askGroups.deferred} renderedSurfaceIds={renderedSurfaceIds} onAnswer={(text, ticketId, asOption) => void answerAsk(text, ticketId, asOption)} onEdit={v => composerRef.current?.setDraft(v, true)} /></div>}
+          </div>}
         </div>}
     </div>
     {behind && <button onClick={() => toBottom(true)} className="anim-pop press absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full bg-ink px-3.5 py-1.5 text-xs font-medium text-ink-fg shadow-lg"><ArrowDown size={13} />{tx('新消息')}</button>}
@@ -533,6 +581,15 @@ function sameMessageRender(a: Message, b: Message): boolean {
     am.quote?.text === bm.quote?.text &&
     am.card?.type === bm.card?.type &&
     am.card?.app === bm.card?.app &&
+    am.followup?.version === bm.followup?.version &&
+    am.followup?.status === bm.followup?.status &&
+    am.followup?.kind === bm.followup?.kind &&
+    am.followup?.expired === bm.followup?.expired &&
+    am.followup?.lastVerifiedAt === bm.followup?.lastVerifiedAt &&
+    am.followup?.detail === bm.followup?.detail &&
+    am.followup?.dueAt === bm.followup?.dueAt &&
+    am.followup?.timezone === bm.followup?.timezone &&
+    am.followup?.outcomeReason === bm.followup?.outcomeReason &&
     am.open?.route === bm.open?.route &&
     am.open?.label === bm.open?.label &&
     sameStringArray(am.bubbles, bm.bubbles) &&
@@ -656,6 +713,7 @@ function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { 
       </div>
     </div>}
   </div>
+  if (m.meta?.followup) return <div className={cx('msg', fresh && 'anim-rise')}><FollowupCard m={m} /></div>
   const surface = m.surface ?? (m.meta?.surface as NuonuoSurface | undefined)
   return <div className="msg space-y-1.5">
     {m.content.trim().length > 0 && (bubbles.length > 1 ? <div className="space-y-1.5">

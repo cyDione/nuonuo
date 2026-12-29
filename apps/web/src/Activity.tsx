@@ -8,7 +8,8 @@ import { SlidingNumber } from '@animate-ui/react/primitives/texts/sliding-number
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell, Bookmark, Calendar, ChartLine, CloudSun, Heart, House, LineChart, Mail, Newspaper, Package, Plane, Tag, ThumbsDown, ThumbsUp, TrendingDown, TrendingUp, Wifi, X, type LucideIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { api, type ActivityEvent, type FeedIcon, type FeedItem } from './api'
+import { api, type ActivityEvent, type DigestMatter, type FeedIcon, type FeedItem } from './api'
+import { getConnection } from './connection'
 import { openTask } from './live'
 import { Avatar, usePersona } from './persona'
 import { SourceIcon, SourceName } from './icons'
@@ -38,6 +39,8 @@ export function Activity() {
   // Opening the page is seeing it: the dot on the 动态 tab goes away.
   useEffect(() => { if (feed?.unseen) void api.post('/feed/seen').then(() => qc.invalidateQueries({ queryKey: ['feed'] })) }, [feed?.unseen])
 
+  const digest = useQuery({ queryKey: ['digest'], queryFn: () => api.get<{ matters: DigestMatter[]; count: number }>('/digest'), retry: false })
+  const [digestNotice, setDigestNotice] = useState<string | null>(null)
   const [onlySaved, setOnlySaved] = useState(false)
   const [undo, setUndo] = useState<FeedItem | null>(null)
   useEffect(() => { if (!undo) return; const t = setTimeout(() => setUndo(null), 5_000); return () => clearTimeout(t) }, [undo])
@@ -75,6 +78,8 @@ export function Activity() {
           <Bookmark size={13} fill={onlySaved ? 'currentColor' : 'none'} />{tx('收藏 {0}', savedCount)}</button>}
       </header>
 
+      {digest.data && (digest.data.count > 0 || digestNotice) && <DigestPanel matters={digest.data.matters} notice={digestNotice} onNotice={setDigestNotice} />}
+
       {groups.map((g, gi) => <section key={g.day} className="mt-8">
         <h2 className="mb-2.5 text-xs text-muted">{g.day}</h2>
         <div className="space-y-3">
@@ -94,6 +99,48 @@ export function Activity() {
     {undo && <Toast key={undo.id} text={tx('好，「{0}」这类以后少告诉你一些', undo.title.length > 12 ? undo.title.slice(0, 12) + '…' : undo.title)}
       onUndo={() => { void api.post(`/feed/${undo.id}/react`, { reaction: null }).then(() => qc.invalidateQueries({ queryKey: ['feed'] })); setUndo(null) }} />}
   </div>
+}
+
+const digestChecked = (at: number) => { const d = new Date(at); const pad = (n: number) => String(n).padStart(2, '0'); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}` }
+const digestFact = (m: DigestMatter) => m.card
+  ? `${m.card.label ? `${m.card.label} · ` : ''}${m.card.unit === '¥' ? '¥' : ''}${m.card.value}${m.card.unit && m.card.unit !== '¥' ? m.card.unit : ''}${m.card.note ? ` · ${m.card.note}` : ''}`
+  : (m.text || m.title)
+
+/** In-site summary entry: latest valid ordinary changes waiting for a pause or the next morning digest. */
+function DigestPanel({ matters, notice, onNotice }: { matters: DigestMatter[]; notice: string | null; onNotice(text: string | null): void }) {
+  const qc = useQueryClient()
+  const scopes = getConnection().scopes
+  const canWrite = scopes.includes('admin') || scopes.includes('tasks:write')
+  const consume = useMutation({
+    mutationFn: () => api.post<{ delivered: DigestMatter[]; bannerSuppressed?: boolean; reason?: string }>('/digest/consume'),
+    onSuccess: data => {
+      onNotice(!data.delivered.length
+        ? tx('没有新的有效变化，未发空摘要')
+        : data.bannerSuppressed
+          ? tx('已汇总 {0} 条变化（当前静音/安静期/横幅关闭，仅站内汇总，未弹系统提醒）', data.delivered.length)
+          : tx('已汇总 {0} 条变化', data.delivered.length))
+      void qc.invalidateQueries({ queryKey: ['digest'] })
+      void qc.invalidateQueries({ queryKey: ['feed'] })
+    },
+    onError: error => onNotice(error instanceof Error ? error.message : tx('操作失败')),
+  })
+  return <section className="mt-6 rounded-[20px] border border-[var(--ceramic-border)] bg-card px-4 py-3.5 shadow-[var(--shadow-bubble)]">
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-[14px] font-medium">{tx('待汇总变化')}</span>
+      <span className="text-xs text-faint tabular-nums">{tx('{0} 条待汇总', matters.length)}</span>
+      <span className="flex-1" />
+      {canWrite && <button type="button" onClick={() => consume.mutate()} disabled={consume.isPending}
+        className="press shrink-0 rounded-full bg-panel px-3 py-1.5 text-[12px] font-medium shadow-[0_0_0_1px_var(--line)] hover:shadow-[0_0_0_1px_var(--faint)] disabled:opacity-50">{tx('现在汇总')}</button>}
+    </div>
+    <div className="mt-2 space-y-2">
+      {matters.map(m => <div key={m.id} className="min-w-0 rounded-xl bg-sunken px-3 py-2">
+        <div className="truncate text-[13px] font-medium">{m.title}</div>
+        <div className="mt-0.5 break-words text-[12px] text-muted">{digestFact(m)}</div>
+        <div className="mt-0.5 text-[11px] text-faint tabular-nums">{tx('核实于 {0}', digestChecked(m.checkedAt))}</div>
+      </div>)}
+    </div>
+    {notice && <div className="mt-2 break-words text-[12px] text-muted">{notice}</div>}
+  </section>
 }
 
 function Toast({ text, onUndo }: { text: string; onUndo(): void }) {

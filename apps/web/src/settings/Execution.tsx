@@ -74,7 +74,7 @@ function Computer({ computer: c }: { computer: ComputerView }) {
   const [open, setOpen] = useState(false)
   const wake = useMutation({ mutationFn: () => api.post(`/computers/${encodeURIComponent(c.id)}/wake`, {}), onSettled: () => qc.invalidateQueries({ queryKey: ['computers'] }) })
   const openDesktop = useMutation({
-    mutationFn: () => api.post<{ ok: boolean; url: string | null }>(`/computers/${encodeURIComponent(c.id)}/desktop`, { viewOnly: false }),
+    mutationFn: () => api.post<{ ok: boolean; url: string | null }>(`/computers/${encodeURIComponent(c.id)}/desktop`, { viewOnly: true }),
     onSuccess: r => { const safe = safeExternalUrl(r.url); if (safe) window.open(safe, '_blank', 'noopener,noreferrer') },
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ['computers'] })

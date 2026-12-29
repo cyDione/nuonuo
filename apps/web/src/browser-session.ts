@@ -5,6 +5,8 @@ export type BrowserView = {
   target: BrowserOpenResult
   mode: 'preview' | 'requesting' | 'active' | 'returning'
   error?: string
+  /** Set after the owner clicks hand-back, until they confirm the form-residue check or keep working. */
+  confirmReturn?: boolean
 }
 
 /** A shared desktop can be present alongside the task's own local or cloud tab. */
@@ -75,16 +77,41 @@ export class BrowserSession {
     return res
   }
 
+  /** First click on 交还给糯糯: ask the owner to check for form residue before anything is sent. */
+  requestHandBack() {
+    const current = this.view
+    if (current?.mode !== 'active' || current.confirmReturn) return
+    this.update({ ...current, confirmReturn: true, error: undefined })
+  }
+
+  cancelHandBack() {
+    const current = this.view
+    if (current?.mode !== 'active' || !current.confirmReturn) return
+    this.update({ target: current.target, mode: 'active' })
+  }
+
+  /** UI close (X / Escape / backdrop): preview closes with no requests; active takeover asks for the form-residue reminder first. */
+  requestDismiss(): 'close' | 'remind' | 'ignore' {
+    const current = this.view
+    if (!current) return 'close'
+    if (current.mode === 'preview') return 'close'
+    if (current.mode === 'active') {
+      this.requestHandBack()
+      return 'remind'
+    }
+    return 'ignore'
+  }
+
   async handBack() {
     const current = this.view
-    if (current?.mode !== 'active') return false
+    if (current?.mode !== 'active' || !current.confirmReturn) return false
     const pending: BrowserView = { target: current.target, mode: 'returning' }
     this.update(pending)
     try {
       await this.post('/browsers/return', { key: current.target.key })
       return true
     } catch (e) {
-      if (this.view === pending) this.update({ ...current, error: (e as Error).message })
+      if (this.view === pending) this.update({ ...current, confirmReturn: false, error: (e as Error).message })
       return false
     }
   }

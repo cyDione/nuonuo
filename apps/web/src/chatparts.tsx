@@ -3,15 +3,17 @@
  * the cards under 糯糯's messages (a day's schedule, a reminder, a place, a macOS permission), the 带你去 chip, the
  * 「前面已整理」 divider and find-in-chat (⌘F).
  */
-import { ArrowUpRight, CalendarDays, ChevronDown, ChevronUp, FileSpreadsheet, FileText, Layers, Search, Settings2, Shield, X, File as FileIcon } from 'lucide-react'
+import { ArrowUpRight, CalendarDays, Check, ChevronDown, ChevronUp, Copy, ExternalLink, FileSpreadsheet, FileText, Layers, Mail, RefreshCw, Search, Settings2, Shield, X, File as FileIcon } from 'lucide-react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { LocalApp, Message, Upload } from './api'
+import { api, ApiError, safeExternalUrl, type FollowupResultMeta, type LocalApp, type Message, type Upload } from './api'
 import { AuthedImage, openAuthedLink } from './AuthedMedia'
 import { setPaneTab, type PaneTab } from './RightPane'
 import { go } from './route'
 import { openPane } from './Sidebar'
 import { cx, fmtSize } from './ui'
 import { tx } from './i18n'
+import { followupCardBranch, formatFollowupTime, resolveFollowupInput, toFollowupInput } from './tasks'
 
 const isImage = (mime: string, name = '') => /^image\/(png|jpeg|gif|webp|svg\+xml)$/i.test(mime) || /\.(png|jpe?g|gif|webp|svg)$/i.test(name)
 const fileResourcePath = (id: string) => id.startsWith('art_') ? `/artifacts/${id}` : `/uploads/${id}`
@@ -130,6 +132,219 @@ export function Compacted({ m }: { m: Message }) {
       <span className="h-px flex-1 bg-line" />
     </div>
     {open && <div className="anim-rise mx-auto mt-2 max-w-[min(100%,600px)] rounded-2xl bg-sunken px-4 py-3 text-[13px] leading-6 whitespace-pre-wrap text-muted">{summary}</div>}
+  </div>
+}
+
+// ── Gmail follow-up result card (AC-03/04/05) ───────────────────────────────
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true }
+  } catch { /* fall through */ }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return ok
+  } catch { return false }
+}
+
+/**
+ * The single in-chat result card of a Gmail follow-up. It only ever shows a draft for the owner to copy — there is no
+ * send button and no "save to Gmail drafts" button. Status changes update this same card in place.
+ */
+export function FollowupCard({ m }: { m: Message }) {
+  const qc = useQueryClient()
+  const meta = m.meta?.followup as FollowupResultMeta | undefined
+  const [copied, setCopied] = useState(false)
+  const [editing, setEditing] = useState<'reschedule' | 'restart' | null>(null)
+  const [when, setWhen] = useState('')
+  const [notice, setNotice] = useState<string | null>(null)
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ['messages'] })
+    void qc.invalidateQueries({ queryKey: ['tickets'] })
+    if (m.ticketId) void qc.invalidateQueries({ queryKey: ['ticket', m.ticketId] })
+  }
+  const action = useMutation({
+    mutationFn: (v: { path: string; body: Record<string, unknown> }) =>
+      api.post(`/tickets/${encodeURIComponent(m.ticketId ?? '')}/followup/${v.path}`, v.body),
+    onSuccess: () => { setNotice(null); setEditing(null); refresh() },
+    onError: error => {
+      if (error instanceof ApiError && error.status === 409) {
+        setNotice(tx('跟进已被更新，已刷新，请重试。'))
+        refresh()
+      } else {
+        setNotice(error instanceof Error ? error.message : tx('操作失败'))
+      }
+    },
+  })
+  if (!meta) return null
+  const branch = followupCardBranch(meta)
+  const target = meta.targetLabel || meta.targetEmail
+  const verified = formatFollowupTime(meta.lastVerifiedAt, meta.timezone)
+  const threadUrl = safeExternalUrl(meta.threadUrl)
+  const openEditor = (kind: 'reschedule' | 'restart') => {
+    setNotice(null)
+    setWhen(kind === 'restart' ? toFollowupInput(Date.now() + 24 * 3_600_000, meta.timezone) : toFollowupInput(meta.dueAt, meta.timezone))
+    setEditing(kind)
+  }
+  const submitWhen = (kind: 'reschedule' | 'restart') => {
+    const resolved = resolveFollowupInput(when, meta.timezone)
+    if (!resolved.ok) {
+      setNotice(resolved.reason === 'ambiguous' ? tx('当地时间因夏令时回拨有两个可能，请换一个时间')
+        : resolved.reason === 'nonexistent' ? tx('当地时间因夏令时切换不存在，请换一个时间') : tx('时间格式不对'))
+      return
+    }
+    action.mutate({ path: kind, body: { version: meta.version, dueAt: resolved.at, timezone: meta.timezone } })
+  }
+  const copy = async () => {
+    if (await copyToClipboard(m.content)) {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } else setNotice(tx('复制失败，请手动选择草稿文本'))
+  }
+  const btn = 'press inline-flex h-8 items-center gap-1 rounded-full border border-line px-3 text-[12.5px] hover:border-faint disabled:opacity-50'
+  const primary = 'press inline-flex h-8 items-center gap-1 rounded-full bg-ink px-3 text-[12.5px] font-medium text-ink-fg disabled:opacity-50'
+  const shell = 'mt-1.5 w-full max-w-[min(100%,560px)] overflow-hidden rounded-2xl border border-line bg-card'
+  const head = (text: string) => <div className="flex items-start gap-2 border-b border-line px-4 py-3 text-[13px] font-semibold">
+    <Mail size={15} className="mt-0.5 shrink-0" /><span className="min-w-0 flex-1 break-words leading-5">{text}</span>
+  </div>
+  const actions = (children: React.ReactNode) => <div className="flex flex-wrap items-center gap-2 px-4 pt-3 pb-4">{children}</div>
+  const threadLink = threadUrl
+    ? <a href={threadUrl} target="_blank" rel="noopener noreferrer" className={btn}><ExternalLink size={13} />{tx('查看原邮件')}</a>
+    : null
+  const editor = editing
+    ? <div className="flex flex-wrap items-center gap-1.5 border-t border-line px-4 py-3">
+        <input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} aria-label={tx('新的检查时间')}
+          className="h-8 min-w-0 rounded-full border border-line bg-panel px-3 text-[13px] outline-none focus:border-faint" />
+        <span className="text-[11px] text-faint">{meta.timezone}</span>
+        <button onClick={() => submitWhen(editing)} disabled={action.isPending} className={primary}>{editing === 'restart' ? tx('确认重新计时') : tx('保存改期')}</button>
+        <button onClick={() => { setEditing(null); setNotice(null) }} className={btn}>{tx('取消')}</button>
+      </div>
+    : null
+
+  if (branch === 'handled') {
+    const hadDraft = meta.kind === 'draft' && !meta.draftFailed
+    return <div className={shell}>
+      {head(tx('已处理'))}
+      <div className="px-4 pt-3 text-sm text-muted">{tx('已标为已处理，不再跟进。')}</div>
+      {hadDraft && <div className="px-4 pt-3">
+        <div className="selectable max-h-48 overflow-y-auto rounded-xl bg-sunken px-3 py-2 text-sm leading-6 whitespace-pre-wrap break-words opacity-80">{m.content}</div>
+      </div>}
+      {actions(<>
+        {threadLink}
+        {hadDraft && <button onClick={() => void copy()} className={btn}>{copied ? <><Check size={13} />{tx('已复制')}</> : <><Copy size={13} />{tx('复制草稿')}</>}</button>}
+      </>)}
+      {notice && <div className="px-4 pb-3 text-xs text-muted">{notice}</div>}
+    </div>
+  }
+
+  if (branch === 'cancelled') {
+    return <div className={shell}>
+      {head(tx('已结束'))}
+      <div className="px-4 pt-3 text-sm text-muted">{tx('这次跟进已结束，不再检查。')}</div>
+      {actions(<>{threadLink}</>)}
+    </div>
+  }
+
+  if (branch === 'waiting') {
+    return <div className={shell}>
+      {head(tx('已改期'))}
+      <div className="px-4 pt-3 text-sm text-muted">{tx('将在 {0}（{1}）再次检查。', formatFollowupTime(meta.dueAt, meta.timezone), meta.timezone)}</div>
+      {actions(<>{threadLink}</>)}
+    </div>
+  }
+
+  if (branch === 'expired') {
+    return <div className={shell}>
+      {head(tx('已回复，草稿已过期'))}
+      <div className="px-4 pt-3 text-sm text-muted">{tx('这组邮件已经收到回复，之前的草稿已过期，无需再发。')}</div>
+      <details className="mx-4 mt-2 rounded-xl bg-sunken px-3 py-2 text-sm text-muted">
+        <summary className="cursor-pointer text-[12px]">{tx('查看已过期的草稿')}</summary>
+        <div className="mt-2 max-h-48 overflow-y-auto leading-6 whitespace-pre-wrap break-words opacity-70">{m.content}</div>
+      </details>
+      <div className="flex flex-wrap items-center gap-2 px-4 pt-3 pb-4">{threadLink}</div>
+    </div>
+  }
+
+  if (branch === 'draft') {
+    return <div className={shell}>
+      {head(tx('截至 {0}（{1}），这组邮件里还没看到 {2} 的回复。已拟好，未发送。', verified, meta.timezone, target))}
+      <div className="px-4 pt-3">
+        <div className="selectable max-h-64 overflow-y-auto rounded-xl bg-sunken px-3 py-2 text-sm leading-6 whitespace-pre-wrap break-words">{m.content}</div>
+      </div>
+      {actions(<>
+        {threadLink}
+        <button onClick={() => void copy()} className={btn}>{copied ? <><Check size={13} />{tx('已复制')}</> : <><Copy size={13} />{tx('复制草稿')}</>}</button>
+        <button onClick={() => action.mutate({ path: 'handled', body: { version: meta.version } })} disabled={action.isPending} className={btn}>{tx('标为已处理')}</button>
+      </>)}
+      {notice && <div className="px-4 pb-3 text-xs text-muted">{notice}</div>}
+    </div>
+  }
+
+  if (branch === 'draft_failed') {
+    return <div className={shell}>
+      {head(tx('截至 {0}（{1}），还没看到 {2} 的回复，但草稿生成失败：{3}', verified, meta.timezone, target, meta.detail ?? ''))}
+      {actions(<>
+        <button onClick={() => action.mutate({ path: 'redraft', body: { version: meta.version } })} disabled={action.isPending} className={primary}><RefreshCw size={13} />{tx('重拟')}</button>
+        {threadLink}
+        <button onClick={() => action.mutate({ path: 'handled', body: { version: meta.version } })} disabled={action.isPending} className={btn}>{tx('标为已处理')}</button>
+      </>)}
+      {notice && <div className="px-4 pb-3 text-xs text-muted">{notice}</div>}
+    </div>
+  }
+
+  if (branch === 'owner_resent') {
+    return <div className={shell}>
+      {head(tx('主人已在原线程补发邮件'))}
+      <div className="px-4 pt-3 text-sm leading-6 text-muted break-words">{meta.detail ?? tx('旧约定已停用，可以按补发的那封邮件重新计时。')}</div>
+      {actions(<>
+        <button onClick={() => openEditor('restart')} disabled={action.isPending} className={primary}>{tx('按补发重新计时')}</button>
+        <button onClick={() => action.mutate({ path: 'cancel', body: { version: meta.version } })} disabled={action.isPending} className={btn}>{tx('结束')}</button>
+        {threadLink}
+      </>)}
+      {editor}
+      {notice && <div className="px-4 py-2 text-xs text-muted">{notice}</div>}
+    </div>
+  }
+
+  if (branch === 'needs_decision') {
+    const rec = meta.outcomeReason === 'vacation' && meta.recommendedDueAt && meta.recommendedReason
+      ? { dueAt: meta.recommendedDueAt, reason: meta.recommendedReason } : undefined
+    return <div className={shell}>
+      {head(tx('需要你决定'))}
+      <div className="px-4 pt-3 text-sm leading-6 text-muted break-words">{meta.detail ?? tx('线程里有新变化，暂不拟催信。')}</div>
+      {rec && <div className="mx-4 mt-2 rounded-xl border border-accent/40 bg-accent-soft/40 px-3 py-2.5">
+        <div className="text-xs leading-5 text-muted break-words">{tx('建议：{0}', rec.reason)}</div>
+        <div className="mt-1 text-[12.5px] font-medium text-fg">{tx('推荐时间：{0}（{1}）', formatFollowupTime(rec.dueAt, meta.timezone), meta.timezone)}</div>
+      </div>}
+      {actions(<>
+        {rec && <button onClick={() => action.mutate({ path: 'reschedule', body: { version: meta.version, dueAt: rec.dueAt, timezone: meta.timezone } })} disabled={action.isPending} className={primary}>{tx('采纳建议：{0}', formatFollowupTime(rec.dueAt, meta.timezone))}</button>}
+        <button onClick={() => openEditor('reschedule')} disabled={action.isPending} className={rec ? btn : primary}>{tx('改期')}</button>
+        <button onClick={() => action.mutate({ path: 'cancel', body: { version: meta.version } })} disabled={action.isPending} className={btn}>{tx('结束')}</button>
+        {threadLink}
+      </>)}
+      {editor}
+      {notice && <div className="px-4 py-2 text-xs text-muted">{notice}</div>}
+    </div>
+  }
+
+  return <div className={shell}>
+    {head(tx('无法核实'))}
+    <div className="px-4 pt-3 text-sm leading-6 text-muted break-words">{tx('无法核实对方是否回复：{0}', meta.detail ?? meta.outcomeReason ?? '')}</div>
+    {actions(<>
+      <button onClick={() => openEditor('reschedule')} disabled={action.isPending} className={primary}>{tx('改期')}</button>
+      <button onClick={() => action.mutate({ path: 'cancel', body: { version: meta.version } })} disabled={action.isPending} className={btn}>{tx('结束')}</button>
+      {threadLink}
+    </>)}
+    {editor}
+    {notice && <div className="px-4 py-2 text-xs text-muted">{notice}</div>}
   </div>
 }
 

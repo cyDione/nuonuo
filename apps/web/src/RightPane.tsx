@@ -6,9 +6,9 @@
  * On narrower windows the same pane opens as a drawer, and on phones as a sheet from the bottom.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Ban, Brain, CalendarDays, CheckCircle2, ChevronDown, ChevronRight, Cloud, CreditCard, FileText, Folder, GitBranch, Globe, Image, ListChecks, Loader2, Lock, Mail, Pencil, Plus, ScrollText, Send, ShieldCheck, SquareTerminal, Trash2, Upload, Users, X, XCircle } from 'lucide-react'
+import { Ban, Brain, CalendarDays, CheckCircle2, ChevronDown, ChevronRight, Clock, Cloud, CreditCard, ExternalLink, FileText, Folder, GitBranch, Globe, Image, ListChecks, Loader2, Lock, Mail, Pencil, Plus, ScrollText, Send, ShieldCheck, SquareTerminal, Trash2, Upload, Users, X, XCircle } from 'lucide-react'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { api, type AccessSettings, type AppLevel, type AuditEntry, type ExecutionSettings, type InstructionsState, type Level, type LocalApp, type MemoriesResponse, type Persona, type ReviewSettings, type Routine, type SourceInfo, type Ticket } from './api'
+import { api, ApiError, safeExternalUrl, type AccessSettings, type AppLevel, type AttentionOverview, type AuditEntry, type ExecutionSettings, type FollowupSettingsResponse, type InstructionsState, type Level, type LocalApp, type MemoriesResponse, type PauseImpact, type PauseKind, type PauseResumeResult, type Persona, type ReviewSettings, type Routine, type SourceInfo, type Ticket } from './api'
 import { BrowserWatch } from './watch'
 import { SkillsSection } from './skills'
 import { MoodSection } from './mood'
@@ -16,10 +16,11 @@ import { openActivity, openTask, useActivityOpen, useLive } from './live'
 import { Avatar, isImageAvatar, isMascot, Mascot, MASCOT, statusLine, usePersona } from './persona'
 import { go } from './route'
 import { LiquidButton, pickHues } from './soul-button'
-import { endedText, needsOwner, STATE_TEXT, useTickets } from './tasks'
+import { endedText, followupPhase, formatFollowupTime, groupActivityTickets, resolveFollowupInput, STATE_TEXT, toFollowupInput, useTickets } from './tasks'
 import { cx, Seg } from './ui'
 import { usePresence } from './shell'
 import { locale, tx } from './i18n'
+import { getConnection } from './connection'
 
 const BrowserPaneTab = lazy(() => import('./browser').then(m => ({ default: m.BrowserPaneTab })))
 const SoulSheet = lazy(() => import('./soul').then(m => ({ default: m.SoulSheet })))
@@ -80,9 +81,11 @@ export function RightPane({ onClose }: { onClose(): void }) {
   const persona = usePersona()
   const connected = useLive(s => s.connected)
   const routerState = useLive(s => s.routerState)
-  const live = (useTickets().data?.tickets ?? []).filter(t => t.stage !== 'ended')
-  const waiting = live.filter(needsOwner)
-  const going = live.filter(t => !needsOwner(t))
+  const allTickets = useTickets().data?.tickets ?? []
+  const groups = useMemo(() => groupActivityTickets(allTickets), [allTickets])
+  const live = [...groups.waitingOwner, ...groups.running]
+  const waiting = groups.waitingOwner
+  const going = groups.running
   const status = statusLine(live, routerState)
   const activeTab = usePaneTab()
   const mood = !connected ? 'sleepy' : status.tone
@@ -195,16 +198,11 @@ function ActivityTab() {
   const ticketsData = useTickets().data?.tickets
   const routinesData = useQuery({ queryKey: ['routines'], queryFn: () => api.get<{ routines: Routine[] }>('/routines') }).data?.routines
   const [all, setAll] = useState(false)
-  const { live, waiting, going, history } = useMemo(() => {
-    const tickets = ticketsData ?? []
-    const live = tickets.filter(t => t.stage !== 'ended')
-    const waiting = live.filter(needsOwner)
-    const going = live.filter(t => !needsOwner(t))
-    const history = tickets
-      .filter(t => t.stage === 'ended')
-      .sort((a, b) => (b.ended?.at ?? b.updatedAt) - (a.ended?.at ?? a.updatedAt))
-    return { live, waiting, going, history }
-  }, [ticketsData])
+  const { waitingOwner: waiting, waitingReply, running: going, dormantFollowup, history } = useMemo(
+    () => groupActivityTickets(ticketsData ?? []),
+    [ticketsData],
+  )
+  const hasLive = waiting.length + waitingReply.length + going.length + dormantFollowup.length > 0
   const shownHistory = useMemo(() => (all ? history : history.slice(0, 25)), [all, history])
   const next = useMemo(
     () => (routinesData ?? []).filter(r => r.enabled && r.next).sort((a, b) => a.next! - b.next!).slice(0, 4),
@@ -212,12 +210,9 @@ function ActivityTab() {
   )
   const openWaiting = (t: Ticket) => { if (t.conversationId) go(`/c/${t.conversationId}`); else openTask(t.id) }
 
-  if (!live.length && !next.length && !history.length) {
-    return <div className="flex flex-col items-center gap-1.5 py-12 text-sm text-faint"><ShieldCheck size={20} />{tx('暂无活动')}</div>
-  }
-
   return <div className="flex h-full min-h-0 flex-col gap-2.5">
     <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-0.5">
+      {!hasLive && !next.length && !history.length && <div className="flex flex-col items-center gap-1.5 py-12 text-sm text-faint"><ShieldCheck size={20} />{tx('暂无活动')}</div>}
       {waiting.length > 0 && <div className="space-y-2">
         {waiting.map(t => {
           const detailLine = t.approvals[0]?.command
@@ -238,6 +233,10 @@ function ActivityTab() {
             </div>
           </button>
         })}
+      </div>}
+
+      {waitingReply.length > 0 && <div className="space-y-2">
+        {waitingReply.map(t => <FollowupActivityCard key={t.id} t={t} />)}
       </div>}
 
       {going.length > 0 && <div className="space-y-2">
@@ -270,6 +269,19 @@ function ActivityTab() {
             <BrowserWatch t={t} />
           </div>
         })}
+      </div>}
+
+      {dormantFollowup.length > 0 && <div className="space-y-1">
+        {dormantFollowup.map(t => <button
+          key={t.id}
+          type="button"
+          onClick={() => { if (t.conversationId) go(`/c/${t.conversationId}`); else openTask(t.id) }}
+          className="group flex w-full items-center gap-2.5 rounded-[14px] px-2.5 py-2 text-left text-muted transition-colors hover:bg-card/85"
+        >
+          <CheckCircle2 size={15} className="shrink-0 text-ok" />
+          <span className="min-w-0 flex-1 truncate text-[13px]">{t.title}</span>
+          <span className="shrink-0 text-[11px] text-faint">{tx('已结束')}</span>
+        </button>)}
       </div>}
 
       {shownHistory.length > 0 && <div className="space-y-1">
@@ -308,6 +320,10 @@ function ActivityTab() {
       </div>}
     </div>
 
+    <AttentionControls />
+
+    <FollowupTrialControl />
+
     {next.length > 0 && <a
       href={next[0]!.conversationId ? `#/c/${next[0]!.conversationId}` : '#/settings/routines'}
       className="flex shrink-0 items-center justify-between gap-2 rounded-[14px] border border-[var(--ceramic-border)] bg-card px-3.5 py-2.5 text-[11.5px] text-muted shadow-2xs transition-colors hover:text-fg"
@@ -318,6 +334,227 @@ function ActivityTab() {
       </span>
       <ChevronRight size={13} className="shrink-0 text-faint" />
     </a>}
+  </div>
+}
+
+function FollowupActivityCard({ t }: { t: Ticket }) {
+  const qc = useQueryClient()
+  const f = t.followup!
+  const phase = followupPhase(f)
+  const [editing, setEditing] = useState<'reschedule' | 'restart' | null>(null)
+  const [when, setWhen] = useState('')
+  const [notice, setNotice] = useState<string | null>(null)
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ['tickets'] })
+    void qc.invalidateQueries({ queryKey: ['ticket', t.id] })
+  }
+  const act = useMutation({
+    mutationFn: (v: { path: string; body: Record<string, unknown> }) =>
+      api.post(`/tickets/${encodeURIComponent(t.id)}/followup/${v.path}`, v.body),
+    onSuccess: () => { setEditing(null); setNotice(null); refresh() },
+    onError: error => {
+      if (error instanceof ApiError && error.status === 409) {
+        setNotice(tx('跟进已被更新，已刷新，请重试。'))
+        refresh()
+      } else {
+        setNotice(error instanceof Error ? error.message : tx('操作失败'))
+      }
+    },
+  })
+  const open = (kind: 'reschedule' | 'restart') => {
+    setNotice(null)
+    setWhen(kind === 'restart' ? toFollowupInput(Date.now() + 24 * 3_600_000, f.timezone) : toFollowupInput(f.dueAt, f.timezone))
+    setEditing(kind)
+  }
+  const submit = (kind: 'reschedule' | 'restart') => {
+    const resolved = resolveFollowupInput(when, f.timezone)
+    if (!resolved.ok) {
+      setNotice(resolved.reason === 'ambiguous' ? tx('当地时间因夏令时回拨有两个可能，请换一个时间')
+        : resolved.reason === 'nonexistent' ? tx('当地时间因夏令时切换不存在，请换一个时间') : tx('时间格式不对'))
+      return
+    }
+    act.mutate({ path: kind, body: { version: f.version, dueAt: resolved.at, timezone: f.timezone } })
+  }
+  const target = f.targetLabel || f.targetEmail
+  const url = safeExternalUrl(f.threadUrl)
+  const btn = 'press inline-flex h-7 items-center gap-1 rounded-full border border-line bg-panel px-2.5 text-[11.5px] hover:border-faint disabled:opacity-50'
+  return <div className="rounded-[14px] border border-line bg-card/90 px-3 py-2.5">
+    <div className="flex items-center gap-1.5">
+      <Clock size={13} className="shrink-0 text-muted" />
+      <button type="button" onClick={() => { if (t.conversationId) go(`/c/${t.conversationId}`); else openTask(t.id) }}
+        className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold text-fg hover:underline">
+        {tx('等 {0} 回复', target)}
+      </button>
+    </div>
+    <div className="mt-0.5 text-[11px] text-faint tabular-nums">{tx('{0} 检查（{1}）', formatFollowupTime(f.dueAt, f.timezone), f.timezone)}</div>
+    <div className="mt-1 text-[11.5px] leading-5 break-words text-muted">
+      {phase === 'waiting' ? tx('等待对方回复，到期只读核对一次；未回时只在原对话给草稿。')
+        : phase === 'delivered' ? tx('草稿已备好，未发送；可在原对话查看或标为已处理。')
+        : f.outcomeReason === 'owner_resent' ? tx('主人已在原线程补发邮件，可按补发重新计时。')
+        : f.status === 'unverifiable' ? tx('无法核实：{0}', f.detail ?? f.outcomeReason ?? '')
+        : tx('需要你决定：{0}', f.detail ?? f.outcomeReason ?? '')}
+    </div>
+    {f.paused && <div className="mt-1 break-words text-[11.5px] text-warn">{tx('已暂停后台检查，到期不会自动核实。')}</div>}
+    {f.recommendedDueAt && f.recommendedReason && <div className="mt-1.5 rounded-xl border border-accent/40 bg-accent-soft/35 px-2.5 py-2 text-[11.5px] leading-5 text-muted break-words">
+      <div>{tx('建议：{0}', f.recommendedReason)}</div>
+      <div className="mt-0.5 font-medium text-fg">{tx('推荐时间：{0}（{1}）', formatFollowupTime(f.recommendedDueAt, f.timezone), f.timezone)}</div>
+    </div>}
+    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      {url && <a href={url} target="_blank" rel="noopener noreferrer" className={btn}><ExternalLink size={12} />{tx('查看原邮件')}</a>}
+      {f.recommendedDueAt && f.recommendedReason && <button type="button" onClick={() => act.mutate({ path: 'reschedule', body: { version: f.version, dueAt: f.recommendedDueAt, timezone: f.timezone } })} disabled={act.isPending} className="press inline-flex h-7 items-center rounded-full bg-ink px-2.5 text-[11.5px] font-medium text-ink-fg disabled:opacity-50">{tx('采纳建议：{0}', formatFollowupTime(f.recommendedDueAt, f.timezone))}</button>}
+      {f.canReschedule && <button type="button" onClick={() => open('reschedule')} disabled={act.isPending} className={btn}>{tx('改期')}</button>}
+      {f.canRestartFromFollowupSent && <button type="button" onClick={() => open('restart')} disabled={act.isPending} className={btn}>{tx('按补发重新计时')}</button>}
+      {f.canCancel && <button type="button" onClick={() => act.mutate({ path: 'cancel', body: { version: f.version } })} disabled={act.isPending} className={btn}>{tx('取消')}</button>}
+    </div>
+    {editing && <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      <input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} aria-label={tx('新的检查时间')}
+        className="h-7 min-w-0 rounded-full border border-line bg-panel px-2.5 text-[12px] outline-none focus:border-faint" />
+      <span className="text-[11px] text-faint">{f.timezone}</span>
+      <button type="button" onClick={() => submit(editing)} disabled={act.isPending}
+        className="press inline-flex h-7 items-center rounded-full bg-ink px-3 text-[11.5px] font-medium text-ink-fg disabled:opacity-50">
+        {editing === 'restart' ? tx('确认重新计时') : tx('保存改期')}
+      </button>
+      <button type="button" onClick={() => { setEditing(null); setNotice(null) }} className={btn}>{tx('收起')}</button>
+    </div>}
+    {notice && <div className="mt-1.5 text-[11px] text-muted">{notice}</div>}
+  </div>
+}
+
+/** P2 AC-10: pause background checks by scope with impact preview and safe resume (kept next to the activity list). */
+function AttentionControls() {
+  const qc = useQueryClient()
+  const scopes = getConnection().scopes
+  const canRead = scopes.includes('admin') || scopes.includes('tasks:read')
+  const canWrite = scopes.includes('admin') || scopes.includes('tasks:write')
+  const query = useQuery({ queryKey: ['attention'], queryFn: () => api.get<AttentionOverview>('/attention'), enabled: canRead, retry: false })
+  const [kind, setKind] = useState<PauseKind>('source')
+  const [target, setTarget] = useState('')
+  const [preview, setPreview] = useState<PauseImpact | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const overview = query.data
+  const agreements = overview?.agreements
+  const options = useMemo(() => {
+    if (kind === 'source') return (agreements?.sources ?? []).map(src => ({ id: src.id, label: src.title }))
+    if (kind === 'followup') return (agreements?.followups ?? []).map(f => ({ id: f.id, label: `${f.targetLabel || f.targetEmail}${f.paused ? ` · ${tx('已暂停')}` : ''}` }))
+    if (kind === 'routine') return (agreements?.routines ?? []).map(r => ({ id: r.id, label: `${r.name} · ${r.schedule}` }))
+    if (kind === 'proactive') return [{ id: '*', label: tx('全部来源的主动筛查') }]
+    if (kind === 'task') return (agreements?.tasks ?? []).map(t => ({ id: t.id, label: t.title }))
+    return []
+  }, [kind, agreements])
+  const selectedTarget = options.some(o => o.id === target) ? target : (options[0]?.id ?? '')
+  useEffect(() => { setPreview(null) }, [kind, selectedTarget])
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ['attention'] })
+    void qc.invalidateQueries({ queryKey: ['tickets'] })
+    void qc.invalidateQueries({ queryKey: ['ticket'] })
+  }
+  const previewMut = useMutation({
+    mutationFn: () => api.post<{ pause: PauseImpact }>('/attention/preview', { scopes: [{ kind, targetId: selectedTarget }] }),
+    onSuccess: data => { setPreview(data.pause); setNotice(null) },
+    onError: error => setNotice(error instanceof Error ? error.message : tx('操作失败')),
+  })
+  const pauseMut = useMutation({
+    mutationFn: () => api.post<{ overview: AttentionOverview }>('/pauses', { scopes: [{ kind, targetId: selectedTarget }] }),
+    onSuccess: data => { qc.setQueryData(['attention'], data.overview); setPreview(null); setNotice(tx('已暂停所选范围的后台检查。')); refresh() },
+    onError: error => { setNotice(error instanceof Error ? error.message : tx('操作失败')); refresh() },
+  })
+  const resumeMut = useMutation({
+    mutationFn: (scope: { kind: PauseKind; targetId: string }) => api.post<{ results: PauseResumeResult[]; overview: AttentionOverview }>('/pauses/resume', { scopes: [scope] }),
+    onSuccess: data => {
+      qc.setQueryData(['attention'], data.overview)
+      const bad = data.results.filter(r => r.status === 'unverifiable' || r.status === 'cancelled' || r.status === 'disabled' || r.status === 'still_paused')
+      setNotice(bad.length ? (bad[0]!.detail ?? tx('已恢复，但部分项无法核实或仍在暂停')) : tx('已恢复：只核实现状一次，不批量补报。'))
+      refresh()
+    },
+    onError: error => { setNotice(error instanceof Error ? error.message : tx('操作失败')); refresh() },
+  })
+  if (!canRead || !overview) return null
+  const btn = 'press inline-flex h-7 items-center rounded-full border border-line bg-panel px-2.5 text-[11.5px] hover:border-faint disabled:opacity-50'
+  const kindLabel: Record<PauseKind, string> = { source: tx('来源'), followup: tx('跟进'), routine: tx('定时任务'), proactive: tx('主动筛查'), task: tx('任务') }
+  const scopeText = (p: { kind: PauseKind; targetId: string; impact?: PauseImpact }) => {
+    const title = p.kind === 'source' ? (p.impact?.sources[0]?.title ?? p.targetId)
+      : p.kind === 'followup' ? (p.impact?.followups[0]?.targetLabel || p.impact?.followups[0]?.targetEmail || p.targetId)
+      : p.kind === 'routine' ? (p.impact?.routines[0]?.name ?? p.targetId)
+      : p.kind === 'task' ? (p.impact?.tasks[0]?.title ?? p.targetId)
+      : p.kind === 'proactive' ? (p.targetId === '*' ? tx('全部来源的主动筛查') : tx('来源「{0}」的主动筛查', p.targetId))
+      : p.targetId
+    return `${kindLabel[p.kind]} · ${title}`
+  }
+  return <div className="shrink-0 rounded-[14px] border border-line bg-card/85 px-3 py-2.5 text-[11.5px] text-muted">
+    <div className="flex flex-wrap items-center gap-1.5">
+      <Clock size={13} className="shrink-0" />
+      <span className="min-w-0 flex-1 truncate font-medium text-fg">{overview.muted ? tx('普通提醒已静音（后台检查照常）') : tx('提醒与后台检查')}</span>
+    </div>
+    {overview.pauses.length > 0 && <div className="mt-1.5 space-y-1">
+      {overview.pauses.map(p => <div key={p.id} className="flex flex-wrap items-center gap-1.5 rounded-lg bg-sunken px-2 py-1.5">
+        <span className="min-w-0 flex-1 break-all text-fg">{tx('已暂停')} · {scopeText(p)}</span>
+        {canWrite && <button type="button" onClick={() => resumeMut.mutate({ kind: p.kind, targetId: p.targetId })} disabled={resumeMut.isPending} className={btn}>{tx('恢复')}</button>}
+      </div>)}
+      <div className="text-[11px] text-faint">{tx('恢复后只按当前时间核实现状一次，不批量补报暂停期间的变化。')}</div>
+    </div>}
+    {canWrite && <div className="mt-2 space-y-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <select aria-label={tx('暂停范围')} value={kind} onChange={e => { setKind(e.target.value as PauseKind); setTarget('') }} className="h-7 max-w-full min-w-0 rounded-full border border-line bg-panel px-2 text-[11.5px] outline-none">
+          {(['source', 'followup', 'routine', 'task', 'proactive'] as PauseKind[]).map(k => <option key={k} value={k}>{kindLabel[k]}</option>)}
+        </select>
+        <select aria-label={tx('暂停对象')} value={selectedTarget} onChange={e => setTarget(e.target.value)} disabled={!options.length} className="h-7 max-w-full min-w-0 flex-1 rounded-full border border-line bg-panel px-2 text-[11.5px] outline-none disabled:opacity-50">
+          {options.length ? options.map(o => <option key={o.id} value={o.id}>{o.label}</option>) : <option value="">{tx('没有可暂停的对象')}</option>}
+        </select>
+        <button type="button" onClick={() => previewMut.mutate()} disabled={!selectedTarget || previewMut.isPending} className={btn}>{tx('查看影响')}</button>
+      </div>
+      {preview && <div className="rounded-lg bg-sunken px-2 py-2 text-[11.5px] leading-5">
+        <div className="break-words">{tx('将停止：选中范围的定时读取、事件复核、重试与模型调用，迟到结果不推送。')}</div>
+        <div className="break-words">{tx('不受影响：其他来源、手动工作与审批。')}</div>
+        {preview.followups.map(f => <div key={f.id} className="break-all">{tx('跟进：{0}', f.targetLabel || f.targetEmail)}</div>)}
+        {preview.routines.map(r => <div key={r.id} className="break-all">{tx('定时任务：{0}（{1}）', r.name, r.schedule)}</div>)}
+        {preview.sources.map(src => <div key={src.id} className="break-all">{tx('来源：{0}', src.title)}</div>)}
+        {preview.tasks.map(t => <div key={t.id} className="break-all">{tx('任务：{0}', t.title)}</div>)}
+        {preview.proactive && <div>{tx('主动筛查：暂停')}</div>}
+        {!preview.followups.length && !preview.routines.length && !preview.sources.length && !preview.tasks.length && !preview.proactive && <div className="text-faint">{tx('没有受影响的约定')}</div>}
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          <button type="button" onClick={() => pauseMut.mutate()} disabled={pauseMut.isPending} className="press inline-flex h-7 items-center rounded-full bg-ink px-3 text-[11.5px] font-medium text-ink-fg disabled:opacity-50">{tx('暂停后台检查')}</button>
+          <button type="button" onClick={() => setPreview(null)} className={btn}>{tx('取消')}</button>
+        </div>
+      </div>}
+    </div>}
+    {notice && <div className="mt-1.5 break-words text-[11px] text-muted">{notice}</div>}
+  </div>
+}
+
+/** Owner-only trial switch / kill switch for Gmail follow-ups (default off), placed in the activity pane. */
+function FollowupTrialControl() {
+  const qc = useQueryClient()
+  const isAdmin = getConnection().scopes.includes('admin')
+  const query = useQuery({
+    queryKey: ['followups'],
+    queryFn: () => api.get<FollowupSettingsResponse>('/followups/settings'),
+    enabled: isAdmin,
+    retry: false,
+  })
+  const save = useMutation({
+    mutationFn: (patch: { enabled?: boolean; halted?: boolean }) => api.put<FollowupSettingsResponse>('/followups/settings', patch),
+    onSuccess: data => { qc.setQueryData(['followups'], data); void qc.invalidateQueries({ queryKey: ['tickets'] }) },
+    onError: () => { void qc.invalidateQueries({ queryKey: ['followups'] }) },
+  })
+  if (!isAdmin || !query.data) return null
+  const { settings, stats } = query.data
+  const registered = stats?.events.registered ?? 0
+  const delivered = stats?.events.delivered ?? 0
+  const btn = 'press inline-flex h-7 items-center rounded-full border border-line bg-panel px-2.5 text-[11.5px] hover:border-faint disabled:opacity-50'
+  return <div className="shrink-0 rounded-[14px] border border-line bg-card/85 px-3 py-2.5 text-[11.5px] text-muted">
+    <div className="flex flex-wrap items-center gap-1.5">
+      <Mail size={13} className="shrink-0" />
+      <span className="min-w-0 flex-1 truncate font-medium text-fg">
+        {settings.halted ? tx('Gmail 跟进试用已紧急停用') : settings.enabled ? tx('Gmail 跟进试用已开启') : tx('Gmail 跟进试用已关闭（默认关闭）')}
+      </span>
+      {settings.halted ? <button type="button" onClick={() => save.mutate({ halted: false })} disabled={save.isPending} className={btn}>{tx('恢复试用')}</button>
+        : settings.enabled ? <>
+            <button type="button" onClick={() => save.mutate({ enabled: false })} disabled={save.isPending} className={btn}>{tx('停用')}</button>
+            <button type="button" onClick={() => save.mutate({ halted: true })} disabled={save.isPending} className={btn}>{tx('紧急停用')}</button>
+          </>
+        : <button type="button" onClick={() => save.mutate({ enabled: true })} disabled={save.isPending} className={btn}>{tx('开启试用')}</button>}
+    </div>
+    <div className="mt-1 leading-5 text-faint">{tx('已登记 {0} · 已交付 {1}。沿用已有模型配置；草稿只在原对话展示，不会自动发送或写入 Gmail 草稿箱。', registered, delivered)}</div>
   </div>
 }
 

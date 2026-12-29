@@ -503,7 +503,8 @@ function BrowserDialog({ session, view, reason, onClose }: {
   }
 
   const dismiss = () => {
-    if (!pending && !leaving) finishClose()
+    if (pending || leaving) return
+    if (session.requestDismiss() === 'close') finishClose()
   }
   const takeOver = (e: React.MouseEvent<HTMLButtonElement>) => {
     takeoverClick.current = e.detail ? { time: e.timeStamp, x: e.clientX, y: e.clientY } : null
@@ -625,6 +626,7 @@ function InteractiveBrowser({ session, view, reason, finishClose, closeButton }:
   const isDesktopRoot = activeKey.endsWith(':desktop:root')
   const isBlankInitial = !initialPageUrl || initialPageUrl === 'about:blank' || isDesktopRoot
   const returning = view.mode === 'returning'
+  const confirmingReturn = view.confirmReturn === true
   const [currentUrl, setCurrentUrl] = useState(initialPageUrl)
   const currentUrlRef = useRef(currentUrl)
   currentUrlRef.current = currentUrl
@@ -940,8 +942,8 @@ function InteractiveBrowser({ session, view, reason, finishClose, closeButton }:
 
         <button
           type="button"
-          onClick={() => void handleReturn()}
-          disabled={returning}
+          onClick={() => session.requestHandBack()}
+          disabled={returning || confirmingReturn}
           className="press h-[30px] shrink-0 rounded-lg bg-ink px-3 text-xs font-medium text-ink-fg transition-transform duration-150 active:scale-[0.96] disabled:opacity-50"
         >
           {tx('交还给糯糯')}
@@ -949,6 +951,28 @@ function InteractiveBrowser({ session, view, reason, finishClose, closeButton }:
 
         {closeButton}
       </header>
+
+      {confirmingReturn && (
+        <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sunken/70 px-3.5 py-2 text-xs text-fg">
+          <span className="min-w-0 flex-1">{tx('交还前请检查页面是否残留未提交的密码、验证码、卡号或草稿内容。')}</span>
+          <button
+            type="button"
+            onClick={() => session.cancelHandBack()}
+            disabled={returning}
+            className="press h-7 shrink-0 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg disabled:opacity-50"
+          >
+            {tx('继续操作')}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleReturn()}
+            disabled={returning}
+            className="press h-7 shrink-0 rounded-lg bg-ink px-2.5 text-xs font-medium text-ink-fg disabled:opacity-50"
+          >
+            {tx('确认交还')}
+          </button>
+        </div>
+      )}
 
       {/* Direct-Manipulation 16:10 Viewport */}
       <div className="relative flex aspect-[16/10] min-h-0 w-full items-center justify-center overflow-hidden bg-sunken max-sm:flex-1 max-sm:aspect-auto">

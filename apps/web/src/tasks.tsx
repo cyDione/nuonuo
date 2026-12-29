@@ -6,7 +6,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Globe, Hand, MessageCircleQuestion, Repeat, RotateCcw, ShieldAlert } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
-import { api, ApiError, type ApprovalItem, type Stage, type Ticket, type TicketDetail } from './api'
+import { api, ApiError, type ApprovalDetails, type ApprovalItem, type FollowupResultMeta, type Stage, type Ticket, type TicketDetail, type TicketFollowupSummary } from './api'
 import { getConnection } from './connection'
 import { SurfaceView } from './surface'
 import { Button } from './ui'
@@ -54,6 +54,7 @@ export function approvalsToTickets(approvals: readonly ApprovalItem[]): Ticket[]
           ...(card ? { card } : {}),
           ...(typeof standing === 'boolean' ? { standing } : {}),
           ...(a.status ? { status: a.status } : {}),
+          ...(a.details ? { details: a.details } : {}),
         }
       }),
       ended: null,
@@ -98,6 +99,159 @@ export const STATE_TEXT: Record<Stage, string> = {
 }
 export const endedText = (t: Ticket) => (t.ended?.outcome === 'completed' ? tx('完成了') : t.ended?.outcome === 'dropped' ? tx('不需要做') : tx('停下了'))
 export const needsOwner = (t: Ticket) => t.stage.startsWith('person/')
+/** Whether the current device scopes allow task-mutation endpoints such as `/tickets/:id/answer` and `/tickets/:id/attention/defer`. */
+export const canWriteTaskScopes = (scopes: readonly string[]) =>
+  scopes.length === 0 || scopes.includes('admin') || scopes.includes('tasks:write')
+
+export interface ActivityGroups {
+  /** Real approvals, questions, blockers: waiting for the owner. */
+  waitingOwner: Ticket[]
+  /** Gmail follow-ups waiting on the other side (no spinner, not counted as approvals). */
+  waitingReply: Ticket[]
+  /** Tasks actually running or queued. */
+  running: Ticket[]
+  /** Follow-up tasks whose agreement already ended (replied/cancelled/handled): quiet, never spinning. */
+  dormantFollowup: Ticket[]
+  history: Ticket[]
+}
+
+/** Splits the task list for the activity pane so waiting on a reply is its own quiet group. */
+export function groupActivityTickets(tickets: readonly Ticket[]): ActivityGroups {
+  const waitingOwner: Ticket[] = []
+  const waitingReply: Ticket[] = []
+  const running: Ticket[] = []
+  const dormantFollowup: Ticket[] = []
+  const history: Ticket[] = []
+  for (const t of tickets) {
+    if (t.stage === 'ended') { history.push(t); continue }
+    if (needsOwner(t)) { waitingOwner.push(t); continue }
+    if (t.followup) { waitingReply.push(t); continue }
+    if (t.followupTask) { dormantFollowup.push(t); continue }
+    running.push(t)
+  }
+  waitingReply.sort((a, b) => (a.followup!.dueAt - b.followup!.dueAt))
+  history.sort((a, b) => (b.ended?.at ?? b.updatedAt) - (a.ended?.at ?? a.updatedAt))
+  return { waitingOwner, waitingReply, running, dormantFollowup, history }
+}
+
+export interface OwnerAskGroups {
+  /** Handoffs and approvals are never grouped or swallowed; rendered individually. */
+  priority: Ticket[]
+  /** Ordinary questions from the same conversation/task, grouped but each keeping its own target, version and state. */
+  questions: Ticket[]
+  /** Questions the owner chose 稍后处理 (kept in the activity list, hidden from chat interruptions). */
+  deferred: Ticket[]
+}
+
+/** AC-11a: groups ordinary questions without hiding handoffs or approvals. */
+export function groupOwnerAsks(tickets: readonly Ticket[]): OwnerAskGroups {
+  const priority: Ticket[] = []
+  const questions: Ticket[] = []
+  const deferred: Ticket[] = []
+  for (const t of tickets) {
+    if (!needsOwner(t)) continue
+    if (t.approvals.length > 0 || t.attention?.kind === 'handoff' || !t.attention) { priority.push(t); continue }
+    if (t.attentionDeferredAt) { deferred.push(t); continue }
+    questions.push(t)
+  }
+  return { priority, questions, deferred }
+}
+
+/** The recommendation shown for one ticket's question, only when it matches a real option (defensive client check). */
+export function validRecommendation(attention: Ticket['attention']): { recommended: string; reason?: string } | undefined {
+  if (!attention || attention.kind === 'handoff') return undefined
+  const recommended = attention.recommended
+  if (!recommended) return undefined
+  const valid = attention.options?.includes(recommended)
+    || Boolean(attention.surface?.components.some(c => (c.component === 'ChoiceGroup' && c.options.some(o => o.value === recommended)) || (c.component === 'ActionBar' && c.actions.some(a => a.id === recommended))))
+  if (!valid) return undefined
+  return { recommended, ...(attention.reason ? { reason: attention.reason } : {}) }
+}
+
+/** Deterministic approval facts shown in the card (AC-11b): never the model's summary text. */
+export function ApprovalFacts({ details }: { details: ApprovalDetails | null | undefined }) {
+  if (!details) return null
+  return <div className="mt-2 rounded-xl border border-line/80 bg-sunken/45 px-3 py-2">
+    <div className="mb-1 text-[11px] font-semibold text-muted">{tx('真实参数')}</div>
+    <dl className="grid grid-cols-[3.5em_1fr] gap-x-2 gap-y-1 text-[12.5px]">
+      {details.rows.map(r => <div key={r.label} className="contents"><dt className="text-faint">{r.label}</dt><dd className="min-w-0 break-words font-medium text-fg">{r.value}</dd></div>)}
+    </dl>
+    {details.attachments.length > 0 && <ul className="mt-1.5 space-y-0.5 text-[11.5px] text-muted">
+      {details.attachments.map(a => <li key={a.path} className="break-all">{tx('附件')}：{a.name}{a.exists ? `（${a.size ?? 0} B · ${a.sha256?.slice(0, 12) ?? ''}）` : tx('（不存在）')}</li>)}
+    </ul>}
+    {details.amount && <div className="mt-1 text-[12.5px] font-semibold text-accent">{tx('金额')}：{details.amount}</div>}
+  </div>
+}
+
+/** The wall-clock time in an IANA timezone as `YYYY-MM-DD HH:mm`. */
+export function formatFollowupTime(at: number, timezone: string): string {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', { timeZone: timezone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    const parts: Record<string, string> = {}
+    for (const p of fmt.formatToParts(new Date(at))) if (p.type !== 'literal') parts[p.type] = p.value
+    return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`
+  } catch {
+    const d = new Date(at), pad = (n: number) => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  }
+}
+
+/** `datetime-local` input value for an instant in the follow-up's own timezone. */
+export function toFollowupInput(at: number, timezone: string): string {
+  return formatFollowupTime(at, timezone).replace(' ', 'T')
+}
+
+export type FollowupInputResolution = { ok: true; at: number } | { ok: false; reason: 'invalid' | 'nonexistent' | 'ambiguous' }
+
+/** Resolves a naive wall-clock input in the follow-up's timezone; refuses DST gaps/overlaps instead of guessing. */
+export function resolveFollowupInput(local: string, timezone: string): FollowupInputResolution {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(local.trim())
+  if (!m) return { ok: false, reason: 'invalid' }
+  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]), hour = Number(m[4]), minute = Number(m[5])
+  let fmt: Intl.DateTimeFormat
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', { timeZone: timezone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    fmt.format(new Date(0))
+  } catch { return { ok: false, reason: 'invalid' } }
+  const wall = Date.UTC(year, month - 1, day, hour, minute, 0)
+  const candidates: number[] = []
+  for (let offsetMin = -14 * 60; offsetMin <= 14 * 60; offsetMin += 15) {
+    const at = wall - offsetMin * 60_000
+    const map: Record<string, string> = {}
+    for (const p of fmt.formatToParts(new Date(at))) if (p.type !== 'literal') map[p.type] = p.value
+    if (Number(map.year) === year && Number(map.month) === month && Number(map.day) === day && Number(map.hour) === hour && Number(map.minute) === minute && Number(map.second) === 0) {
+      if (!candidates.includes(at)) candidates.push(at)
+    }
+  }
+  candidates.sort((a, b) => a - b)
+  if (!candidates.length) return { ok: false, reason: 'nonexistent' }
+  if (candidates.length > 1) return { ok: false, reason: 'ambiguous' }
+  return { ok: true, at: candidates[0]! }
+}
+
+export type FollowupCardBranch = 'draft' | 'draft_failed' | 'expired' | 'handled' | 'cancelled' | 'waiting' | 'owner_resent' | 'needs_decision' | 'unverifiable'
+
+/** Which body/actions a follow-up result card shows (AC-03/04/05 + handled/cancelled/rescheduled states). */
+export function followupCardBranch(meta: FollowupResultMeta): FollowupCardBranch {
+  if (meta.status === 'handled') return 'handled'
+  if (meta.status === 'cancelled') return 'cancelled'
+  if (meta.expired || meta.status === 'replied_expired') return 'expired'
+  if (meta.status === 'waiting' || meta.status === 'checking') return 'waiting'
+  if (meta.status === 'needs_decision') return meta.outcomeReason === 'owner_resent' ? 'owner_resent' : 'needs_decision'
+  if (meta.status === 'unverifiable') return 'unverifiable'
+  if (meta.kind === 'draft') return 'draft'
+  if (meta.kind === 'draft_failed' || meta.draftFailed) return 'draft_failed'
+  if (meta.kind === 'needs_decision') return meta.outcomeReason === 'owner_resent' ? 'owner_resent' : 'needs_decision'
+  return 'unverifiable'
+}
+
+export type FollowupPhase = 'waiting' | 'attention' | 'delivered'
+
+export function followupPhase(f: TicketFollowupSummary): FollowupPhase {
+  if (f.status === 'waiting' || f.status === 'checking') return 'waiting'
+  if (f.status === 'draft_delivered') return 'delivered'
+  return 'attention'
+}
 
 /** Server-confirmed `ended` state always takes precedence over stale client-side `liveRunning`. */
 export function computeTicketRunning(
@@ -114,7 +268,7 @@ export function computeTicketRunning(
  * One thing the owner is asked for, as part of the conversation: plain words first, technical detail folded away.
  * Answers to questions are typed in the composer like any message (they reach the right work automatically).
  */
-export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned }: { t: Ticket; hideSurface?: boolean; onAnswer(text: string, ticketId: string): void; onEdit?(text: string): void; onLearned?(l: Learned): void }) {
+export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned, onDefer }: { t: Ticket; hideSurface?: boolean; onAnswer(text: string, ticketId: string): void; onEdit?(text: string): void; onLearned?(l: Learned): void; onDefer?: ((ticketId: string) => void) | undefined }) {
   const qc = useQueryClient()
   const refresh = () => { qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['approvals'] }) }
   const decide = useMutation({ mutationFn: (v: { id: string; approve: boolean; note?: string; scope?: Scope }) => api.post<Decided>(`/approvals/${v.id}`, { approve: v.approve, ...(v.note ? { note: v.note } : {}), ...(v.scope ? { scope: v.scope } : {}) }),
@@ -135,11 +289,12 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned }: { t: T
     return shell(<>
       <div className="flex items-center gap-2 text-sm font-semibold"><Tile><ShieldAlert size={15} /></Tile>{tx('这一步要你同意')}{a.risk === 'destructive' ? tx('（不可撤销）') : ''}</div>
       <div className="mt-2 text-sm text-pretty text-muted">{a.reason}</div>
+      <ApprovalFacts details={a.details} />
       <button onClick={() => setDetail(v => !v)} className="mt-1.5 flex items-center gap-0.5 text-xs text-faint hover:text-muted">{detail ? <ChevronDown size={12} /> : <ChevronRight size={12} />}{tx('具体操作')}</button>
       {detail && <pre className="anim-fade mt-1 overflow-x-auto rounded-xl bg-sunken px-3 py-2 font-mono text-xs whitespace-pre-wrap">{a.command}</pre>}
       <div className="mt-3 flex flex-wrap gap-1.5">
         <Button size="sm" variant="primary" disabled={decide.isPending} onClick={() => decide.mutate({ id: a.id, approve: true })}>{tx('同意这一次')}</Button>
-        {a.risk !== 'destructive' && <Button size="sm" disabled={decide.isPending} title={tx('这件事做完之前，同类操作不再问你')} onClick={() => decide.mutate({ id: a.id, approve: true, scope: 'task' })}>{tx('这件事里都同意')}</Button>}
+        {a.standing && <Button size="sm" disabled={decide.isPending} title={tx('这件事做完之前，同类操作不再问你')} onClick={() => decide.mutate({ id: a.id, approve: true, scope: 'task' })}>{tx('这件事里都同意')}</Button>}
         {a.standing && <Button size="sm" disabled={decide.isPending} title={tx('以后同类操作不再问你，可以在「权限」里撤销')} onClick={() => decide.mutate({ id: a.id, approve: true, scope: 'always' })}>{tx('以后这类直接做')}</Button>}
         <Button size="sm" disabled={decide.isPending} onClick={() => { const note = prompt(tx('不同意的原因（可留空）')) ?? undefined; decide.mutate({ id: a.id, approve: false, ...(note ? { note } : {}) }) }}>{tx('不同意')}</Button>
       </div>
@@ -153,12 +308,22 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned }: { t: T
     {handoff && <Suspense fallback={null}><LazyHandoffModal ticketId={t.id} reason={handoff} onClose={() => setHandoff(null)} /></Suspense>}
   </>)
   if (t.attention?.surface && t.attention.surface.status !== 'submitted') {
-    return hideSurface ? null : <SurfaceView surface={t.attention.surface} />
+    return hideSurface ? null : <div className="space-y-1.5">
+      <SurfaceView surface={t.attention.surface} />
+      {onDefer && !t.attentionDeferredAt && <button type="button" onClick={() => onDefer(t.id)} className="text-xs text-faint hover:text-muted">{tx('稍后处理')}</button>}
+    </div>
   }
-  if (t.attention?.options?.length) return shell(<div className="flex flex-wrap items-center gap-1.5">
-    <span className="mr-1 flex items-center gap-2 text-sm font-semibold"><Tile><MessageCircleQuestion size={15} /></Tile>{tx('选一个：')}</span>
-    {t.attention.options.map(o => <Button key={o} size="sm" onClick={() => onAnswer(o, t.id)}>{o}</Button>)}
-  </div>)
+  if (t.attention?.options?.length) {
+    const rec = validRecommendation(t.attention)
+    return shell(<>
+      <div className="flex items-start gap-2 text-sm font-semibold"><Tile><MessageCircleQuestion size={15} /></Tile><span className="min-w-0 flex-1 break-words">{t.attention.question}</span></div>
+      {rec?.reason && <div className="mt-1.5 text-xs leading-5 text-muted">{tx('建议：{0}', rec.reason)}</div>}
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        {t.attention.options.map(o => <Button key={o} size="sm" variant={rec?.recommended === o ? 'primary' : undefined} onClick={() => onAnswer(o, t.id)}>{o}{rec?.recommended === o ? ` · ${tx('建议')}` : ''}</Button>)}
+        {onDefer && !t.attentionDeferredAt && <Button size="sm" variant="ghost" onClick={() => onDefer(t.id)}>{tx('稍后处理')}</Button>}
+      </div>
+    </>)
+  }
   if (t.stage === 'person/blocked' || t.stage === 'person/failed') return shell(<div className="flex flex-wrap items-center gap-1.5">
     <Tile>{t.stage === 'person/failed' ? <AlertTriangle size={15} /> : <Hand size={15} />}</Tile>
     <span className="mr-auto text-sm text-pretty text-muted">「{t.title}」{t.stage === 'person/failed' ? tx('出了问题') : tx('卡住了')}{tx('——可以直接回复我，或者：')}</span>
@@ -166,6 +331,71 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned }: { t: T
     <Button size="sm" variant="ghost" onClick={() => stop.mutate()} disabled={stop.isPending}>{tx('算了')}</Button>
   </div>)
   return null
+}
+
+/** AC-11a: several ordinary questions in one conversation/task, shown together while each submits independently. */
+export function GroupedQuestions({ tickets, renderedSurfaceIds, onAnswer, onDefer, onEdit }: {
+  tickets: Ticket[]
+  renderedSurfaceIds?: ReadonlySet<string>
+  onAnswer(text: string, ticketId: string, asOption?: boolean): void
+  onDefer?: ((ticketId: string) => void) | undefined
+  onEdit?(text: string): void
+}) {
+  const [customFor, setCustomFor] = useState<Record<string, string>>({})
+  const [openCustom, setOpenCustom] = useState<Record<string, boolean>>({})
+  if (!tickets.length) return null
+  void onEdit
+  return <div className="ceramic-card max-w-xl rounded-[22px] px-5 py-4">
+    <div className="flex items-center gap-2 text-sm font-semibold"><Tile><MessageCircleQuestion size={15} /></Tile>{tx('等你回答')}（{tickets.length}）</div>
+    <div className="mt-1 text-[11.5px] text-faint">{tx('同一对话里的问题集中展示；提交其中一项不会影响其他问题、接管或审批。')}</div>
+    <div className="mt-3 space-y-3">
+      {tickets.map(t => {
+        const a = t.attention!
+        const rec = validRecommendation(a)
+        const options = a.options ?? []
+        const hasPendingSurface = Boolean(a.surface && a.surface.status !== 'submitted')
+        const surfaceInStream = Boolean(hasPendingSurface && renderedSurfaceIds?.has(a.surface!.surfaceId))
+        const showCustom = (!hasPendingSurface && options.length === 0) || Boolean(openCustom[t.id])
+        const draft = customFor[t.id] ?? ''
+        const submitCustom = () => {
+          const val = draft.trim()
+          if (!val) return
+          setCustomFor(prev => ({ ...prev, [t.id]: '' }))
+          setOpenCustom(prev => ({ ...prev, [t.id]: false }))
+          onAnswer(val, t.id, false)
+        }
+        return <div key={`${t.id}:${a.at}`} className="rounded-xl border border-line/80 bg-sunken/30 px-3 py-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12px] font-medium text-muted">{t.title}</div>
+              <div className="mt-0.5 text-[13.5px] font-semibold text-fg break-words">{a.question}</div>
+            </div>
+            {onDefer && !t.attentionDeferredAt && <button type="button" onClick={() => onDefer(t.id)} className="shrink-0 rounded-full border border-line px-2.5 py-1 text-[11.5px] text-muted hover:border-faint">{tx('稍后处理')}</button>}
+          </div>
+          {rec?.reason && <div className="mt-1 text-xs leading-5 text-muted">{tx('建议：{0}', rec.reason)}</div>}
+          {hasPendingSurface
+            ? (surfaceInStream
+                ? <div className="mt-1.5 text-xs text-faint">{tx('请在上方交互卡片中选择并提交。')}</div>
+                : <div className="mt-2"><SurfaceView surface={a.surface!} /></div>)
+            : options.length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">
+              {options.map(o => <Button key={o} size="sm" variant={rec?.recommended === o ? 'primary' : undefined} onClick={() => onAnswer(o, t.id, true)}>{o}{rec?.recommended === o ? ` · ${tx('建议')}` : ''}</Button>)}
+              <Button size="sm" variant="ghost" onClick={() => setOpenCustom(prev => ({ ...prev, [t.id]: !prev[t.id] }))}>{tx('自己写')}</Button>
+            </div>}
+          {showCustom && <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <input
+              value={draft}
+              onChange={e => setCustomFor(prev => ({ ...prev, [t.id]: e.target.value }))}
+              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); submitCustom() } }}
+              placeholder={tx('输入你的回答…')}
+              aria-label={tx('输入你的回答…')}
+              className="h-8 min-w-0 flex-1 rounded-full border border-line bg-panel px-3 text-xs outline-none focus:border-faint"
+            />
+            <Button size="sm" variant="primary" disabled={!draft.trim()} onClick={submitCustom}>{tx('发送回答')}</Button>
+          </div>}
+        </div>
+      })}
+    </div>
+  </div>
 }
 
 export function renderApprovalCard(
@@ -207,6 +437,7 @@ function ApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text
       <dl className="grid grid-cols-[4.5em_1fr] gap-x-3 gap-y-2 text-sm">
         {card.rows.map(r => <div key={r.label} className="contents"><dt className="text-faint">{r.label}</dt><dd className="min-w-0 break-words font-medium text-fg">{r.value}</dd></div>)}
       </dl>
+      <ApprovalFacts details={a.details} />
       <button onClick={() => setDetail(v => !v)} className="mt-2.5 flex items-center gap-0.5 text-xs text-faint hover:text-muted">{detail ? <ChevronDown size={12} /> : <ChevronRight size={12} />}{tx('具体操作')}</button>
       {detail && <pre className="anim-fade mt-1.5 overflow-x-auto rounded-xl bg-sunken px-3 py-2 font-mono text-xs whitespace-pre-wrap">{a.command}</pre>}
       <div className="mt-4 flex items-center gap-2 border-t border-dashed border-line pt-3.5">

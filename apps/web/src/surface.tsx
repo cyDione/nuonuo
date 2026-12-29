@@ -91,6 +91,8 @@ export interface NuonuoSurface {
   interactive: boolean
   status?: 'pending' | 'submitted'
   resolution?: SurfaceResolution
+  recommended?: string
+  reason?: string
 }
 
 // ── Safe @path Binding & 4 Deterministic Pure Functions ──────────────────────
@@ -540,6 +542,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
                       className={cx(
                         'press flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors',
                         active ? 'border-accent bg-accent-soft/45' : 'border-line bg-sunken/35 hover:border-faint',
+                        surface.recommended === opt.value && !active && 'border-accent/55',
                       )}
                     >
                       <span
@@ -552,8 +555,9 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
                         {active && <Check size={10} strokeWidth={3} />}
                       </span>
                       <span className="min-w-0 flex-1">
-                        <span className="block text-[13.5px] font-medium text-fg">{opt.label}</span>
+                        <span className="block text-[13.5px] font-medium text-fg">{opt.label}{surface.recommended === opt.value && <span className="ml-1.5 rounded-full bg-accent-soft px-1.5 py-0.5 text-[10.5px] font-medium text-accent">{tx('建议')}</span>}</span>
                         {opt.description && <span className="mt-0.5 block text-xs text-muted">{opt.description}</span>}
+                        {surface.recommended === opt.value && surface.reason && <span className="mt-0.5 block text-xs text-muted">{surface.reason}</span>}
                       </span>
                       {(opt.meta || opt.price !== undefined) && (
                         <span className="shrink-0 text-xs font-semibold text-fg tabular-nums">
@@ -586,6 +590,9 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
                   )
                 })}
               </div>
+            )}
+            {surface.recommended && surface.reason && comp.options.some(o => o.value === surface.recommended) && !useList && (
+              <div className="text-xs text-muted">{tx('建议')}：{surface.reason}</div>
             )}
           </div>
         )
@@ -710,6 +717,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
                   onClick={() => submit.mutate(act.id)}
                   className={cx(
                     'press inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-[13px] transition-opacity disabled:opacity-55',
+                    surface.recommended === act.id && style !== 'primary' && 'ring-1 ring-accent',
                     style === 'primary'
                       ? 'bg-accent font-semibold text-accent-fg shadow-2xs hover:opacity-95'
                       : style === 'ghost'

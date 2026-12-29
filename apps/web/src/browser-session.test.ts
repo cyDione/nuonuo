@@ -62,6 +62,9 @@ describe('browser preview and explicit takeover', () => {
     await Promise.all([pending, duplicate, earlyInput])
     expect(session.snapshot()?.mode).toBe('active')
     await session.input(action)
+    session.requestHandBack()
+    expect(session.snapshot()).toMatchObject({ mode: 'active', confirmReturn: true })
+    expect(post.mock.calls).toEqual([[handoff, { key: page.key }], [input, { key: page.key, mode: 'page', action }]])
     const releasing = session.handBack()
     await session.input(action)
     await session.handBack()
@@ -99,6 +102,7 @@ describe('browser preview and explicit takeover', () => {
     const action = { type: 'goto', url: page.url } as const
     await session.input(action)
     expect(session.snapshot()?.target.key).toBe(key)
+    session.requestHandBack()
     await session.handBack()
     session.close()
     expect(post.mock.calls).toEqual([
@@ -137,8 +141,10 @@ describe('browser preview and explicit takeover', () => {
     const reopened = setup(task)
     await reopened.session.takeOver()
     reopened.post.mockRejectedValueOnce(new Error('offline'))
+    reopened.session.requestHandBack()
     expect(await reopened.session.handBack()).toBe(false)
     expect(reopened.session.snapshot()).toMatchObject({ mode: 'active', error: 'offline' })
+    reopened.session.requestHandBack()
     expect(await reopened.session.handBack()).toBe(true)
     reopened.session.close()
     expect(reopened.post.mock.calls).toEqual([
@@ -146,5 +152,104 @@ describe('browser preview and explicit takeover', () => {
       [handback, { key: task.key }],
       [handback, { key: task.key }],
     ])
+  })
+
+  it('requires the form-residue reminder before hand-back and keeps the takeover active on failure', async () => {
+    const { session, post } = setup()
+    session.preview(page)
+    await session.takeOver()
+    expect(session.snapshot()?.mode).toBe('active')
+    expect(await session.handBack()).toBe(false)
+    expect(session.snapshot()?.mode).toBe('active')
+    expect(post.mock.calls).toEqual([[handoff, { key: page.key }]])
+
+    session.requestHandBack()
+    expect(session.snapshot()).toMatchObject({ mode: 'active', confirmReturn: true })
+    session.cancelHandBack()
+    expect(session.snapshot()).toMatchObject({ target: { key: page.key, url: page.url }, mode: 'active' })
+    expect(session.snapshot()?.confirmReturn).toBeUndefined()
+    expect(post.mock.calls).toEqual([[handoff, { key: page.key }]])
+
+    post.mockRejectedValueOnce(new Error('network down'))
+    session.requestHandBack()
+    expect(await session.handBack()).toBe(false)
+    expect(session.snapshot()).toMatchObject({ target: { key: page.key, url: page.url }, mode: 'active', confirmReturn: false, error: 'network down' })
+
+    session.requestHandBack()
+    expect(await session.handBack()).toBe(true)
+    expect(session.snapshot()?.mode).toBe('returning')
+    session.close()
+    expect(post.mock.calls).toEqual([
+      [handoff, { key: page.key }],
+      [handback, { key: page.key }],
+      [handback, { key: page.key }],
+    ])
+  })
+
+  it('re-entering a preview of a handed-off target stays read-only and never clears the server lock', async () => {
+    const handedOff = { ...page, handoff: true }
+    const { session, post } = setup()
+    session.preview(handedOff)
+    expect(session.snapshot()).toEqual({ target: handedOff, mode: 'preview' })
+    await session.input({ type: 'click', x: 1, y: 2 })
+    await session.handBack()
+    session.detach()
+    session.close()
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('does not send a duplicate handoff or return while a request is in flight', async () => {
+    const { session, post } = setup()
+    let resolveHandoff!: (value: unknown) => void
+    post.mockImplementationOnce(() => new Promise(resolve => { resolveHandoff = resolve }))
+    session.preview(page)
+    const first = session.takeOver()
+    await session.takeOver()
+    await session.takeOver(page)
+    expect(post.mock.calls).toEqual([[handoff, { key: page.key }]])
+    resolveHandoff({ ok: true, url: page.url, title: 't' })
+    await first
+    expect(session.snapshot()?.mode).toBe('active')
+
+    let resolveReturn!: (value: unknown) => void
+    post.mockImplementationOnce(() => new Promise(resolve => { resolveReturn = resolve }))
+    session.requestHandBack()
+    const returning = session.handBack()
+    session.requestHandBack()
+    expect(await session.handBack()).toBe(false)
+    expect(post.mock.calls).toEqual([[handoff, { key: page.key }], [handback, { key: page.key }]])
+    resolveReturn({ ok: true })
+    expect(await returning).toBe(true)
+  })
+
+  it('closes preview with zero requests but routes active X/Escape/backdrop dismiss through the residue reminder', async () => {
+    const previewSetup = setup()
+    previewSetup.session.preview(page)
+    expect(previewSetup.session.requestDismiss()).toBe('close')
+    previewSetup.session.close()
+    expect(previewSetup.post).not.toHaveBeenCalled()
+
+    const { session, post } = setup()
+    session.preview(page)
+    await session.takeOver()
+    expect(session.snapshot()?.mode).toBe('active')
+    expect(session.requestDismiss()).toBe('remind')
+    expect(session.snapshot()).toMatchObject({ mode: 'active', confirmReturn: true })
+    expect(post.mock.calls).toEqual([[handoff, { key: page.key }]])
+    // Repeated X / Escape / backdrop keeps the reminder open and never returns silently.
+    expect(session.requestDismiss()).toBe('remind')
+    expect(post.mock.calls).toEqual([[handoff, { key: page.key }]])
+    session.cancelHandBack()
+    expect(session.snapshot()?.mode).toBe('active')
+    expect(session.requestDismiss()).toBe('remind')
+    expect(await session.handBack()).toBe(true)
+    session.close()
+    expect(post.mock.calls).toEqual([[handoff, { key: page.key }], [handback, { key: page.key }]])
+
+    const taskSetup = setup(task)
+    await taskSetup.session.takeOver()
+    expect(taskSetup.session.requestDismiss()).toBe('remind')
+    expect(taskSetup.session.snapshot()).toMatchObject({ mode: 'active', confirmReturn: true })
+    expect(taskSetup.post.mock.calls).toEqual([[handoff, { key: task.key }]])
   })
 })
