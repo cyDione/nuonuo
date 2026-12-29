@@ -46,7 +46,7 @@ const GOOGLE_SETUP_LINKS = [
   { label: '④ 创建客户端', href: 'https://console.cloud.google.com/auth/clients/create' },
 ]
 
-interface Part { mimeType?: string; body?: { data?: string }; parts?: Part[]; headers?: { name: string; value: string }[] }
+interface Part { mimeType?: string; filename?: string; body?: { data?: string; attachmentId?: string }; parts?: Part[]; headers?: { name: string; value: string }[] }
 interface GMessage { id: string; threadId: string; labelIds?: string[]; snippet?: string; internalDate?: string; payload?: Part }
 
 const b64url = (s: string) => Buffer.from(s, 'utf8').toString('base64url')
@@ -54,25 +54,136 @@ const unb64 = (s?: string) => (s ? Buffer.from(s, 'base64url').toString('utf8') 
 const header = (m: GMessage, name: string) => m.payload?.headers?.find(h => h.name.toLowerCase() === name.toLowerCase())?.value ?? ''
 const emailOf = (from: string) => (/<([^>]+)>/.exec(from)?.[1] ?? from).trim().toLowerCase()
 
-/** The readable text of a message: text/plain if present, else text/html stripped. */
+/** Splits a To/Cc header into address entries (`Name <a@b>` or `a@b`), keeping display names for ambiguity checks. */
+export function parseAddressList(value: string): { email: string; name: string }[] {
+  const out: { email: string; name: string }[] = []
+  for (const raw of value.split(',')) {
+    const piece = raw.trim()
+    if (!piece) continue
+    const m = /^(.*?)<([^>]+)>\s*$/.exec(piece)
+    const email = (m ? m[2]! : piece).trim().toLowerCase()
+    const name = (m ? m[1]! : '').trim().replace(/^["']|["']$/g, '')
+    if (!email || !email.includes('@')) continue
+    if (!out.some(r => r.email === email)) out.push({ email, name })
+  }
+  return out
+}
+
+/** The readable text of a message: text/plain if present, else text/html stripped. Attachments are never read. */
 export function messageText(m: GMessage): string {
   const find = (p: Part | undefined, type: string): string | undefined => {
     if (!p) return undefined
+    if (p.filename || p.body?.attachmentId) return undefined
     if (p.mimeType === type && p.body?.data) return unb64(p.body.data)
     for (const c of p.parts ?? []) { const t = find(c, type); if (t) return t }
     return undefined
   }
   const plain = find(m.payload, 'text/plain')
   if (plain) return plain.trim()
-  const html = find(m.payload, 'text/html') ?? (m.payload?.body?.data ? unb64(m.payload.body.data) : '')
+  const html = find(m.payload, 'text/html') ?? (m.payload?.body?.data && !m.payload.filename ? unb64(m.payload.body.data) : '')
   return html.replace(/<(script|style)[\s\S]*?<\/\1>/gi, '').replace(/<br\s*\/?>|<\/p>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/** Headers worth reading for a follow-up thread (no bodies beyond what is needed, no attachments). */
+const FOLLOWUP_HEADERS = ['From', 'To', 'Cc', 'Date', 'Subject', 'Message-ID', 'In-Reply-To', 'References', 'Auto-Submitted', 'Precedence', 'X-Autoreply', 'X-Auto-Response-Suppress', 'Return-Path', 'Content-Type']
+
+interface FollowupThreadRequest { op?: 'account' | 'thread'; accountEmail?: string; threadId?: string; includeBodies?: boolean }
+
+/**
+ * Read-only bridge for the daemon's follow-up runner (P1-S2). It checks the current authorized account first, then reads
+ * only the bound thread (`threads.get` metadata, `messages.get` full only when bodies are needed for classification or
+ * drafting). It never lists mail, searches, creates drafts or sends anything, and never returns attachments.
+ */
+async function followupBridge(ctx: Ctx, request: Request, authorized: (ctx: Ctx) => boolean, api: <T>(ctx: Ctx, method: string, path: string, body?: unknown, signal?: AbortSignal) => Promise<T>): Promise<Response> {
+  const reply = (body: unknown) => Response.json(body)
+  const signal = request.signal
+  const aborted = () => ctx.signal.aborted || signal.aborted
+  if (aborted()) return reply({ status: 'network', detail: '已暂停', checkedAt: Date.now(), retryable: false })
+  if (!authorized(ctx)) return reply({ status: 'auth_revoked', detail: 'Gmail 尚未授权', checkedAt: Date.now() })
+  let input: FollowupThreadRequest
+  try { input = await request.json() as FollowupThreadRequest } catch { return reply({ status: 'network', detail: '请求格式无效', checkedAt: Date.now() }) }
+  const accountOf = async (): Promise<{ ok: true; account: string } | { ok: false; status: string; detail: string }> => {
+    if (aborted()) return { ok: false, status: 'network', detail: '已暂停' }
+    try {
+      const profile = await api<{ emailAddress: string }>(ctx, 'GET', '/profile', undefined, signal)
+      const account = profile.emailAddress
+      if (!account) return { ok: false, status: 'auth_revoked', detail: '无法读取当前 Gmail 账号' }
+      ctx.state.set('email', account)
+      ctx.facts({ 账号: account })
+      return { ok: true, account }
+    } catch (error) {
+      const status = (error as { status?: number }).status
+      if (status === 401 || status === 403) return { ok: false, status: 'auth_revoked', detail: 'Gmail 授权已失效或被撤销' }
+      return { ok: false, status: 'network', detail: error instanceof Error ? error.message : String(error) }
+    }
+  }
+  if (input.op === 'account') {
+    const acc = await accountOf()
+    return acc.ok ? reply({ status: 'ok', account: acc.account, checkedAt: Date.now() }) : reply({ status: acc.status, detail: acc.detail, checkedAt: Date.now(), retryable: acc.status === 'network' })
+  }
+  if (input.op !== 'thread') return reply({ status: 'network', detail: '未知操作', checkedAt: Date.now() })
+  const threadId = String(input.threadId ?? '').trim()
+  const boundAccount = String(input.accountEmail ?? '').trim().toLowerCase()
+  if (!threadId || !/^[A-Za-z0-9_-]+$/.test(threadId)) return reply({ status: 'thread_missing', detail: '线程 ID 无效', checkedAt: Date.now() })
+  const acc = await accountOf()
+  if (!acc.ok) return reply({ status: acc.status, detail: acc.detail, checkedAt: Date.now(), retryable: acc.status === 'network' })
+  if (!boundAccount || acc.account.trim().toLowerCase() !== boundAccount) {
+    return reply({ status: 'account_changed', account: acc.account, detail: '当前授权的 Gmail 账号与跟进绑定的账号不一致', checkedAt: Date.now() })
+  }
+  if (aborted()) return reply({ status: 'network', detail: '已暂停', checkedAt: Date.now(), retryable: false })
+  let thread: { id: string; messages?: GMessage[] }
+  try {
+    const headers = FOLLOWUP_HEADERS.map(h => `metadataHeaders=${encodeURIComponent(h)}`).join('&')
+    thread = await api<{ id: string; messages?: GMessage[] }>(ctx, 'GET', `/threads/${encodeURIComponent(threadId)}?format=metadata&${headers}`, undefined, signal)
+  } catch (error) {
+    const status = (error as { status?: number }).status
+    if (status === 404) return reply({ status: 'thread_missing', account: acc.account, detail: '线程不存在或已被删除', checkedAt: Date.now() })
+    if (status === 401 || status === 403) return reply({ status: 'auth_revoked', account: acc.account, detail: 'Gmail 授权已失效或被撤销', checkedAt: Date.now() })
+    return reply({ status: 'network', account: acc.account, detail: error instanceof Error ? error.message : String(error), checkedAt: Date.now(), retryable: true })
+  }
+  const messages: Record<string, unknown>[] = []
+  for (const m of thread.messages ?? []) {
+    if (aborted()) return reply({ status: 'network', account: acc.account, detail: '已暂停', checkedAt: Date.now(), retryable: false })
+    const labelIds = m.labelIds ?? []
+    const isDraft = labelIds.includes('DRAFT')
+    const isSent = labelIds.includes('SENT')
+    const from = header(m, 'From')
+    const sender = emailOf(from)
+    const toEntries = parseAddressList(header(m, 'To'))
+    const ccEntries = parseAddressList(header(m, 'Cc'))
+    const recipients: { email: string; name: string }[] = []
+    for (const r of [...toEntries, ...ccEntries]) if (!recipients.some(x => x.email === r.email)) recipients.push(r)
+    const autoSubmitted = header(m, 'Auto-Submitted').trim().toLowerCase()
+    const precedence = header(m, 'Precedence').trim().toLowerCase()
+    const autoReply = Boolean((autoSubmitted && autoSubmitted !== 'no') || header(m, 'X-Autoreply') || header(m, 'X-Auto-Response-Suppress') || ['bulk', 'junk', 'list', 'auto_reply'].includes(precedence))
+    const contentType = header(m, 'Content-Type').toLowerCase()
+    const returnPath = header(m, 'Return-Path').trim()
+    const bounce = Boolean(/^(mailer-daemon|postmaster|mail-daemon)@/i.test(sender) || (returnPath === '<>' && !isSent) || contentType.includes('multipart/report') || /delivery status notification|undelivered mail/i.test(header(m, 'Subject')))
+    let body: string | undefined
+    if (input.includeBodies && !isDraft) {
+      try {
+        const full = await api<GMessage>(ctx, 'GET', `/messages/${encodeURIComponent(m.id)}?format=full`, undefined, signal)
+        body = messageText(full).slice(0, 4_000)
+      } catch (error) {
+        const status = (error as { status?: number }).status
+        if (status === 401 || status === 403) return reply({ status: 'auth_revoked', account: acc.account, detail: 'Gmail 授权已失效或被撤销', checkedAt: Date.now() })
+        if (status !== 404) return reply({ status: 'network', account: acc.account, detail: error instanceof Error ? error.message : String(error), checkedAt: Date.now(), retryable: true })
+      }
+    }
+    messages.push({
+      id: m.id, from: sender, to: toEntries.map(r => r.email), cc: ccEntries.map(r => r.email), recipients,
+      subject: header(m, 'Subject'), sentAt: Number(m.internalDate ?? 0) || 0, labelIds, isDraft, isSent,
+      ...(autoReply ? { autoReply: true } : {}), ...(bounce ? { bounce: true } : {}), ...(body !== undefined ? { body } : {}),
+    })
+  }
+  return reply({ status: 'ok', account: acc.account, checkedAt: Date.now(), messages })
 }
 
 export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Config> {
   const f = deps.fetch ?? fetch
   /** Your own client when you filled one in, else the built-in one. */
   const client = (config: Config) => config.clientId ? { id: config.clientId, secret: config.clientSecret } : { id: DEFAULT_GOOGLE_CLIENT_ID, secret: DEFAULT_GOOGLE_CLIENT_SECRET }
-  const forget = (ctx: Ctx) => { ctx.state.set('email', null); ctx.state.set('historyId', null) }
+  const forget = (ctx: Ctx) => { ctx.state.set('email', null); ctx.state.set('historyId', null); ctx.state.set('pendingResumeSync', null) }
   // Authorization code with PKCE, back to /plugin/gmail/oauth/callback (shared flow, see the SDK's `oauth`).
   const auth = oauth<Config>({
     flow: 'code', label: 'Gmail', fetch: f, requireRefresh: true,
@@ -87,9 +198,16 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
   })
   const accessToken = (ctx: Ctx) => auth.accessToken(ctx)
 
-  async function api<T>(ctx: Ctx, method: string, path: string, body?: unknown): Promise<T> {
+  const abortSignal = (ctx: Ctx, extra?: AbortSignal) => AbortSignal.any([ctx.signal, AbortSignal.timeout(30_000), ...(extra ? [extra] : [])])
+  const throwIfAborted = (ctx: Ctx, extra?: AbortSignal) => {
+    const reason = ctx.signal.aborted ? ctx.signal.reason : extra?.aborted ? extra.reason : undefined
+    if (reason !== undefined) throw reason ?? new Error('aborted')
+  }
+
+  async function api<T>(ctx: Ctx, method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    throwIfAborted(ctx, signal)
     const res = await f(`${ctx.config.apiUrl.replace(/\/$/, '')}/gmail/v1/users/me${path}`, {
-      method, signal: AbortSignal.timeout(30_000),
+      method, signal: abortSignal(ctx, signal),
       headers: { authorization: `Bearer ${await accessToken(ctx)}`, ...(body ? { 'content-type': 'application/json' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
     })
@@ -97,9 +215,10 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
     return res.json() as Promise<T>
   }
 
-  async function calendar<T>(ctx: Ctx, method: string, path: string, body?: unknown): Promise<T> {
+  async function calendar<T>(ctx: Ctx, method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    throwIfAborted(ctx, signal)
     const res = await f(`${ctx.config.calendarUrl.replace(/\/$/, '')}${path}`, {
-      method, signal: AbortSignal.timeout(30_000),
+      method, signal: abortSignal(ctx, signal),
       headers: { authorization: `Bearer ${await accessToken(ctx)}`, ...(body ? { 'content-type': 'application/json' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
     })
@@ -120,10 +239,12 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
     return id
   }
   const owner = (ctx: Ctx) => ctx.state.get<string>('email')?.toLowerCase()
+  const isAuthorized = (ctx: Ctx) => Boolean(ctx.secret.get('refresh_token') || ctx.secret.get('token'))
   const allowedSender = (ctx: Ctx, email: string) => email === owner(ctx) || ctx.config.allowedSenders.includes(email)
 
   /** `labelled`: the owner put the trigger label on it — a new event even for a mail already seen. */
   async function receiveMessage(ctx: Ctx, id: string, trigger: string | undefined, labelled = false): Promise<void> {
+    if (ctx.signal.aborted) return
     const m = await api<GMessage>(ctx, 'GET', `/messages/${id}?format=full`)
     if (m.labelIds?.includes('DRAFT') || m.labelIds?.includes('SENT')) return
     const from = header(m, 'From')
@@ -135,6 +256,7 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
     const byOwner = labelled || (hasLabel && !allowedSender(ctx, sender))
     const actor = byOwner ? owner(ctx) ?? sender : sender
     const addressed = allowedSender(ctx, sender) || hasLabel
+    if (ctx.signal.aborted) return
     ctx.engine.receive({
       id: labelled ? `gmail:${m.id}:labelled` : `gmail:${m.id}`, source: 'gmail', threadId: `gmail:${m.threadId}`, actor, human: true, addressed,
       text: `${byOwner ? `主人把这封邮件标记为「${ctx.config.triggerLabel}」，交给你处理。\n` : ''}主题：${subject}\n发件人：${from}\n\n${messageText(m).slice(0, 8_000)}`, at: Number(m.internalDate ?? Date.now()),
@@ -143,9 +265,25 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
     })
   }
 
+  /** Advances the Gmail history cursor to the current profile state (used when resuming from a pause). */
+  async function advanceResumeCursor(ctx: Ctx): Promise<void> {
+    if (ctx.signal.aborted) return
+    const profile = await api<{ emailAddress: string; historyId: string }>(ctx, 'GET', '/profile')
+    if (ctx.signal.aborted) return
+    ctx.state.set('email', profile.emailAddress)
+    ctx.state.set('historyId', profile.historyId)
+    ctx.facts({ 账号: profile.emailAddress })
+    ctx.state.set('pendingResumeSync', null)
+  }
+
   async function pollOnce(ctx: Ctx): Promise<void> {
+    if (ctx.signal.aborted) return
+    // A pending resume cursor sync must succeed before any /history poll from the old cursor.
+    if (ctx.state.get<boolean>('pendingResumeSync')) await advanceResumeCursor(ctx)
+    if (ctx.signal.aborted) return
     if (!owner(ctx)) {
       const profile = await api<{ emailAddress: string; historyId: string }>(ctx, 'GET', '/profile')
+      if (ctx.signal.aborted) return
       ctx.state.set('email', profile.emailAddress)
       ctx.facts({ 账号: profile.emailAddress })
     }
@@ -154,10 +292,12 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
       ctx.state.set('historyId', (await api<{ historyId: string }>(ctx, 'GET', '/profile')).historyId)
       return
     }
+    if (ctx.signal.aborted) return
     const trigger = await labelId(ctx)
     let page: string | undefined
     let latest = cursor
     do {
+      if (ctx.signal.aborted) return
       let data: { history?: { messagesAdded?: { message: { id: string } }[]; labelsAdded?: { message: { id: string }; labelIds: string[] }[] }[]; historyId: string; nextPageToken?: string }
       try {
         data = await api(ctx, 'GET', `/history?startHistoryId=${cursor}&historyTypes=messageAdded&historyTypes=labelAdded${page ? `&pageToken=${page}` : ''}`)
@@ -166,17 +306,18 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
         if ((error as { status?: number }).status === 404) { ctx.state.set('historyId', (await api<{ historyId: string }>(ctx, 'GET', '/profile')).historyId); return }
         throw error
       }
+      if (ctx.signal.aborted) return
       const added = new Set<string>(), labelled = new Set<string>()
       for (const h of data.history ?? []) {
         for (const a of h.messagesAdded ?? []) added.add(a.message.id)
         for (const l of h.labelsAdded ?? []) if (trigger && l.labelIds.includes(trigger)) labelled.add(l.message.id)
       }
-      for (const id of added) await receiveMessage(ctx, id, trigger)
-      for (const id of labelled) if (!added.has(id)) await receiveMessage(ctx, id, trigger, true)
+      for (const id of added) { if (ctx.signal.aborted) return; await receiveMessage(ctx, id, trigger) }
+      for (const id of labelled) if (!added.has(id)) { if (ctx.signal.aborted) return; await receiveMessage(ctx, id, trigger, true) }
       latest = data.historyId ?? latest
       page = data.nextPageToken
     } while (page)
-    ctx.state.set('historyId', latest)
+    if (!ctx.signal.aborted) ctx.state.set('historyId', latest)
   }
 
   async function draft(ctx: Ctx, input: { to: string; subject: string; body: string; threadId?: string; inReplyTo?: string }) {
@@ -216,17 +357,40 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
       { key: 'tokenUrl', type: 'text', label: 'OAuth 令牌地址', advanced: true },
     ],
     poll: pollOnce,
-    start(ctx) {
+    start(ctx, opts) {
       let timer: NodeJS.Timeout | undefined
       let failures = 0
+      let resumeAttempts = 0
       const loop = async () => {
+        if (ctx.signal.aborted) return
+        if (ctx.state.get<boolean>('pendingResumeSync')) { await resumePump(); return }
         try { await pollOnce(ctx); failures = 0; ctx.health('ok', `上次检查 ${new Date().toLocaleTimeString()}`) } catch (error) {
+          if (ctx.signal.aborted) return
           failures++
           if (failures >= 3 || (error as { status?: number }).status === 401) ctx.health('error', (error as Error).message)
         }
         if (!ctx.signal.aborted) timer = setTimeout(loop, ctx.config.pollSeconds * 1000)
       }
-      void loop()
+      const resumePump = async () => {
+        if (ctx.signal.aborted) return
+        if (ctx.state.get<boolean>('pendingResumeSync')) {
+          try {
+            await advanceResumeCursor(ctx)
+            resumeAttempts = 0
+            ctx.health('ok', '已恢复，仅检查现状')
+          } catch (error) {
+            if (ctx.signal.aborted) return
+            resumeAttempts++
+            ctx.health('error', `恢复游标推进失败：${(error as Error).message}`)
+            const delay = Math.min(ctx.config.pollSeconds * 1000, 500 * 2 ** (resumeAttempts - 1))
+            timer = setTimeout(() => { void resumePump() }, delay)
+            return
+          }
+        }
+        if (!ctx.signal.aborted) timer = setTimeout(loop, 0)
+      }
+      if (opts?.resumed) ctx.state.set('pendingResumeSync', true)
+      void resumePump()
       return () => clearTimeout(timer)
     },
     allowed: allowedSender,
@@ -240,6 +404,11 @@ export function gmailKind(deps: { fetch?: typeof fetch } = {}): SourceKind<Confi
     threadInfo(ctx, id) {
       const last = ctx.state.get<{ to: string; subject: string }>(`thread:${id.replace(/^gmail:/, '')}`)
       return last ? `Gmail thread "${last.subject}" with ${last.to} (a reply here is saved as a draft for the owner to send)` : undefined
+    },
+    /** Internal read-only bridge for follow-up verification; never public and never writes. */
+    http(ctx, request, path, info) {
+      if (info.public || path !== 'followup/read' || request.method !== 'POST') return Promise.resolve(undefined)
+      return followupBridge(ctx, request, isAuthorized, api)
     },
     routerPrompt: () => 'Gmail: replying with reply_to on a mail saves a draft reply in that thread; the owner sends it. Say so when you reply.',
     workerPrompt: () => `## Gmail

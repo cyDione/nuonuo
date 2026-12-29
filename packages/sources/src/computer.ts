@@ -235,17 +235,32 @@ export class Computers {
   private sessions = new Map<string, Session>()
   private leases = new Map<string, number>()
   private desktopHandoffs = new Set<string>()
+  private desktopEpochs = new Map<string, number>()
   private lastDesktopUrls = new Map<string, string>()
 
   constructor(private list: () => BoundComputer[], private now: () => number = Date.now) {}
 
   setDesktopHandoff(c: BoundComputer, active: boolean): void {
+    const had = this.desktopHandoffs.has(c.id)
+    if (active === had) return
     if (active) this.desktopHandoffs.add(c.id)
     else this.desktopHandoffs.delete(c.id)
+    this.desktopEpochs.set(c.id, (this.desktopEpochs.get(c.id) ?? 0) + 1)
   }
 
   hasDesktopHandoff(c: BoundComputer): boolean {
     return this.desktopHandoffs.has(c.id)
+  }
+
+  /** Monotonic per-computer desktop handoff generation; both entering and leaving a handoff advance it. */
+  desktopEpoch(c: BoundComputer): number {
+    return this.desktopEpochs.get(c.id) ?? 0
+  }
+
+  private assertDesktopAllowed(c: BoundComputer, startEpoch: number, owner?: boolean): void {
+    if (!owner && (this.desktopHandoffs.has(c.id) || this.desktopEpoch(c) !== startEpoch)) {
+      throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
+    }
   }
 
   all(): BoundComputer[] {
@@ -337,7 +352,7 @@ export class Computers {
   }
 
   /** Runs a script on the graphical desktop as the desktop login user once ready; one retry if it went to sleep in between. */
-  private async execDesktop(c: BoundComputer, script: string, opts: { stdin?: string; timeoutSeconds: number }): Promise<ComputerExecResult> {
+  private async execDesktop(c: BoundComputer, script: string, opts: { stdin?: string; timeoutSeconds: number; guard?: () => void }): Promise<ComputerExecResult> {
     await this.ready(c)
     await this.ensureDesktop(c)
     const timeoutSeconds = Math.min(opts.timeoutSeconds, c.capabilities.maxExecSeconds)
@@ -347,12 +362,14 @@ export class Computers {
       timeoutSeconds,
     }
     try {
+      opts.guard?.()
       return await c.exec(req)
     } catch (error) {
       if (!/not.?running|asleep|suspend|waking|409/i.test((error as Error).message)) throw error
       this.stale(c)
       await this.ready(c)
       await this.ensureDesktop(c)
+      opts.guard?.()
       return c.exec(req)
     }
   }
@@ -517,8 +534,9 @@ export class Computers {
     if (!opts?.owner && this.desktopHandoffs.has(c.id)) {
       throw new ComputerError('主人正在接管浏览器，等交还后再继续')
     }
+    const startEpoch = this.desktopEpoch(c)
+    const guard = () => this.assertDesktopAllowed(c, startEpoch, opts?.owner)
     const hasUrl = Boolean(url && url !== 'about:blank')
-    if (hasUrl) this.lastDesktopUrls.set(c.id, url!)
     const launch = hasUrl
       ? `setsid nohup "$B" -- ${q(url!)} >/dev/null 2>&1 < /dev/null &`
       : 'W=$(xdotool search --onlyvisible --class "chromium|chrome" 2>/dev/null | tail -1); [ -n "$W" ] || (setsid nohup "$B" >/dev/null 2>&1 < /dev/null &)'
@@ -529,10 +547,12 @@ export class Computers {
       'for i in $(seq 1 16); do W=$(xdotool search --onlyvisible --class "chromium|chrome" 2>/dev/null | tail -1); [ -n "$W" ] && break; sleep 0.25; done',
       'if [ -n "$W" ]; then xdotool windowactivate "$W" >/dev/null 2>&1 || true; xdotool getwindowname "$W" 2>/dev/null || true; fi',
     ].join('\n')
-    const r = await this.execDesktop(c, script, { timeoutSeconds: 30 })
+    const r = await this.execDesktop(c, script, { timeoutSeconds: 30, guard })
+    this.assertDesktopAllowed(c, startEpoch, opts?.owner)
     if (r.stdout.includes('__NO_BROWSER__')) {
       throw new ComputerError(`${c.title} 上没有找到原生 Chromium 或 Chrome 浏览器`)
     }
+    if (hasUrl) this.lastDesktopUrls.set(c.id, url!)
     const rawTitle = r.stdout.trim().split('\n').pop() ?? ''
     const title = cleanBrowserTitle(rawTitle) || 'Chromium Web Browser'
     return {
@@ -543,9 +563,11 @@ export class Computers {
   }
 
   /** Queries whether a native Chromium/Chrome window is visible on `DISPLAY`, without waking a sleeping machine. */
-  async desktopBrowserStatus(c: BoundComputer): Promise<{ running: boolean; title: string; url: string; handoff: boolean }> {
+  async desktopBrowserStatus(c: BoundComputer, opts?: { owner?: boolean }): Promise<{ running: boolean; title: string; url: string; handoff: boolean }> {
     const handoff = this.desktopHandoffs.has(c.id)
     if (!c.capabilities.desktop) return { running: false, title: '', url: '', handoff }
+    if (!opts?.owner && handoff) return { running: false, title: '', url: '', handoff: true }
+    const startEpoch = this.desktopEpoch(c)
     const script = [
       this.desktopEnv(c),
       'W=$(xdotool search --onlyvisible --class "chromium|chrome" 2>/dev/null | tail -1)',
@@ -554,6 +576,9 @@ export class Computers {
       'xdotool getwindowname "$W" 2>/dev/null || true',
     ].join('\n')
     const r = await c.exec({ command: script, timeoutSeconds: 15 }).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }))
+    if (!opts?.owner && (this.desktopHandoffs.has(c.id) || this.desktopEpoch(c) !== startEpoch)) {
+      return { running: false, title: '', url: '', handoff: true }
+    }
     const lines = r.stdout.trim().split('\n')
     if (r.exitCode !== 0 || lines[0]?.trim() !== '__OPEN__') {
       this.lastDesktopUrls.delete(c.id)
@@ -565,17 +590,32 @@ export class Computers {
   }
 
   /** Closes the native Chromium/Chrome windows on `DISPLAY` and clears handoff/URL state. */
-  async closeDesktopBrowser(c: BoundComputer): Promise<boolean> {
-    this.desktopHandoffs.delete(c.id)
-    this.lastDesktopUrls.delete(c.id)
-    if (!c.capabilities.desktop) return false
+  async closeDesktopBrowser(c: BoundComputer, opts?: { owner?: boolean }): Promise<boolean> {
+    const owner = Boolean(opts?.owner)
+    if (!owner && this.desktopHandoffs.has(c.id)) {
+      throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
+    }
+    const startEpoch = this.desktopEpoch(c)
+    const guard = () => this.assertDesktopAllowed(c, startEpoch, owner)
+    if (!c.capabilities.desktop) {
+      if (owner) {
+        this.setDesktopHandoff(c, false)
+        this.lastDesktopUrls.delete(c.id)
+      }
+      return false
+    }
     const script = [
       'WS=$(xdotool search --onlyvisible --class "chromium|chrome" 2>/dev/null || true)',
       'for W in $WS; do xdotool windowclose "$W" >/dev/null 2>&1 || true; done',
       'sleep 0.5',
       'pkill -u "$(id -u)" -TERM -f "/usr/lib/chromium|/usr/bin/chromium|google-chrome" >/dev/null 2>&1 || true',
     ].join('\n')
-    const r = await this.execDesktop(c, script, { timeoutSeconds: 20 })
+    const r = await this.execDesktop(c, script, { timeoutSeconds: 20, guard })
+    this.assertDesktopAllowed(c, startEpoch, owner)
+    if (r.exitCode === 0) {
+      if (owner) this.setDesktopHandoff(c, false)
+      this.lastDesktopUrls.delete(c.id)
+    }
     return r.exitCode === 0
   }
 
@@ -592,8 +632,13 @@ export class Computers {
   }
 
   /** Captures a PNG screenshot of the full X11 graphical desktop (`DISPLAY`). */
-  async desktopScreenshot(c: BoundComputer): Promise<Buffer> {
+  async desktopScreenshot(c: BoundComputer, opts?: { owner?: boolean }): Promise<Buffer> {
     if (!c.capabilities.desktop) throw new ComputerError(`${c.title} 没有图形桌面`)
+    if (!opts?.owner && this.desktopHandoffs.has(c.id)) {
+      throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
+    }
+    const startEpoch = this.desktopEpoch(c)
+    const guard = () => this.assertDesktopAllowed(c, startEpoch, opts?.owner)
     const id = `${this.now().toString(36)}${randomBytes(3).toString('hex')}`
     const script = [
       'set -e',
@@ -602,7 +647,8 @@ export class Computers {
       'if command -v scrot >/dev/null 2>&1; then scrot -o "$F"; elif command -v import >/dev/null 2>&1; then import -window root "png:$F"; else echo "云电脑上没有截图工具（需要 scrot 或 ImageMagick import）" >&2; exit 127; fi',
       'base64 < "$F" | tr -d "\\r\\n"',
     ].join('\n')
-    const r = await this.execDesktop(c, script, { timeoutSeconds: 30 })
+    const r = await this.execDesktop(c, script, { timeoutSeconds: 30, guard })
+    this.assertDesktopAllowed(c, startEpoch, opts?.owner)
     if (r.exitCode !== 0 || r.truncated) {
       throw new ComputerError(`截取云电脑桌面失败：${(r.stderr || r.stdout).trim().slice(0, 300) || '截图输出被截断'}`)
     }
@@ -620,6 +666,8 @@ export class Computers {
       await this.openDesktopBrowser(c, action.url, opts)
       return
     }
+    const startEpoch = this.desktopEpoch(c)
+    const guard = () => this.assertDesktopAllowed(c, startEpoch, opts?.owner)
     let cmd = ''
     let stdin: string | undefined
     switch (action.type) {
@@ -674,7 +722,8 @@ export class Computers {
         cmd = `xdotool key -- 'F5'`
         break
     }
-    const r = await this.execDesktop(c, cmd, { ...(stdin !== undefined ? { stdin } : {}), timeoutSeconds: 30 })
+    const r = await this.execDesktop(c, cmd, { ...(stdin !== undefined ? { stdin } : {}), timeoutSeconds: 30, guard })
+    this.assertDesktopAllowed(c, startEpoch, opts?.owner)
     if (r.exitCode !== 0) throw new ComputerError(`云电脑桌面操作失败：${(r.stderr || r.stdout).trim().slice(0, 300)}`)
   }
 }
@@ -815,7 +864,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
       description, inputSchema: schema.extend(where.shape),
       execute: async (input: Record<string, unknown>) => {
         const t = target(input as { browser?: string; tab?: string })
-        return page(await computers.browser<{ page: PageView }>(c(), { ...input, ...t, op }), t)
+        return page(await computers.browser<{ page: PageView }>(c(), { ...input, ...t, op, owner: false }), t)
       },
     })
     const hasDesktop = Boolean(computers.current()?.capabilities.desktop)
@@ -836,9 +885,11 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           inputSchema: z.object({ url: z.string().url().refine(isWebUrl, '只支持 http/https 网址') }),
           execute: async ({ url }) => {
             const x = c()
-            const opened = await computers.openDesktopBrowser(x, url)
+            const opened = await computers.openDesktopBrowser(x, url, { owner: false })
             await new Promise(r => setTimeout(r, 1200))
-            const buf = await computers.desktopScreenshot(x)
+            if (computers.hasDesktopHandoff(x)) throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
+            const buf = await computers.desktopScreenshot(x, { owner: false })
+            if (computers.hasDesktopHandoff(x)) throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
             return {
               title: opened.title || 'Chromium Web Browser',
               url: opened.url || url,
@@ -860,20 +911,24 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           execute: async () => {
             const x = c()
             await computers.ready(x)
-            const s = await computers.desktopBrowserStatus(x)
+            if (computers.hasDesktopHandoff(x)) throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
+            const s = await computers.desktopBrowserStatus(x, { owner: false })
+            if (s.handoff || computers.hasDesktopHandoff(x)) throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
             return s.running ? `desktop：\n  - browser: ${s.title}${s.url ? ` ${s.url}` : ''}` : '（没有打开的浏览器）'
           },
         }),
         computer_browser_close: tool({
           description: 'Close the native Chromium Web Browser on the cloud computer\'s graphical desktop. Logins stay saved.',
           inputSchema: z.object({}),
-          execute: async () => (await computers.closeDesktopBrowser(c()) ? '已关闭' : '没有打开的浏览器'),
+          execute: async () => (await computers.closeDesktopBrowser(c(), { owner: false }) ? '已关闭' : '没有打开的浏览器'),
         }),
         computer_desktop_screenshot: tool({
           description: 'Capture the full graphical desktop screen (1280×800) of your cloud computer — shows the native Chromium Web Browser, file pickers/dialogs, canvas UIs, and desktop apps. With `save`, also writes a PNG under screenshots/ in the local working directory.',
           inputSchema: z.object({ save: z.string().regex(/^[\w-]{1,40}$/).optional().describe('File name (without .png) under screenshots/') }),
           execute: async ({ save }) => {
-            const buf = await computers.desktopScreenshot(c())
+            const x = c()
+            const buf = await computers.desktopScreenshot(x, { owner: false })
+            if (computers.hasDesktopHandoff(x)) throw new ComputerError('主人正在接管云电脑桌面，等交还后再继续')
             let saved = ''
             if (save) { const file = local(`screenshots/${save}.png`); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, buf); saved = file }
             return { image: buf.toString('base64'), mediaType: 'image/png', saved }
@@ -887,7 +942,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           description: 'Click at pixel coordinates (x, y) on the cloud computer\'s 1280×800 graphical desktop.',
           inputSchema: z.object({ x: z.number(), y: z.number(), button: z.enum(['left', 'right', 'middle']).optional(), double: z.boolean().optional() }),
           execute: async ({ x, y, button, double }) => {
-            await computers.desktopInput(c(), { type: 'click', x, y, ...(button ? { button } : {}), ...(double ? { double } : {}) })
+            await computers.desktopInput(c(), { type: 'click', x, y, ...(button ? { button } : {}), ...(double ? { double } : {}) }, { owner: false })
             return `已在云电脑桌面 (${Math.round(x)}, ${Math.round(y)}) 点击`
           },
         }),
@@ -895,7 +950,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           description: 'Move the mouse pointer to (x, y) on the cloud computer\'s 1280×800 graphical desktop.',
           inputSchema: z.object({ x: z.number(), y: z.number() }),
           execute: async ({ x, y }) => {
-            await computers.desktopInput(c(), { type: 'move', x, y })
+            await computers.desktopInput(c(), { type: 'move', x, y }, { owner: false })
             return `已移动鼠标到 (${Math.round(x)}, ${Math.round(y)})`
           },
         }),
@@ -903,7 +958,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           description: 'Drag with the left mouse button from (from_x, from_y) to (to_x, to_y) on the cloud computer\'s graphical desktop.',
           inputSchema: z.object({ from_x: z.number(), from_y: z.number(), to_x: z.number(), to_y: z.number() }),
           execute: async ({ from_x, from_y, to_x, to_y }) => {
-            await computers.desktopInput(c(), { type: 'drag', fromX: from_x, fromY: from_y, toX: to_x, toY: to_y })
+            await computers.desktopInput(c(), { type: 'drag', fromX: from_x, fromY: from_y, toX: to_x, toY: to_y }, { owner: false })
             return `已从 (${Math.round(from_x)}, ${Math.round(from_y)}) 拖拽到 (${Math.round(to_x)}, ${Math.round(to_y)})`
           },
         }),
@@ -911,7 +966,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           description: 'Scroll the mouse wheel on the cloud computer\'s graphical desktop (`amount` notches, default 3).',
           inputSchema: z.object({ direction: z.enum(['up', 'down', 'left', 'right']), amount: z.number().int().min(1).max(100).optional() }),
           execute: async ({ direction, amount }) => {
-            await computers.desktopInput(c(), { type: 'scroll', direction, ...(amount !== undefined ? { amount } : {}) })
+            await computers.desktopInput(c(), { type: 'scroll', direction, ...(amount !== undefined ? { amount } : {}) }, { owner: false })
             return `已在桌面滚动（${direction}）`
           },
         }),
@@ -919,7 +974,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           description: 'Type text into the focused window on the cloud computer\'s graphical desktop. Never type the owner\'s passwords or payment details.',
           inputSchema: z.object({ text: z.string() }),
           execute: async ({ text }) => {
-            await computers.desktopInput(c(), { type: 'type', text })
+            await computers.desktopInput(c(), { type: 'type', text }, { owner: false })
             return `已输入 ${text.length} 个字符`
           },
         }),
@@ -927,7 +982,7 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           description: 'Press a key or chord on the cloud computer\'s graphical desktop (e.g. "Enter", "Escape", "ctrl+l").',
           inputSchema: z.object({ key: z.string().min(1) }),
           execute: async ({ key }) => {
-            await computers.desktopInput(c(), { type: 'press', key })
+            await computers.desktopInput(c(), { type: 'press', key }, { owner: false })
             return `已按键 ${key}`
           },
         }),
@@ -942,14 +997,14 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
         computer_browser_eval: tool({
           description: 'Run a JavaScript expression in a cloud browser tab and return its value as text (to extract data from a page).',
           inputSchema: z.object({ expression: z.string().min(1) }).extend(where.shape),
-          execute: async input => { const t = target(input); const r = await computers.browser<{ value: string }>(c(), { ...input, ...t, op: 'evaluate' }); return opts.blobs.spill('page-eval', r.value, 12_000) },
+          execute: async input => { const t = target(input); const r = await computers.browser<{ value: string }>(c(), { ...input, ...t, op: 'evaluate', owner: false }); return opts.blobs.spill('page-eval', r.value, 12_000) },
         }),
         computer_browser_screenshot: tool({
           description: 'Look at a cloud browser tab: returns a screenshot you can see. With save, it is also stored in the local working directory (for reports).',
           inputSchema: z.object({ full_page: z.boolean().optional(), save: z.string().regex(/^[\w-]{1,40}$/).optional().describe('File name (without .jpg) under screenshots/') }).extend(where.shape),
           execute: async input => {
             const t = target(input)
-            const r = await computers.browser<{ image: string; mediaType: string; url: string; title: string }>(c(), { ...t, fullPage: Boolean(input.full_page), op: 'screenshot' })
+            const r = await computers.browser<{ image: string; mediaType: string; url: string; title: string }>(c(), { ...t, fullPage: Boolean(input.full_page), op: 'screenshot', owner: false })
             let saved = ''
             if (input.save) { const file = local(`screenshots/${input.save}.jpg`); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, Buffer.from(r.image, 'base64')); saved = file }
             return { ...r, saved }
@@ -963,14 +1018,14 @@ export function computerExtension(computers: Computers, opts: ComputerExtensionO
           description: 'List the browsers open on the cloud computer and their tabs.',
           inputSchema: z.object({}),
           execute: async () => {
-            const r = await computers.browser<{ browsers: BrowserInfo[] }>(c(), { op: 'list' })
-            return r.browsers.length ? r.browsers.map(b => `${b.name}：\n${b.tabs.map(t => `  - ${t.name}: ${t.title} ${t.url}`).join('\n') || '  （没有标签页）'}`).join('\n') : '（没有打开的浏览器）'
+            const r = await computers.browser<{ browsers: BrowserInfo[] }>(c(), { op: 'list', owner: false })
+            return r.browsers.length ? r.browsers.map(b => `${b.name}：\n${b.tabs.map(t => t.handoff ? `  - ${t.name}: （主人正在接管，暂不可查看）` : `  - ${t.name}: ${t.title} ${t.url}`).join('\n') || '  （没有标签页）'}`).join('\n') : '（没有打开的浏览器）'
           },
         }),
         computer_browser_close: tool({
           description: 'Close a tab (or, without tab, a whole browser) on the cloud computer. Logins stay saved.',
           inputSchema: z.object({ browser: where.shape.browser, tab: z.string().regex(/^[\w.-]{1,40}$/).optional() }),
-          execute: async ({ browser, tab }) => (await computers.browser<{ closed: boolean }>(c(), { op: 'close', browser: browser ?? 'main', ...(tab ? { tab } : {}) })).closed ? '已关闭' : '没有这个标签页',
+          execute: async ({ browser, tab }) => (await computers.browser<{ closed: boolean }>(c(), { op: 'close', browser: browser ?? 'main', ...(tab ? { tab } : {}), owner: false })).closed ? '已关闭' : '没有这个标签页',
         }),
       }),
       computer_status: tool({

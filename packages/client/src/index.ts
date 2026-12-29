@@ -131,6 +131,9 @@ export interface NuonuoSurface {
   interactive: boolean
   status?: 'pending' | 'submitted'
   resolution?: SurfaceResolution
+  /** AC-11a optional recommendation (must match a real ChoiceGroup option value or ActionBar action id). */
+  recommended?: string
+  reason?: string
 }
 
 export interface SurfaceCatalogInfo {
@@ -141,6 +144,93 @@ export interface SurfaceCatalogInfo {
   functions: string[]
 }
 
+export type FollowupStatus = 'waiting' | 'checking' | 'draft_delivered' | 'replied_silent' | 'replied_expired' | 'needs_decision' | 'unverifiable' | 'cancelled' | 'handled'
+
+/** Optional summary attached to a task (`ticket.followup`) for an active Gmail follow-up; never carries mail or draft bodies. */
+export interface TicketFollowupSummary {
+  id: string
+  version: number
+  status: FollowupStatus
+  targetEmail: string
+  targetLabel: string
+  dueAt: number
+  timezone: string
+  lastVerifiedAt: number | null
+  detail: string | null
+  outcomeReason: string | null
+  canReschedule: boolean
+  canCancel: boolean
+  canRedraft: boolean
+  canRestartFromFollowupSent: boolean
+  /** AC-11a deterministic vacation recommendation when an explicit return date was parsed. */
+  recommendedDueAt?: number
+  recommendedReason?: string
+  /** Whether a server-side background pause currently covers this agreement (P2 AC-10). */
+  paused?: boolean
+  /** Only present when the caller may read the original conversation (`chat` / `admin`). */
+  threadUrl?: string
+}
+
+/** Metadata on the single in-chat follow-up result message (`message.meta.followup`). */
+export interface FollowupResultMeta {
+  id: string
+  version: number
+  kind: 'draft' | 'draft_failed' | 'needs_decision' | 'unverifiable'
+  status: FollowupStatus
+  targetEmail: string
+  targetLabel: string
+  subject: string
+  threadUrl: string | null
+  dueAt: number
+  timezone: string
+  lastVerifiedAt: number
+  outcomeReason: string | null
+  detail: string | null
+  draftFailed?: boolean
+  expired?: boolean
+  resentAnchorMessageId?: string
+  resentAnchorSentAt?: number
+  recommendedDueAt?: number
+  recommendedReason?: string
+}
+
+export interface FollowupSettings { enabled: boolean; halted: boolean; updatedAt: number }
+export interface FollowupStats { events: Record<string, number>; failures: Record<string, number>; updatedAt: number }
+export interface FollowupSettingsResponse { settings: FollowupSettings; stats?: FollowupStats }
+
+export type PauseKind = 'source' | 'followup' | 'routine' | 'proactive' | 'task'
+export interface PauseScope { kind: PauseKind; targetId?: string; reason?: string }
+export interface BackgroundPause {
+  id: string; kind: PauseKind; targetId: string; scopeKey: string; reason: string | null
+  pausedAt: number; pausedBy: string; resumedAt: number | null; active: boolean; version: number; createdAt: number; updatedAt: number
+}
+export interface PauseAgreementView {
+  id: string; ticketId: string; source: string; status: string; version: number; targetLabel: string; targetEmail: string
+  dueAt: number; timezone: string; paused: boolean; threadUrl?: string
+}
+export interface PauseRoutineView { id: string; name: string; schedule: string; enabled: boolean; next: number | null }
+export interface PauseSourceView { id: string; title: string; enabled: boolean; authorized?: boolean }
+export interface PauseTaskView { id: string; title: string; source: string; stage: string }
+export interface PauseImpact {
+  scopes: { kind: PauseKind; targetId: string; scopeKey: string }[]
+  sources: PauseSourceView[]; followups: PauseAgreementView[]; routines: PauseRoutineView[]; tasks: PauseTaskView[]; proactive: boolean
+  unaffected: { otherSources: PauseSourceView[]; manualWork: true; approvals: true }
+}
+export interface MuteImpact {
+  muted: boolean; ordinaryReminders: boolean; checksContinue: true; siteResultsContinue: true; approvalsUnaffected: true
+  agreements: { followups: PauseAgreementView[]; routines: PauseRoutineView[]; sources: PauseSourceView[]; tasks: PauseTaskView[] }
+}
+export interface AttentionOverview {
+  epoch: number; muted: boolean; pauses: (BackgroundPause & { impact: PauseImpact })[]; muteImpact: MuteImpact
+  agreements: MuteImpact['agreements']
+}
+export interface PauseResumeResult { scopeKey?: string; id?: string; status: 'resumed' | 'unverifiable' | 'cancelled' | 'still_paused' | 'disabled' | 'rescheduled' | 'preserved'; detail?: string }
+export interface DigestMatter {
+  id: string; matterKey: string; source: string; title: string; text: string
+  card: { label?: string; value: number; was?: number; unit?: string; note?: string; series?: number[] } | null
+  kind: 'price' | 'feed'; checkedAt: number; version: number; status: string
+}
+
 export interface Message {
   id: string
   conversationId: string
@@ -149,6 +239,7 @@ export interface Message {
   content: string
   createdAt: number
   surface?: NuonuoSurface | null
+  meta?: { followup?: FollowupResultMeta; [k: string]: unknown }
   attachments: Attachment[]
   taskId: string | null
   task: { id: string; title: string; state: 'working' | 'waiting' | 'done' } | null
@@ -174,6 +265,18 @@ export interface Approval {
   createdAt: number
   card?: unknown
   standing?: boolean
+  /** AC-11b deterministic facts extracted by review.ts (never model-generated). */
+  details?: ApprovalDetails | null
+}
+
+export interface ApprovalDetails {
+  object: string
+  action: string
+  content: string
+  attachments: { path: string; name: string; exists: boolean; size: number | null; sha256: string | null }[]
+  amount: string | null
+  rows: { label: string; value: string }[]
+  truncated: boolean
 }
 
 export interface V1StateTicketSummary {
@@ -239,7 +342,8 @@ export interface Ticket {
   source: string
   directory: string
   latestReport: { status: string; summary: string; at: number } | null
-  attention: { question: string; options?: string[]; kind?: string; surface?: NuonuoSurface; at: number } | null
+  attention: { question: string; options?: string[]; kind?: string; surface?: NuonuoSurface; recommended?: string; reason?: string; at: number } | null
+  attentionDeferredAt?: number | null
   ended: { at: number; by: string; outcome: string; reason?: string } | null
   createdAt: number
   updatedAt: number
@@ -250,6 +354,10 @@ export interface Ticket {
   iconKind?: StepIconKind
   runningJobs?: number
   cardSummary?: string
+  /** Present while a Gmail follow-up agreement is active on this task (optional for older servers). */
+  followup?: TicketFollowupSummary
+  /** True for a restricted Gmail follow-up task (optional for older servers). */
+  followupTask?: boolean
 }
 
 export interface TicketDetail {
@@ -608,6 +716,78 @@ export class NuonuoClient {
 
   ticket(id: string): Promise<TicketDetail> {
     return this.request<TicketDetail>('GET', `/tickets/${encodeURIComponent(id)}`)
+  }
+
+  /** Gmail follow-up trial switch / kill switch (admin devices only). */
+  followupSettings(): Promise<FollowupSettingsResponse> {
+    return this.request<FollowupSettingsResponse>('GET', '/followups/settings')
+  }
+
+  updateFollowupSettings(patch: { enabled?: boolean; halted?: boolean }): Promise<FollowupSettingsResponse> {
+    return this.request<FollowupSettingsResponse>('PUT', '/followups/settings', patch)
+  }
+
+  /** Reschedules an active follow-up; `version` must match the summary or the server answers `409 conflict`. */
+  rescheduleFollowup(ticketId: string, input: { version: number; dueAt?: number; dueLocal?: string; timezone?: string }): Promise<{ followup: TicketFollowupSummary; ticket?: Ticket }> {
+    return this.request('POST', `/tickets/${encodeURIComponent(ticketId)}/followup/reschedule`, input)
+  }
+
+  cancelFollowup(ticketId: string, version: number): Promise<{ followup: TicketFollowupSummary; ticket?: Ticket }> {
+    return this.request('POST', `/tickets/${encodeURIComponent(ticketId)}/followup/cancel`, { version })
+  }
+
+  handleFollowup(ticketId: string, version: number): Promise<{ followup: TicketFollowupSummary; ticket?: Ticket }> {
+    return this.request('POST', `/tickets/${encodeURIComponent(ticketId)}/followup/handled`, { version })
+  }
+
+  /** Re-runs drafting after a failed draft (requires `chat` + `tasks:write`). */
+  redraftFollowup(ticketId: string, version: number): Promise<{ followup: TicketFollowupSummary; ticket?: Ticket }> {
+    return this.request('POST', `/tickets/${encodeURIComponent(ticketId)}/followup/redraft`, { version })
+  }
+
+  /** Re-anchors to the owner's resent message in the thread and restarts timing from it. */
+  restartFollowup(ticketId: string, input: { version: number; dueAt?: number; dueLocal?: string; timezone?: string }): Promise<{ followup: TicketFollowupSummary; ticket?: Ticket }> {
+    return this.request('POST', `/tickets/${encodeURIComponent(ticketId)}/followup/restart`, input)
+  }
+
+  /** AC-11a: answers one ticket's question without affecting other tickets, handoffs or approvals. */
+  answerTicket(ticketId: string, input: { text?: string; option?: string }): Promise<{ ok: boolean; triggerId: string; messageId: string; deliveredTo: string[] }> {
+    return this.request('POST', `/tickets/${encodeURIComponent(ticketId)}/answer`, input)
+  }
+
+  /** AC-11a 稍后处理: hides the chat interruption while keeping the ticket and its state in the activity list. */
+  deferTicketAttention(ticketId: string): Promise<{ ok: boolean; ticket: Ticket }> {
+    return this.request('POST', `/tickets/${encodeURIComponent(ticketId)}/attention/defer`, {})
+  }
+
+  /** P2: mute vs background-pause overview, active scopes and their impact (tasks:read). */
+  attention(): Promise<AttentionOverview> {
+    return this.request<AttentionOverview>('GET', '/attention')
+  }
+
+  /** P2: read-only impact preview before muting or pausing scopes. */
+  previewAttention(input: { scopes?: PauseScope[]; mute?: boolean }): Promise<{ pause: PauseImpact; mute?: MuteImpact }> {
+    return this.request('POST', '/attention/preview', input)
+  }
+
+  /** P2: pauses background checks for the selected scopes (tasks:write); returns the new overview. */
+  pauseBackground(scopes: PauseScope[]): Promise<{ pauses: BackgroundPause[]; impact: PauseImpact; overview: AttentionOverview }> {
+    return this.request('POST', '/pauses', { scopes })
+  }
+
+  /** P2: resumes paused scopes (all when omitted), verifying current state once without catching up missed periods. */
+  resumeBackground(scopes?: { kind: PauseKind; targetId?: string }[]): Promise<{ resumed: BackgroundPause[]; results: PauseResumeResult[]; impact: PauseImpact; overview: AttentionOverview }> {
+    return this.request('POST', '/pauses/resume', scopes?.length ? { scopes } : {})
+  }
+
+  /** P2: pending ordinary matters waiting for a conversation pause or the next digest (latest fact + verified time). */
+  digest(): Promise<{ matters: DigestMatter[]; count: number }> {
+    return this.request('GET', '/digest')
+  }
+
+  /** P2: consumes the digest now (in-site summary entry), one notice per valid matter; empty digest emits nothing. */
+  consumeDigest(): Promise<{ delivered: DigestMatter[]; bannerSuppressed?: boolean; reason?: string }> {
+    return this.request('POST', '/digest/consume', {})
   }
 
   decide(id: string, approve: boolean, opts: { note?: string; scope?: 'once' | 'task' | 'always' } = {}): Promise<{ approval: Approval }> {

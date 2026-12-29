@@ -26,8 +26,32 @@ const executable = () => process.env.NUONUO_CHROMIUM || CANDIDATES.find(p => exi
 const browsers = new Map()
 /** 'browser/tab' keys currently taken over by the owner. */
 const handoffs = new Set()
+/** Monotonic per-target epoch bumped whenever a handoff starts or ends. */
+const epochs = new Map()
 const NAME = /^[\w.-]{1,40}$/
 const wantHeaded = () => process.env.NUONUO_BROWSER_HEADED === '1' && Boolean(process.env.DISPLAY)
+const keyOf = r => r.browser + '/' + r.tab
+const epochOf = k => epochs.get(k) || 0
+const bumpEpoch = k => epochs.set(k, epochOf(k) + 1)
+function addHandoff(k) {
+  if (!handoffs.has(k)) {
+    handoffs.add(k)
+    bumpEpoch(k)
+  }
+}
+function removeHandoff(k) {
+  if (handoffs.delete(k)) bumpEpoch(k)
+}
+function clearBrowserHandoffs(bname) {
+  const prefix = bname + '/'
+  for (const k of [...handoffs]) if (k.startsWith(prefix)) removeHandoff(k)
+}
+/** Unexpected context close: advance generations to drop in-flight results but keep any un-returned handoff locks. */
+function advanceBrowserEpochs(bname) {
+  const prefix = bname + '/'
+  for (const k of handoffs) if (k.startsWith(prefix)) bumpEpoch(k)
+  for (const k of epochs.keys()) if (k.startsWith(prefix)) bumpEpoch(k)
+}
 
 function focusWindow() {
   if (!wantHeaded()) return
@@ -57,11 +81,6 @@ async function launchContext(path, profile) {
   try { return await launch(true) } catch { return launchHeadless() }
 }
 
-function clearBrowserHandoffs(bname) {
-  const prefix = bname + '/'
-  for (const k of [...handoffs]) if (k.startsWith(prefix)) handoffs.delete(k)
-}
-
 function browser(name) {
   if (!NAME.test(name)) throw new Error('浏览器名只能用字母、数字、-、_、.，最多 40 个字符')
   let b = browsers.get(name)
@@ -72,8 +91,8 @@ function browser(name) {
     mkdirSync(profile, { recursive: true })
     b = { tabs: new Map(), used: Date.now(), context: launchContext(path, profile) }
     b.context.then(
-      ctx => ctx.on('close', () => { if (browsers.get(name) === b) { browsers.delete(name); clearBrowserHandoffs(name) } }),
-      () => { if (browsers.get(name) === b) { browsers.delete(name); clearBrowserHandoffs(name) } },
+      ctx => ctx.on('close', () => { if (browsers.get(name) === b) { browsers.delete(name); advanceBrowserEpochs(name) } }),
+      () => { if (browsers.get(name) === b) { browsers.delete(name); advanceBrowserEpochs(name) } },
     )
     browsers.set(name, b)
   }
@@ -87,6 +106,7 @@ async function tab(bname, tname, create) {
   if (!create) {
     const existing = browsers.get(bname)
     if (!existing || !existing.tabs.get(tname) || existing.tabs.get(tname).isClosed()) {
+      if (handoffs.has(bname + '/' + tname)) throw new Error('主人正在接管这个页面，等交还后再继续')
       throw new Error('浏览器 ' + bname + ' 里没有标签页 ' + tname + '，先用 browser_open 打开')
     }
     existing.used = Date.now()
@@ -100,14 +120,32 @@ async function tab(bname, tname, create) {
   const blank = b.tabs.size === 0 ? ctx.pages().find(p => p.url() === 'about:blank' && ![...b.tabs.values()].includes(p)) : undefined
   page = blank || await ctx.newPage()
   b.tabs.set(tname, page)
-  page.on('close', () => { if (b.tabs.get(tname) === page) { b.tabs.delete(tname); handoffs.delete(bname + '/' + tname) } })
+  // Unexpected page close: advance the generation to drop in-flight results; keep an active handoff lock
+  // until the owner explicitly returns/closes it (explicit ops remove the lock before closing the page).
+  page.on('close', () => { if (b.tabs.get(tname) === page) { b.tabs.delete(tname); bumpEpoch(bname + '/' + tname) } })
   return page
 }
 
 function guardHandoff(r) {
-  if (!r.owner && handoffs.has(r.browser + '/' + r.tab)) {
+  const key = keyOf(r)
+  if (!r.owner && handoffs.has(key)) {
     throw new Error('主人正在接管这个页面，等交还后再继续')
   }
+  return epochOf(key)
+}
+
+function checkHandoff(r, startEpoch) {
+  const key = keyOf(r)
+  if (!r.owner && (handoffs.has(key) || epochOf(key) !== startEpoch)) {
+    throw new Error('主人正在接管这个页面，等交还后再继续')
+  }
+}
+
+async function guarded(r, run) {
+  const startEpoch = guardHandoff(r)
+  const out = await run(startEpoch)
+  checkHandoff(r, startEpoch)
+  return out
 }
 
 async function snapshot(page) {
@@ -122,109 +160,141 @@ async function settle(page) {
 
 const ops = {
   async open(r) {
-    guardHandoff(r)
-    const page = await tab(r.browser, r.tab, true)
-    await page.bringToFront().catch(() => {})
-    focusWindow()
-    if (!r.url || r.url === 'about:blank') {
-      if (r.url === 'about:blank' && page.url() !== 'about:blank') {
-        await page.goto('about:blank')
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, true)
+      checkHandoff(r, startEpoch)
+      await page.bringToFront().catch(() => {})
+      focusWindow()
+      if (!r.url || r.url === 'about:blank') {
+        if (r.url === 'about:blank' && page.url() !== 'about:blank') {
+          await page.goto('about:blank')
+        }
+        return { page: await snapshot(page) }
       }
+      await page.goto(r.url, { waitUntil: 'domcontentloaded', timeout: 45_000 })
+      await settle(page)
       return { page: await snapshot(page) }
-    }
-    await page.goto(r.url, { waitUntil: 'domcontentloaded', timeout: 45_000 })
-    await settle(page)
-    return { page: await snapshot(page) }
+    })
   },
-  async snapshot(r) { return { page: await snapshot(await tab(r.browser, r.tab, false)) } },
+  async snapshot(r) {
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, false)
+      checkHandoff(r, startEpoch)
+      return { page: await snapshot(page) }
+    })
+  },
   async click(r) {
-    guardHandoff(r)
-    const page = await tab(r.browser, r.tab, false)
-    await page.click('[data-sa-ref="' + r.ref + '"]', { timeout: 10_000 })
-    await settle(page)
-    return { page: await snapshot(page) }
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, false)
+      checkHandoff(r, startEpoch)
+      await page.click('[data-sa-ref="' + r.ref + '"]', { timeout: 10_000 })
+      await settle(page)
+      return { page: await snapshot(page) }
+    })
   },
   async type(r) {
-    guardHandoff(r)
-    const page = await tab(r.browser, r.tab, false)
-    const sel = '[data-sa-ref="' + r.ref + '"]'
-    await page.fill(sel, String(r.text), { timeout: 10_000 })
-    if (r.submit) { await page.press(sel, 'Enter'); await settle(page) }
-    return { page: await snapshot(page) }
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, false)
+      checkHandoff(r, startEpoch)
+      const sel = '[data-sa-ref="' + r.ref + '"]'
+      await page.fill(sel, String(r.text), { timeout: 10_000 })
+      if (r.submit) { await page.press(sel, 'Enter'); await settle(page) }
+      return { page: await snapshot(page) }
+    })
   },
   async press(r) {
-    guardHandoff(r)
-    const page = await tab(r.browser, r.tab, false)
-    await page.keyboard.press(String(r.key))
-    await settle(page)
-    return { page: await snapshot(page) }
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, false)
+      checkHandoff(r, startEpoch)
+      await page.keyboard.press(String(r.key))
+      await settle(page)
+      return { page: await snapshot(page) }
+    })
   },
   async scroll(r) {
-    guardHandoff(r)
-    const page = await tab(r.browser, r.tab, false)
-    await page.mouse.wheel(0, Number(r.dy) || 600)
-    await page.waitForTimeout(300)
-    return { page: await snapshot(page) }
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, false)
+      checkHandoff(r, startEpoch)
+      await page.mouse.wheel(0, Number(r.dy) || 600)
+      await page.waitForTimeout(300)
+      return { page: await snapshot(page) }
+    })
   },
   async back(r) {
-    guardHandoff(r)
-    const page = await tab(r.browser, r.tab, false)
-    await page.goBack({ timeout: 15_000 }).catch(() => {})
-    await settle(page)
-    return { page: await snapshot(page) }
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, false)
+      checkHandoff(r, startEpoch)
+      await page.goBack({ timeout: 15_000 }).catch(() => {})
+      await settle(page)
+      return { page: await snapshot(page) }
+    })
   },
   async evaluate(r) {
-    guardHandoff(r)
-    const page = await tab(r.browser, r.tab, false)
-    const value = await page.evaluate(String(r.expression))
-    let text
-    try { text = typeof value === 'string' ? value : JSON.stringify(value, null, 2) } catch { text = String(value) }
-    return { value: text === undefined ? 'undefined' : text }
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, false)
+      checkHandoff(r, startEpoch)
+      const value = await page.evaluate(String(r.expression))
+      let text
+      try { text = typeof value === 'string' ? value : JSON.stringify(value, null, 2) } catch { text = String(value) }
+      return { value: text === undefined ? 'undefined' : text }
+    })
   },
   async screenshot(r) {
-    const page = await tab(r.browser, r.tab, false)
-    const buf = await page.screenshot({ type: 'jpeg', quality: 70, fullPage: Boolean(r.fullPage) })
-    return { image: buf.toString('base64'), mediaType: 'image/jpeg', url: page.url(), title: await page.title().catch(() => '') }
+    return guarded(r, async startEpoch => {
+      const page = await tab(r.browser, r.tab, false)
+      checkHandoff(r, startEpoch)
+      const buf = await page.screenshot({ type: 'jpeg', quality: 70, fullPage: Boolean(r.fullPage) })
+      return { image: buf.toString('base64'), mediaType: 'image/jpeg', url: page.url(), title: await page.title().catch(() => '') }
+    })
   },
   async handoff(r) {
+    const key = keyOf(r)
     const page = await tab(r.browser, r.tab, r.tab === 'main')
-    handoffs.add(r.browser + '/' + r.tab)
+    addHandoff(key)
     await page.bringToFront().catch(() => {})
     focusWindow()
     return { url: page.url(), title: await page.title().catch(() => ''), handoff: true }
   },
   async release(r) {
-    handoffs.delete(r.browser + '/' + r.tab)
-    return { ok: true }
+    const key = keyOf(r)
+    const released = handoffs.has(key)
+    removeHandoff(key)
+    return { ok: true, released }
   },
   async input(r) {
-    const a = r.action || {}
-    const page = await tab(r.browser, r.tab, a.type === 'goto')
-    await page.bringToFront().catch(() => {})
-    if (a.type === 'goto') focusWindow()
-    if (a.type === 'click') await page.mouse.click(Number(a.x), Number(a.y), { button: a.button || 'left', clickCount: a.double ? 2 : 1 })
-    else if (a.type === 'drag') {
-      await page.mouse.move(Number(a.fromX), Number(a.fromY))
-      await page.mouse.down()
-      await page.mouse.move(Number(a.toX), Number(a.toY), { steps: 8 })
-      await page.mouse.up()
-    } else if (a.type === 'scroll') await page.mouse.wheel(Number(a.dx) || 0, Number(a.dy) || 0)
-    else if (a.type === 'type') await page.keyboard.type(String(a.text), { delay: 15 })
-    else if (a.type === 'paste') await page.keyboard.insertText(String(a.text))
-    else if (a.type === 'key') await page.keyboard.press(String(a.key))
-    else if (a.type === 'goto') await page.goto(String(a.url), { waitUntil: 'domcontentloaded', timeout: 30_000 })
-    else if (a.type === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
-    else throw new Error('不认识的输入操作 ' + a.type)
-    await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => {})
-    return { url: page.url(), title: await page.title().catch(() => '') }
+    return guarded(r, async startEpoch => {
+      const a = r.action || {}
+      const page = await tab(r.browser, r.tab, a.type === 'goto')
+      checkHandoff(r, startEpoch)
+      await page.bringToFront().catch(() => {})
+      if (a.type === 'goto') focusWindow()
+      if (a.type === 'click') await page.mouse.click(Number(a.x), Number(a.y), { button: a.button || 'left', clickCount: a.double ? 2 : 1 })
+      else if (a.type === 'drag') {
+        await page.mouse.move(Number(a.fromX), Number(a.fromY))
+        await page.mouse.down()
+        await page.mouse.move(Number(a.toX), Number(a.toY), { steps: 8 })
+        await page.mouse.up()
+      } else if (a.type === 'scroll') await page.mouse.wheel(Number(a.dx) || 0, Number(a.dy) || 0)
+      else if (a.type === 'type') await page.keyboard.type(String(a.text), { delay: 15 })
+      else if (a.type === 'paste') await page.keyboard.insertText(String(a.text))
+      else if (a.type === 'key') await page.keyboard.press(String(a.key))
+      else if (a.type === 'goto') await page.goto(String(a.url), { waitUntil: 'domcontentloaded', timeout: 30_000 })
+      else if (a.type === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
+      else throw new Error('不认识的输入操作 ' + a.type)
+      await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => {})
+      return { url: page.url(), title: await page.title().catch(() => '') }
+    })
   },
-  async list() {
+  async list(r) {
     const out = []
     for (const [name, b] of browsers) {
       const tabs = []
       for (const [t, page] of b.tabs) {
         if (!page.isClosed()) {
-          tabs.push({ name: t, url: page.url(), title: await page.title().catch(() => ''), handoff: handoffs.has(name + '/' + t) })
+          const key = name + '/' + t
+          const taken = handoffs.has(key)
+          const hidden = taken && !r.owner
+          tabs.push({ name: t, url: hidden ? '' : page.url(), title: hidden ? '' : await page.title().catch(() => ''), handoff: taken })
         }
       }
       out.push({ name, tabs, idleSeconds: Math.round((Date.now() - b.used) / 1000) })
@@ -235,11 +305,18 @@ const ops = {
     const b = browsers.get(r.browser)
     if (!b) return { closed: false }
     if (r.tab) {
-      handoffs.delete(r.browser + '/' + r.tab)
+      const key = r.browser + '/' + r.tab
+      if (!r.owner && handoffs.has(key)) throw new Error('主人正在接管这个页面，等交还后再继续')
+      removeHandoff(key)
       const page = b.tabs.get(r.tab)
       b.tabs.delete(r.tab)
       await page?.close().catch(() => {})
       return { closed: Boolean(page) }
+    }
+    if (!r.owner) {
+      for (const t of b.tabs.keys()) {
+        if (handoffs.has(r.browser + '/' + t)) throw new Error('主人正在接管这个页面，等交还后再继续')
+      }
     }
     clearBrowserHandoffs(r.browser)
     browsers.delete(r.browser)

@@ -14,7 +14,7 @@ const CATCH_UP_MS = 12 * 3600_000
 export type Routine = typeof schema.routines.$inferSelect
 
 export class Routines {
-  constructor(private store: Store) {}
+  constructor(private store: Store, private options: { isPaused?: (routine: Routine) => boolean; now?: () => number } = {}) {}
   enabledCount(): number {
     return this.store.db.select({ total: count() }).from(schema.routines).where(eq(schema.routines.enabled, true)).get()!.total
   }
@@ -49,6 +49,7 @@ export class Routines {
     const fired: Routine[] = []
     for (const r of this.store.db.select().from(schema.routines).all()) {
       if (!r.enabled) continue
+      if (this.options.isPaused?.(r)) continue
       const since = Math.max(r.lastFiredAt ?? r.createdAt, now - CATCH_UP_MS)
       const due = lastRunBetween(parseCron(r.schedule), since, now)
       if (!due) continue
@@ -59,7 +60,13 @@ export class Routines {
     return fired
   }
 
-  /** Runs a routine right away (the settings page's "run now"). */
+  /** After a pause ends: skip missed periods without catching up, keeping only the future schedule (P2 AC-10). */
+  skipMissed(id: string, now = this.options.now?.() ?? Date.now()): void {
+    if (!this.get(id)) return
+    this.store.db.update(schema.routines).set({ lastFiredAt: now, updatedAt: now }).where(eq(schema.routines.id, id)).run()
+  }
+
+  /** Runs a routine right away (the settings page's "run now"). Manual work is never blocked by a pause. */
   runNow(id: string, fire: (routine: Routine, at: Date) => void): void {
     const r = this.get(id)
     if (!r) throw new Error(`没有定时任务 ${id}`)

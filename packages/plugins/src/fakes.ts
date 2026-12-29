@@ -67,10 +67,10 @@ export class FakeTelegram {
   }
 }
 
-interface FakeMail { id: string; threadId: string; from: string; to: string; subject: string; body: string; labelIds: string[]; messageId: string; date: number }
+interface FakeMail { id: string; threadId: string; from: string; to: string; cc?: string; subject: string; body: string; labelIds: string[]; messageId: string; date: number; headers?: Record<string, string> }
 
 export class FakeGmail {
-  readonly email = 'me@example.com'
+  email = 'me@example.com'
   mails: FakeMail[] = []
   drafts: { id: string; threadId?: string; raw: string }[] = []
   labels = [{ id: 'INBOX', name: 'INBOX' }, { id: 'Label_7', name: 'nuonuo' }]
@@ -79,19 +79,47 @@ export class FakeGmail {
   issuedCode = 'auth-code-1'
   refreshToken = 'refresh-1'
   revoked: string[] = []
+  /** Status codes returned by the next `threads.get` calls (0 = network failure); empty = normal. */
+  threadFailures: number[] = []
+  /** When set, every authorized Gmail API request returns this status (e.g. 401 revoked, 403 forbidden). */
+  apiStatus: number | undefined
+  /** Every Gmail API path requested (to assert zero reads after revocation/account change). */
+  requests: string[] = []
   events: { id: string; summary: string; start: { dateTime?: string; date?: string }; end: { dateTime?: string; date?: string }; location?: string }[] = [
     { id: 'e1', summary: '周会', start: { dateTime: '2026-11-12T02:00:00Z' }, end: { dateTime: '2026-11-12T03:00:00Z' } },
     { id: 'e2', summary: '年假', start: { date: '2026-11-13' }, end: { date: '2026-11-14' } },
   ]
 
   /** A mail arrives. */
-  receive(from: string, subject: string, body: string, opts: { threadId?: string; labels?: string[] } = {}): FakeMail {
-    const id = `m${this.mails.length + 1}`
-    const mail = { id, threadId: opts.threadId ?? `t${this.mails.length + 1}`, from, to: this.email, subject, body, labelIds: ['INBOX', ...(opts.labels ?? [])], messageId: `<${id}@mail>`, date: Date.now() }
+  receive(from: string, subject: string, body: string, opts: { threadId?: string; labels?: string[]; to?: string; cc?: string; date?: number; headers?: Record<string, string>; id?: string } = {}): FakeMail {
+    const id = opts.id ?? `m${this.mails.length + 1}`
+    const mail: FakeMail = { id, threadId: opts.threadId ?? `t${this.mails.length + 1}`, from, to: opts.to ?? this.email, ...(opts.cc ? { cc: opts.cc } : {}), subject, body, labelIds: ['INBOX', ...(opts.labels ?? [])], messageId: `<${id}@mail>`, date: opts.date ?? Date.now(), ...(opts.headers ? { headers: opts.headers } : {}) }
     this.mails.push(mail)
     this.history.push({ id: ++this.historyId, added: id })
     return mail
   }
+
+  /** A message the owner sent (SENT, never a draft). */
+  sent(to: string, subject: string, body: string, opts: { threadId?: string; date?: number; cc?: string; headers?: Record<string, string>; id?: string } = {}): FakeMail {
+    const id = opts.id ?? `m${this.mails.length + 1}`
+    const threadId = opts.threadId ?? `t${this.mails.length + 1}`
+    const mail: FakeMail = { id, threadId, from: `Me <${this.email}>`, to, ...(opts.cc ? { cc: opts.cc } : {}), subject, body, labelIds: ['SENT'], messageId: `<${id}@mail>`, date: opts.date ?? Date.now(), ...(opts.headers ? { headers: opts.headers } : {}) }
+    this.mails.push(mail)
+    this.history.push({ id: ++this.historyId, added: id })
+    return mail
+  }
+
+  /** An unsent draft in a thread; drafts never count as a sent mail or a reply. */
+  draft(threadId: string, to: string, subject: string, body: string, opts: { date?: number; id?: string } = {}): FakeMail {
+    const id = opts.id ?? `m${this.mails.length + 1}`
+    const mail: FakeMail = { id, threadId, from: `Me <${this.email}>`, to, subject, body, labelIds: ['DRAFT'], messageId: `<${id}@mail>`, date: opts.date ?? Date.now() }
+    this.mails.push(mail)
+    return mail
+  }
+
+  /** Switches the signed-in account (the next /profile returns it). */
+  switchAccount(email: string) { this.email = email }
+
   label(mailId: string, labelId: string) {
     this.mails.find(m => m.id === mailId)!.labelIds.push(labelId)
     this.history.push({ id: ++this.historyId, labelAdded: { id: mailId, labels: [labelId] } })
@@ -101,7 +129,7 @@ export class FakeGmail {
   listen(port: number) { return serve(r => this.handle(r), port) }
 
   private message(m: FakeMail, format: string) {
-    const headers = [['From', m.from], ['To', m.to], ['Subject', m.subject], ['Date', new Date(m.date).toUTCString()], ['Message-ID', m.messageId]].map(([name, value]) => ({ name, value }))
+    const headers = [['From', m.from], ['To', m.to], ...(m.cc ? [['Cc', m.cc]] : []), ['Subject', m.subject], ['Date', new Date(m.date).toUTCString()], ['Message-ID', m.messageId], ...Object.entries(m.headers ?? {})].map(([name, value]) => ({ name, value }))
     return { id: m.id, threadId: m.threadId, labelIds: m.labelIds, snippet: m.body.slice(0, 80), internalDate: String(m.date),
       payload: format === 'full' ? { mimeType: 'multipart/alternative', headers, parts: [{ mimeType: 'text/plain', body: { data: Buffer.from(m.body).toString('base64url') } }] } : { headers } }
   }
@@ -126,6 +154,8 @@ export class FakeGmail {
       return json({ id: event.id, htmlLink: `https://calendar.google.com/event?eid=${event.id}` })
     }
     const p = url.pathname.replace(/^\/gmail\/v1\/users\/me/, '')
+    this.requests.push(`${req.method} ${p}`)
+    if (this.apiStatus !== undefined) return json({ error: { code: this.apiStatus } }, this.apiStatus)
     if (p === '/profile') return json({ emailAddress: this.email, historyId: String(this.historyId) })
     if (p === '/labels') return json({ labels: this.labels })
     if (p === '/history') {
@@ -136,6 +166,19 @@ export class FakeGmail {
     if (p === '/messages') {
       const q = (url.searchParams.get('q') ?? '').toLowerCase()
       return json({ messages: this.mails.filter(m => !q || `${m.from} ${m.subject} ${m.body}`.toLowerCase().includes(q.replace(/^from:/, ''))).map(m => ({ id: m.id, threadId: m.threadId })) })
+    }
+    const tm = /^\/threads\/([^/]+)$/.exec(p)
+    if (tm && req.method === 'GET') {
+      if (this.threadFailures.length) {
+        const status = this.threadFailures.shift()!
+        if (status === 0) throw new TypeError('fake gmail network failure')
+        return json({ error: { code: status } }, status)
+      }
+      const threadId = decodeURIComponent(tm[1]!)
+      const list = this.mails.filter(x => x.threadId === threadId)
+      if (!list.length) return json({ error: { code: 404 } }, 404)
+      const format = url.searchParams.get('format') ?? 'metadata'
+      return json({ id: threadId, historyId: String(this.historyId), messages: list.map(m => this.message(m, format)) })
     }
     const mm = /^\/messages\/(\w+)$/.exec(p)
     if (mm) {

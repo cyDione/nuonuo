@@ -67,4 +67,21 @@ describe('Routines', () => {
     routines.update(r.id, { enabled: false })
     expect(routines.list()[0]!.next).toBeNull()
   })
+
+  it('skips paused routines and resets missed periods on resume without catching up', () => {
+    store = openStore(':memory:')
+    let paused = true
+    const routines = new Routines(store, { isPaused: () => paused, now: () => at('2026-11-05T15:00:00').getTime() })
+    const r = routines.create({ name: '简报', schedule: '0 9 * * *', prompt: '总结昨天' })
+    store.db.update(schema.routines).set({ lastFiredAt: at('2026-11-04T08:00:00').getTime() }).run()
+    const fired: string[] = []
+    expect(routines.tick(x => fired.push(x.name), at('2026-11-05T09:05:00').getTime())).toEqual([])
+    expect(fired).toEqual([])
+    // Resume at 15:00: missed 9:00 runs are skipped, not caught up; the next 9:00 fires normally.
+    paused = false
+    routines.skipMissed(r.id, at('2026-11-05T15:00:00').getTime())
+    expect(routines.tick(x => fired.push(x.name), at('2026-11-05T15:05:00').getTime())).toEqual([])
+    expect(routines.tick(x => fired.push(x.name), at('2026-11-06T09:00:10').getTime())).toHaveLength(1)
+    expect(fired).toEqual(['简报'])
+  })
 })

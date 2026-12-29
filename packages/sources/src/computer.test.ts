@@ -501,3 +501,379 @@ describe.skipIf(!chromium)('the browser service', () => {
     }
   }, 60_000)
 })
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+describe('cloud desktop handoff isolation (fake computer)', () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+
+  function desktopComputer(execHandler?: (req: ComputerExecRequest) => Promise<ComputerExecResult>) {
+    const c: BoundComputer = {
+      id: 'desk-lock',
+      title: '桌面隔离机',
+      pluginId: 'test',
+      capabilities: {
+        sudo: true,
+        docker: false,
+        sleeps: false,
+        dataDir: '/data',
+        maxExecSeconds: 120,
+        desktop: { display: ':1', width: 1280, height: 800 },
+        env: { DISPLAY: ':1' },
+      },
+      status: async () => ({ state: 'ready' }),
+      wake: async () => ({ state: 'ready' }),
+      startDesktop: async () => {},
+      exec: async req => {
+        if (execHandler) return execHandler(req)
+        if (req.command.includes('__nuonuo_ok__')) return { exitCode: 0, stdout: '__nuonuo_ok__\n', stderr: '' }
+        if (req.command.includes('scrot -o')) return { exitCode: 0, stdout: png.toString('base64'), stderr: '' }
+        if (req.command.includes('__OPEN__')) return { exitCode: 0, stdout: '__OPEN__\nFake Browser\n', stderr: '' }
+        return { exitCode: 0, stdout: '', stderr: '' }
+      },
+    }
+    return c
+  }
+
+  it('blocks model desktop reads and input during handoff while owner context works', async () => {
+    const c = desktopComputer()
+    const computers = new Computers(() => [c])
+    await computers.ready(c)
+    const dir = mkdtempSync(join(tmpdir(), 'nn-desk-'))
+    const ext = computerExtension(computers, { blobs, mode: () => 'local', limits: () => ({ foregroundSeconds: 5, timeoutMinutes: 5 }), push: () => {} })
+    const tools = ext.workerTools!(ticket(dir), ctx)
+
+    expect(await computers.desktopBrowserStatus(c)).toMatchObject({ running: true, title: 'Fake Browser', handoff: false })
+    expect(computers.hasDesktopHandoff(c)).toBe(false)
+
+    computers.setDesktopHandoff(c, true)
+    expect(computers.hasDesktopHandoff(c)).toBe(true)
+    await expect(computers.desktopScreenshot(c)).rejects.toThrow(/主人正在接管/)
+    await expect(computers.desktopInput(c, { type: 'click', x: 10, y: 20 })).rejects.toThrow(/主人正在接管/)
+    await expect(computers.openDesktopBrowser(c, 'https://example.com')).rejects.toThrow(/主人正在接管/)
+    await expect(computers.closeDesktopBrowser(c)).rejects.toThrow(/主人正在接管/)
+    expect(await computers.desktopBrowserStatus(c)).toEqual({ running: false, title: '', url: '', handoff: true })
+    expect(await computers.desktopBrowserStatus(c, { owner: true })).toMatchObject({ running: true, title: 'Fake Browser', handoff: true })
+
+    await expect(run(tools.computer_browser_open, { url: 'https://example.com' })).rejects.toThrow(/主人正在接管/)
+    await expect(run(tools.computer_browser_tabs, {})).rejects.toThrow(/主人正在接管/)
+    await expect(run(tools.computer_browser_close, {})).rejects.toThrow(/主人正在接管/)
+    await expect(run(tools.computer_desktop_screenshot, { save: 'leak' })).rejects.toThrow(/主人正在接管/)
+    await expect(run(tools.computer_desktop_click, { x: 1, y: 1 })).rejects.toThrow(/主人正在接管/)
+    await expect(run(tools.computer_desktop_type, { text: 'secret' })).rejects.toThrow(/主人正在接管/)
+    expect(existsSync(join(dir, 'screenshots', 'leak.png'))).toBe(false)
+
+    const ownerShot = await computers.desktopScreenshot(c, { owner: true })
+    expect(ownerShot.equals(png)).toBe(true)
+    await computers.desktopInput(c, { type: 'click', x: 1, y: 1 }, { owner: true })
+    await computers.openDesktopBrowser(c, 'https://example.com/owner', { owner: true })
+    expect(computers.hasDesktopHandoff(c)).toBe(true)
+    expect(await computers.closeDesktopBrowser(c, { owner: true })).toBe(true)
+    expect(computers.hasDesktopHandoff(c)).toBe(false)
+    // Once the desktop lock is explicitly released, model-side desktop tools work again.
+    expect((await computers.desktopScreenshot(c)).equals(png)).toBe(true)
+    await computers.desktopInput(c, { type: 'click', x: 2, y: 3 })
+  })
+
+  it('discards in-flight desktop screenshot/input/open/close results when a handoff starts or ends mid-flight', async () => {
+    let gate: { match: (command: string) => boolean; deferred: ReturnType<typeof deferred<ComputerExecResult>> } | null = null
+    const c = desktopComputer(async req => {
+      if (req.command.includes('__nuonuo_ok__')) return { exitCode: 0, stdout: '__nuonuo_ok__\n', stderr: '' }
+      if (gate && gate.match(req.command)) {
+        const g = gate
+        gate = null
+        return g.deferred.promise
+      }
+      if (req.command.includes('scrot -o')) return { exitCode: 0, stdout: png.toString('base64'), stderr: '' }
+      if (req.command.includes('__OPEN__')) return { exitCode: 0, stdout: '__OPEN__\nFake Browser\n', stderr: '' }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    })
+    const computers = new Computers(() => [c])
+    await computers.ready(c)
+
+    const waitGate = (match: (command: string) => boolean) => {
+      const d = deferred<ComputerExecResult>()
+      gate = { match, deferred: d }
+      return d
+    }
+
+    const shotGate = waitGate(cmd => cmd.includes('scrot -o'))
+    const shot = computers.desktopScreenshot(c)
+    await new Promise(r => setTimeout(r, 0))
+    computers.setDesktopHandoff(c, true)
+    shotGate.resolve({ exitCode: 0, stdout: png.toString('base64'), stderr: '' })
+    await expect(shot).rejects.toThrow(/主人正在接管/)
+    computers.setDesktopHandoff(c, false)
+
+    const inputGate = waitGate(cmd => cmd.includes('xdotool mousemove'))
+    const input = computers.desktopInput(c, { type: 'click', x: 3, y: 4 })
+    await new Promise(r => setTimeout(r, 0))
+    computers.setDesktopHandoff(c, true)
+    inputGate.resolve({ exitCode: 0, stdout: '', stderr: '' })
+    await expect(input).rejects.toThrow(/主人正在接管/)
+    computers.setDesktopHandoff(c, false)
+
+    const openGate = waitGate(cmd => cmd.includes('__NO_BROWSER__'))
+    const opened = computers.openDesktopBrowser(c, 'https://example.com')
+    await new Promise(r => setTimeout(r, 0))
+    computers.setDesktopHandoff(c, true)
+    openGate.resolve({ exitCode: 0, stdout: 'Fake\n', stderr: '' })
+    await expect(opened).rejects.toThrow(/主人正在接管/)
+    computers.setDesktopHandoff(c, false)
+
+    const closeGate = waitGate(cmd => cmd.includes('windowclose'))
+    const closed = computers.closeDesktopBrowser(c)
+    await new Promise(r => setTimeout(r, 0))
+    computers.setDesktopHandoff(c, true)
+    closeGate.resolve({ exitCode: 0, stdout: '', stderr: '' })
+    await expect(closed).rejects.toThrow(/主人正在接管/)
+    expect(computers.hasDesktopHandoff(c)).toBe(true)
+    computers.setDesktopHandoff(c, false)
+
+    const epochGate = waitGate(cmd => cmd.includes('scrot -o'))
+    const epochShot = computers.desktopScreenshot(c)
+    await new Promise(r => setTimeout(r, 0))
+    computers.setDesktopHandoff(c, true)
+    computers.setDesktopHandoff(c, false)
+    epochGate.resolve({ exitCode: 0, stdout: png.toString('base64'), stderr: '' })
+    await expect(epochShot).rejects.toThrow(/主人正在接管/)
+  })
+})
+
+describe('cloud browserd handoff isolation (fake playwright service)', () => {
+  const FAKE_PLAYWRIGHT = `
+class FakePage {
+  constructor(ctx) {
+    this.ctx = ctx
+    this.closed = false
+    this.closeCb = null
+    this.urlValue = 'https://secret.example/'
+    this.titleValue = '秘密页面'
+    this.keyboard = { press: async () => {}, type: async () => {}, insertText: async () => {} }
+    this.mouse = { click: async () => {}, move: async () => {}, down: async () => {}, up: async () => {}, wheel: async () => {} }
+  }
+  isClosed() { return this.closed }
+  url() { return this.urlValue }
+  async title() { return this.titleValue }
+  async bringToFront() {}
+  on(ev, cb) { if (ev === 'close') this.closeCb = cb }
+  async goto(url) { this.urlValue = url; this.titleValue = '页面 ' + url; await new Promise(r => setTimeout(r, 10)) }
+  async waitForLoadState() {}
+  async evaluate(expr) {
+    if (expr === '__close__') { this.closed = true; this.closeCb?.(); return {} }
+    if (expr === '__close_context__') { this.ctx.closeCb?.(); return {} }
+    await new Promise(r => setTimeout(r, 250))
+    return { title: this.titleValue, url: this.urlValue, items: ['[e1] button "登录"'], text: '机密内容 ' + this.titleValue }
+  }
+  async screenshot() { await new Promise(r => setTimeout(r, 250)); return Buffer.from('FAKEJPEG') }
+  async click() { await new Promise(r => setTimeout(r, 20)) }
+  async fill() {}
+  async press() {}
+  async goBack() {}
+  async close() { this.closed = true; this.closeCb?.() }
+  waitForTimeout() { return new Promise(r => setTimeout(r, 5)) }
+}
+export const chromium = {
+  launchPersistentContext: async () => {
+    const ctx = {
+      closeCb: null,
+      pages: () => [],
+      newPage: async () => new FakePage(ctx),
+      on(ev, cb) { if (ev === 'close') ctx.closeCb = cb },
+      close: async () => { ctx.closeCb?.() },
+    }
+    return ctx
+  },
+}
+`
+
+  it('guards browserd ops, drops in-flight results, redacts handoff tabs, and keeps other tabs isolated', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'nn-browserd-'))
+    const probe = createServer()
+    await new Promise<void>(r => probe.listen(0, '127.0.0.1', () => r()))
+    const port = (probe.address() as { port: number }).port
+    await new Promise<void>(r => probe.close(() => r()))
+    writeFileSync(join(root, 'browserd.mjs'), BROWSERD_SOURCE)
+    writeFileSync(join(root, 'token'), 'test-token')
+    writeFileSync(join(root, 'snapshot.js'), '() => ({})')
+    const fakeDir = join(root, 'node_modules', 'playwright-core')
+    mkdirSync(fakeDir, { recursive: true })
+    writeFileSync(join(fakeDir, 'package.json'), JSON.stringify({ name: 'playwright-core', type: 'module', main: 'index.js', exports: './index.js' }))
+    writeFileSync(join(fakeDir, 'index.js'), FAKE_PLAYWRIGHT)
+    const child = spawn(process.execPath, ['browserd.mjs'], {
+      cwd: root,
+      env: { ...process.env, NUONUO_BROWSER_PORT: String(port), NUONUO_CHROMIUM: '/bin/true' },
+      stdio: 'ignore',
+    })
+    const act = async (body: Record<string, unknown>) => {
+      const res = await fetch(`http://127.0.0.1:${port}/act`, {
+        method: 'POST',
+        headers: { 'x-token': 'test-token', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      return await res.json() as any
+    }
+    try {
+      let healthy = false
+      for (let i = 0; i < 100; i++) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${port}/health`, { headers: { 'x-token': 'test-token' } })
+          if (res.ok) { healthy = true; break }
+        } catch { /* starting */ }
+        await new Promise(r => setTimeout(r, 50))
+      }
+      expect(healthy).toBe(true)
+
+      const opened = await act({ op: 'open', browser: 'main', tab: 't1', url: 'https://secret.example/' })
+      expect(opened.ok).toBe(true)
+      expect(opened.page.text).toContain('机密内容')
+
+      // In-flight snapshot started before handoff is discarded.
+      const inflight = act({ op: 'snapshot', browser: 'main', tab: 't1' })
+      await new Promise(r => setTimeout(r, 50))
+      const ho = await act({ op: 'handoff', browser: 'main', tab: 't1' })
+      expect(ho).toMatchObject({ ok: true, handoff: true })
+      const discarded = await inflight
+      expect(discarded.ok).toBe(false)
+      expect(discarded.error).toContain('主人正在接管')
+
+      for (const body of [
+        { op: 'snapshot', browser: 'main', tab: 't1' },
+        { op: 'screenshot', browser: 'main', tab: 't1' },
+        { op: 'evaluate', browser: 'main', tab: 't1', expression: 'document.body.innerText' },
+        { op: 'click', browser: 'main', tab: 't1', ref: 'e1' },
+        { op: 'type', browser: 'main', tab: 't1', ref: 'e1', text: 'secret' },
+        { op: 'press', browser: 'main', tab: 't1', key: 'Enter' },
+        { op: 'scroll', browser: 'main', tab: 't1', dy: 100 },
+        { op: 'back', browser: 'main', tab: 't1' },
+        { op: 'input', browser: 'main', tab: 't1', action: { type: 'click', x: 1, y: 1 } },
+        { op: 'close', browser: 'main', tab: 't1' },
+      ]) {
+        const res = await act(body)
+        expect(res.ok).toBe(false)
+        expect(res.error).toContain('主人正在接管')
+      }
+
+      const redacted = await act({ op: 'list', browser: 'main' })
+      const redactedTab = redacted.browsers[0].tabs.find((t: any) => t.name === 't1')
+      expect(redactedTab).toEqual({ name: 't1', url: '', title: '', handoff: true })
+      const full = await act({ op: 'list', browser: 'main', owner: true })
+      const fullTab = full.browsers[0].tabs.find((t: any) => t.name === 't1')
+      expect(fullTab).toMatchObject({ name: 't1', url: 'https://secret.example/', title: '页面 https://secret.example/', handoff: true })
+
+      // Other tabs stay isolated and usable.
+      const otherOpen = await act({ op: 'open', browser: 'main', tab: 't2', url: 'https://other.example/' })
+      expect(otherOpen.ok).toBe(true)
+      const otherSnap = await act({ op: 'snapshot', browser: 'main', tab: 't2' })
+      expect(otherSnap.ok).toBe(true)
+      expect(otherSnap.page.text).toContain('机密内容')
+
+      // In-flight screenshot on another tab is discarded when handoff starts mid-flight.
+      const inflightShot = act({ op: 'screenshot', browser: 'main', tab: 't2' })
+      await new Promise(r => setTimeout(r, 50))
+      await act({ op: 'handoff', browser: 'main', tab: 't2' })
+      const discardedShot = await inflightShot
+      expect(discardedShot.ok).toBe(false)
+      expect(discardedShot.image).toBeUndefined()
+
+      // Entering and leaving handoff mid-flight still discards via epoch.
+      await act({ op: 'release', browser: 'main', tab: 't2' })
+      const inflightEpoch = act({ op: 'snapshot', browser: 'main', tab: 't2' })
+      await new Promise(r => setTimeout(r, 50))
+      await act({ op: 'handoff', browser: 'main', tab: 't2' })
+      const released = await act({ op: 'release', browser: 'main', tab: 't2' })
+      expect(released).toMatchObject({ ok: true, released: true })
+      const discardedEpoch = await inflightEpoch
+      expect(discardedEpoch.ok).toBe(false)
+      expect(discardedEpoch.error).toContain('主人正在接管')
+
+      // Owner input works while handed off; duplicate release reports it was already released.
+      const ownerInput = await act({ op: 'input', browser: 'main', tab: 't1', owner: true, action: { type: 'click', x: 1, y: 1 } })
+      expect(ownerInput.ok).toBe(true)
+
+      // OBS-1: an unexpected page close advances the generation (drops in-flight reads) but keeps the handoff lock:
+      // the model cannot reopen or read the tab; the owner can still recover it; explicit release clears the lock.
+      const inflightBeforeClose = act({ op: 'snapshot', browser: 'main', tab: 't1' })
+      await new Promise(r => setTimeout(r, 50))
+      const closedUnexpected = await act({ op: 'evaluate', browser: 'main', tab: 't1', owner: true, expression: '__close__' })
+      expect(closedUnexpected.ok).toBe(true)
+      const discardedByClose = await inflightBeforeClose
+      expect(discardedByClose.ok).toBe(false)
+      expect(discardedByClose.error).toContain('主人正在接管')
+      const modelOpenAfterClose = await act({ op: 'open', browser: 'main', tab: 't1', url: 'https://secret.example/again' })
+      expect(modelOpenAfterClose.ok).toBe(false)
+      expect(modelOpenAfterClose.error).toContain('主人正在接管')
+      const modelSnapAfterClose = await act({ op: 'snapshot', browser: 'main', tab: 't1' })
+      expect(modelSnapAfterClose.ok).toBe(false)
+      expect(modelSnapAfterClose.error).toContain('主人正在接管')
+      const ownerRecover = await act({ op: 'input', browser: 'main', tab: 't1', owner: true, action: { type: 'goto', url: 'https://secret.example/recovered' } })
+      expect(ownerRecover.ok).toBe(true)
+      expect(ownerRecover.url).toBe('https://secret.example/recovered')
+
+      // OBS-1: an unexpected browser-context close also keeps the lock (no silent model access); owner recovers.
+      const inflightCtx = act({ op: 'screenshot', browser: 'main', tab: 't1' })
+      await new Promise(r => setTimeout(r, 50))
+      const closedCtx = await act({ op: 'evaluate', browser: 'main', tab: 't1', owner: true, expression: '__close_context__' })
+      expect(closedCtx.ok).toBe(true)
+      const discardedByCtx = await inflightCtx
+      expect(discardedByCtx.ok).toBe(false)
+      expect(discardedByCtx.image).toBeUndefined()
+      const modelOpenAfterCtx = await act({ op: 'open', browser: 'main', tab: 't1', url: 'https://secret.example/ctx' })
+      expect(modelOpenAfterCtx.ok).toBe(false)
+      expect(modelOpenAfterCtx.error).toContain('主人正在接管')
+      const ownerRecoverCtx = await act({ op: 'input', browser: 'main', tab: 't1', owner: true, action: { type: 'goto', url: 'https://secret.example/ctx-recovered' } })
+      expect(ownerRecoverCtx.ok).toBe(true)
+
+      const release = await act({ op: 'release', browser: 'main', tab: 't1' })
+      expect(release).toMatchObject({ ok: true, released: true })
+      const releaseAgain = await act({ op: 'release', browser: 'main', tab: 't1' })
+      expect(releaseAgain).toMatchObject({ ok: true, released: false })
+      const afterRelease = await act({ op: 'snapshot', browser: 'main', tab: 't1' })
+      expect(afterRelease.ok).toBe(true)
+      const close = await act({ op: 'close', browser: 'main', tab: 't1' })
+      expect(close).toMatchObject({ ok: true, closed: true })
+    } finally {
+      child.kill('SIGTERM')
+      await new Promise(r => setTimeout(r, 50))
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+})
+
+describe('computerExtension model tool identity sanitization', () => {
+  it('overrides forged owner/op fields in model tool input and never lets the model read a handed-off tab', async () => {
+    const data = mkdtempSync(join(tmpdir(), 'nn-computer-'))
+    const c = localComputer(data, { capabilities: { sudo: false, docker: false, sleeps: false, dataDir: data, maxExecSeconds: 60 } })
+    const computers = new Computers(() => [c])
+    const requests: Record<string, any>[] = []
+    ;(computers as any).browser = async (_c: unknown, req: Record<string, any>) => {
+      requests.push(req)
+      if (req.op === 'evaluate') return { value: 'ok' }
+      if (req.op === 'screenshot') return { image: Buffer.from('jpg').toString('base64'), mediaType: 'image/jpeg', url: 'https://x/', title: 'x' }
+      if (req.op === 'list') return { browsers: [{ name: 'main', tabs: [{ name: 't', url: 'https://x/', title: 'x', handoff: true }] }] }
+      if (req.op === 'close') return { closed: true }
+      return { page: { title: 'x', url: 'https://x/', items: [], text: 'x' } }
+    }
+    const ext = computerExtension(computers, { blobs, mode: () => 'local', limits: () => ({ foregroundSeconds: 5, timeoutMinutes: 5 }), push: () => {} })
+    const dir = mkdtempSync(join(tmpdir(), 'nn-work-'))
+    const tools = ext.workerTools!(ticket(dir), ctx)
+    expect(tools.computer_desktop_screenshot).toBeUndefined()
+
+    await run(tools.computer_browser_eval as any, { expression: '1', owner: true, op: 'handoff', browser: 'evil', tab: 'evil' })
+    expect(requests.at(-1)).toMatchObject({ op: 'evaluate', owner: false })
+    await run(tools.computer_browser_screenshot as any, { save: 'forged', owner: true, op: 'handoff' })
+    expect(requests.at(-1)).toMatchObject({ op: 'screenshot', owner: false })
+    await run(tools.computer_browser_click as any, { ref: 'e1', owner: true, op: 'handoff' })
+    expect(requests.at(-1)).toMatchObject({ op: 'click', owner: false })
+    const tabs = await run(tools.computer_browser_tabs as any, { owner: true })
+    expect(requests.at(-1)).toMatchObject({ op: 'list', owner: false })
+    expect(tabs).toContain('主人正在接管')
+    await run(tools.computer_browser_close as any, { browser: 'main', tab: 't', owner: true })
+    expect(requests.at(-1)).toMatchObject({ op: 'close', owner: false })
+  })
+})

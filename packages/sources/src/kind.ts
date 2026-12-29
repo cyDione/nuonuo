@@ -98,8 +98,12 @@ export interface SourceKind<C = any> {
   actions?: SourceAction[]
   /** Whether the source holds an authorization (an OAuth token); drives `show` on actions and the settings card. */
   authorized?(ctx: SourceContext<C>): boolean
-  /** Begins reading; the returned function stops it. Called when the source is enabled with a valid configuration. */
-  start(ctx: SourceContext<C>): (() => void | Promise<void>) | void
+  /**
+   * Begins reading; the returned function stops it. Called when the source is enabled with a valid configuration.
+   * `resumed` is set when the source starts again after a background pause: advance cursors to the current state instead
+   * of replaying the paused period's backlog.
+   */
+  start(ctx: SourceContext<C>, opts?: { resumed?: boolean }): (() => void | Promise<void>) | void
   /** Reads once now (the settings page's "sync now", tests). */
   poll?(ctx: SourceContext<C>): Promise<void>
   /** May this account ask for work through this source? */

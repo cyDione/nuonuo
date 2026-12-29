@@ -36,6 +36,14 @@ export class SourceRegistry implements SourcePort {
   /** Where secrets live, for the plugin sandbox (which keeps a sandboxed source's runtime secrets on its behalf). */
   get secretStore(): SecretPort | undefined { return this.secrets }
 
+  /** P2 AC-10: whether a source is under an active server-side background pause (set by the daemon). */
+  private isPaused: (sourceId: string) => boolean = () => false
+  /** AbortControllers of instances stopped because of a pause: their late callbacks never write after resume either. */
+  private pausedStops = new WeakSet<AbortController>()
+  /** Sources stopped by a background pause; the next start after resume advances cursors instead of replaying backlog. */
+  private pausedSources = new Set<string>()
+  setPauseCheck(check: (sourceId: string) => boolean): void { this.isPaused = check }
+
   constructor(private store: Store, private effects: Effects, private secrets?: SecretPort) {
     effects.handle<OutgoingMessage & { source: string }>('reply', async payload => this.deliver(payload), { concurrency: 2, baseDelayMs: 5_000, maxDelayMs: 300_000 })
   }
@@ -113,6 +121,8 @@ export class SourceRegistry implements SourcePort {
     const stored = { ...(parsed.data as Record<string, unknown>) }
     for (const key of this.secretKeys(kind)) delete stored[key]
     kvSet(this.store, `source:${id}`, { enabled: input.enabled, config: stored })
+    // Still paused: keep the paused-source mark so the later resume advances cursors instead of replaying backlog.
+    if (!this.isPaused(id)) this.pausedSources.delete(id)
     await this.stop(id)
     if (input.enabled) this.start(id)
     return this.settings(id)
@@ -126,6 +136,11 @@ export class SourceRegistry implements SourcePort {
     return kind.http(instance.ctx, request, path, info)
   }
 
+  /** Stops one running source without changing its enabled setting (used when resume finds it unauthorized). */
+  async stopSource(id: string): Promise<void> {
+    await this.stop(id)
+  }
+
   async pollNow(id: string): Promise<void> {
     const instance = this.instances.get(id)
     if (!instance) throw new Error(`来源 ${id} 未启用`)
@@ -133,7 +148,35 @@ export class SourceRegistry implements SourcePort {
   }
 
   startAll(): void {
-    for (const id of this.kinds.keys()) if (this.settings(id).enabled) this.start(id)
+    for (const id of this.kinds.keys()) {
+      if (!this.settings(id).enabled) continue
+      if (this.isPaused(id)) {
+        // Persisted pause across a restart: remember this source was paused so its later resume skips backlog.
+        this.pausedSources.add(id)
+        continue
+      }
+      this.start(id)
+    }
+  }
+
+  /**
+   * Stops running sources that are paused and starts enabled ones that are not (used after pause/resume/restart).
+   * `skip` keeps blocked (unauthorized/disabled) sources stopped without even a transient start/pollOnce.
+   */
+  async syncPaused(opts: { skip?: Iterable<string>; resumed?: Iterable<string> } = {}): Promise<void> {
+    const skip = new Set(opts.skip ?? [])
+    const resumed = new Set(opts.resumed ?? [])
+    for (const id of this.kinds.keys()) {
+      if (this.isPaused(id)) {
+        const running = this.instances.get(id)
+        if (running) this.pausedStops.add(running.abort)
+        this.pausedSources.add(id)
+        await this.stop(id)
+      } else if (this.settings(id).enabled && !this.instances.has(id) && !skip.has(id)) {
+        const wasPaused = this.pausedSources.delete(id)
+        this.start(id, wasPaused || resumed.has(id) ? { resumed: true } : undefined)
+      }
+    }
   }
 
   async stopAll(): Promise<void> {
@@ -230,13 +273,14 @@ export class SourceRegistry implements SourcePort {
 
   // ── Internals ──────────────────────────────────────────────────────────────
 
-  private start(id: string): void {
+  private start(id: string, opts?: { resumed?: boolean }): void {
+    if (this.isPaused(id)) return
     const kind = this.kinds.get(id)!
     const instance = this.makeInstance(kind)
     this.instances.set(id, instance)
     instance.ctx.health('starting')
     try {
-      const stop = kind.start(instance.ctx)
+      const stop = kind.start(instance.ctx, opts)
       if (stop) instance.stop = stop
     } catch (error) {
       instance.ctx.health('error', error instanceof Error ? error.message : String(error))
@@ -262,9 +306,22 @@ export class SourceRegistry implements SourcePort {
     const abort = new AbortController()
     const settings = this.settings(kind.id)
     const registry = this
+    const outsider = this.outsiders.has(kind.id) ? outsiderContext(kind.id, this.engine) : undefined
+    const blocked = () => registry.isPaused(kind.id) || registry.pausedStops.has(abort)
+    // Late callbacks from a stopped/paused source must not write triggers or notices.
+    const engineTarget = outsider ? outsider.engine : this.engine
+    const engine = engineTarget
+      ? new Proxy(engineTarget, {
+          get: (target, prop) => {
+            if (prop === 'receive') return (t: unknown) => blocked() ? { status: 'duplicate' as const, deliveredTo: [], routed: false } : (target as any).receive(t)
+            const value = (target as any)[prop]
+            return typeof value === 'function' ? value.bind(target) : value
+          },
+        }) as Engine
+      : engineTarget
     const ctx: SourceContext<any> = {
       id: kind.id, config: settings.config, signal: abort.signal,
-      ...(this.outsiders.has(kind.id) ? outsiderContext(kind.id, this.engine) : { engine: this.engine, store: this.store }),
+      engine, store: outsider ? outsider.store : this.store,
       state: {
         get: <T>(key: string) => kvGet<T>(registry.store, `source:${kind.id}:${key}`),
         set: (key: string, value: unknown) => kvSet(registry.store, `source:${kind.id}:${key}`, value),
@@ -290,6 +347,7 @@ export class SourceRegistry implements SourcePort {
         return registry.files.save({ name: String(file.name), ...(file.mime ? { mime: String(file.mime) } : {}), bytes })
       },
       notify: (text, opts) => {
+        if (blocked()) return
         const conversationId = registry.engine.mirrorConversation(`${kind.id}:notices`, { title: opts?.title ?? `🔔 ${kind.title}` })
         const surface = opts?.surface ? validateSurface(opts.surface) : undefined
         registry.engine.reply({ conversationId, text, ...(surface ? { extra: { surface } } : {}) })
