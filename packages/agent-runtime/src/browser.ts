@@ -78,11 +78,50 @@ export interface BrowserToolOptions {
   disabledReason?: string
 }
 
+/** Pages the owner is operating right now, with a monotonic epoch per page so in-flight results can be discarded. */
+class HandoffSet extends Set<string> {
+  private epochs = new Map<string, number>()
+
+  add(value: string): this {
+    if (!this.has(value)) {
+      super.add(value)
+      this.bump(value)
+    }
+    return this
+  }
+
+  delete(value: string): boolean {
+    const had = super.delete(value)
+    if (had) this.bump(value)
+    return had
+  }
+
+  clear(): void {
+    for (const value of [...this]) {
+      super.delete(value)
+      this.bump(value)
+    }
+  }
+
+  /** Advances the generation without changing membership (e.g. an unexpected page/context close). */
+  advance(value: string): void {
+    this.bump(value)
+  }
+
+  epochOf(value: string): number {
+    return this.epochs.get(value) ?? 0
+  }
+
+  private bump(value: string): void {
+    this.epochs.set(value, this.epochOf(value) + 1)
+  }
+}
+
 export class BrowserManager {
   private context?: Promise<Context>
   private pages = new Map<string, Page>()
   /** Tasks whose page the owner is operating right now. */
-  readonly handoffs = new Set<string>()
+  readonly handoffs = new HandoffSet()
   /** Pages explicitly opened/activated by the owner (kept in listPages even at about:blank until closed). */
   readonly ownerPages = new Set<string>()
   /** What each task did in its tab, with a small picture after each step (活动 shows them). Last 30 per task. */
@@ -92,6 +131,17 @@ export class BrowserManager {
 
   markOwnerPage(id: string): void {
     this.ownerPages.add(id)
+  }
+
+  /** Monotonic per-page handoff generation; both entering and leaving a handoff advance it. */
+  handoffEpoch(ticketId: string): number {
+    return this.handoffs.epochOf(ticketId)
+  }
+
+  private assertNoHandoff(ticketId: string, epoch: number): void {
+    if (this.handoffs.has(ticketId) || this.handoffs.epochOf(ticketId) !== epoch) {
+      throw new Error('主人正在操作这个页面，等交还后再继续')
+    }
   }
 
   private async ctx(): Promise<Context> {
@@ -105,7 +155,7 @@ export class BrowserManager {
           executablePath, headless: true, viewport: { width: 1280, height: 800 }, locale: 'zh-CN',
           args: ['--no-first-run', '--no-default-browser-check'],
         })
-        context.on('close', () => { this.context = undefined; this.pages.clear(); this.ownerPages.clear() })
+        context.on('close', () => this.onContextClosed())
         return context
       })()
       this.context.catch(() => { this.context = undefined })
@@ -113,12 +163,27 @@ export class BrowserManager {
     return this.context
   }
 
+  /** Unexpected browser context close: retire in-flight work, but keep an active owner handoff lock until explicit return/close. */
+  private onContextClosed(): void {
+    const ids = new Set([...this.pages.keys(), ...this.handoffs])
+    for (const id of ids) this.handoffs.advance(id)
+    this.context = undefined
+    this.pages.clear()
+    this.ownerPages.clear()
+  }
+
   async page(ticketId: string): Promise<Page> {
     const existing = this.pages.get(ticketId)
     if (existing && !existing.isClosed()) return existing
     const page = await (await this.ctx()).newPage()
     this.pages.set(ticketId, page)
-    page.on('close', () => { if (this.pages.get(ticketId) === page) { this.pages.delete(ticketId); this.ownerPages.delete(ticketId) } })
+    page.on('close', () => {
+      if (this.pages.get(ticketId) === page) {
+        this.pages.delete(ticketId)
+        this.ownerPages.delete(ticketId)
+        this.handoffs.advance(ticketId)
+      }
+    })
     return page
   }
 
@@ -133,8 +198,8 @@ export class BrowserManager {
     for (const [id, page] of [...this.pages.entries()]) {
       if (page.isClosed()) {
         this.pages.delete(id)
-        this.handoffs.delete(id)
         this.ownerPages.delete(id)
+        this.handoffs.advance(id)
         continue
       }
       const url = page.url()
@@ -145,15 +210,31 @@ export class BrowserManager {
     return out
   }
 
-  async snapshot(ticketId: string, blobs?: Blobs): Promise<string> {
+  private async readSnapshot(ticketId: string, epoch?: number): Promise<{ title: string; url: string; items: string[]; text: string }> {
     const page = await this.page(ticketId)
-    const s = await page.evaluate(SNAPSHOT_SCRIPT) as { title: string; url: string; items: string[]; text: string }
+    if (epoch !== undefined) this.assertNoHandoff(ticketId, epoch)
+    return await page.evaluate(SNAPSHOT_SCRIPT) as { title: string; url: string; items: string[]; text: string }
+  }
+
+  private formatSnapshot(s: { title: string; url: string; items: string[]; text: string }, blobs?: Blobs): string {
     const text = blobs ? blobs.spill('page-text', s.text, 6_000) : s.text.slice(0, 6_000)
     return `页面：${s.title}\n地址：${s.url}\n\n可操作元素（用 ref 点击或输入）：\n${s.items.join('\n') || '（无）'}\n\n正文：\n${text}`
   }
 
+  async snapshot(ticketId: string, blobs?: Blobs): Promise<string> {
+    return this.formatSnapshot(await this.readSnapshot(ticketId), blobs)
+  }
+
   async screenshot(ticketId: string, opts: { fullPage?: boolean } = {}): Promise<Buffer> {
     return (await this.page(ticketId)).screenshot({ type: 'png', fullPage: Boolean(opts.fullPage) })
+  }
+
+  private async guardedScreenshot(ticketId: string, opts: { fullPage?: boolean }, epoch: number): Promise<Buffer> {
+    const page = await this.page(ticketId)
+    this.assertNoHandoff(ticketId, epoch)
+    const buf = await page.screenshot({ type: 'png', fullPage: Boolean(opts.fullPage) })
+    this.assertNoHandoff(ticketId, epoch)
+    return buf
   }
 
   /** The owner's input during a handoff: pointer, keyboard, scroll, reload, or navigation. */
@@ -191,12 +272,15 @@ export class BrowserManager {
   }
 
   /** Records a step the agent took, with a small JPEG of the page after it. */
-  async record(ticketId: string, action: string): Promise<void> {
+  async record(ticketId: string, action: string, epoch?: number): Promise<void> {
+    if (epoch !== undefined) this.assertNoHandoff(ticketId, epoch)
     const page = this.pages.get(ticketId)
     if (!page || page.isClosed()) return
     const shot = await page.screenshot({ type: 'jpeg', quality: 50, scale: 'css' }).catch(() => undefined)
+    const title = await page.title().catch(() => '')
+    if (epoch !== undefined) this.assertNoHandoff(ticketId, epoch)
     const list = this.stepLog.get(ticketId) ?? []
-    list.push({ at: Date.now(), action, url: page.url(), title: await page.title().catch(() => ''), ...(shot ? { shot } : {}) })
+    list.push({ at: Date.now(), action, url: page.url(), title, ...(shot ? { shot } : {}) })
     this.stepLog.set(ticketId, list.slice(-30))
   }
 
@@ -231,30 +315,47 @@ export class BrowserManager {
         execute: async ({ url }) => {
           guard()
           if (opts.disabledReason) throw new Error(opts.disabledReason)
+          const epoch = this.handoffEpoch(ticketId)
           const target = assertBrowserUrl(url, opts.restricted)
           const page = await this.page(ticketId)
+          this.assertNoHandoff(ticketId, epoch)
           await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 })
           await page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => {})
-          await this.record(ticketId, `打开 ${target}`)
-          return this.snapshot(ticketId, blobs)
+          this.assertNoHandoff(ticketId, epoch)
+          await this.record(ticketId, `打开 ${target}`, epoch)
+          const s = await this.readSnapshot(ticketId, epoch)
+          this.assertNoHandoff(ticketId, epoch)
+          return this.formatSnapshot(s, blobs)
         },
       }),
       browser_snapshot: tool({
         description: 'Read the current page again: text and interactive elements with refs.',
         inputSchema: z.object({}),
-        execute: async () => this.snapshot(ticketId, blobs),
+        execute: async () => {
+          guard()
+          const epoch = this.handoffEpoch(ticketId)
+          const s = await this.readSnapshot(ticketId, epoch)
+          this.assertNoHandoff(ticketId, epoch)
+          return this.formatSnapshot(s, blobs)
+        },
       }),
       browser_click: tool({
         description: 'Click an element by its ref from the latest snapshot.',
         inputSchema: z.object({ ref: z.string().regex(/^e\d+$/) }),
         execute: async ({ ref }) => {
           guard()
+          const epoch = this.handoffEpoch(ticketId)
           const page = await this.page(ticketId)
+          this.assertNoHandoff(ticketId, epoch)
           const label = await page.locator(`[data-sa-ref="${ref}"]`).first().innerText({ timeout: 2_000 }).catch(() => '')
+          this.assertNoHandoff(ticketId, epoch)
           await page.click(`[data-sa-ref="${ref}"]`, { timeout: 10_000 })
           await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => {})
-          await this.record(ticketId, `点了「${label.trim().slice(0, 30) || ref}」`)
-          return this.snapshot(ticketId, blobs)
+          this.assertNoHandoff(ticketId, epoch)
+          await this.record(ticketId, `点了「${label.trim().slice(0, 30) || ref}」`, epoch)
+          const s = await this.readSnapshot(ticketId, epoch)
+          this.assertNoHandoff(ticketId, epoch)
+          return this.formatSnapshot(s, blobs)
         },
       }),
       browser_type: tool({
@@ -262,23 +363,33 @@ export class BrowserManager {
         inputSchema: z.object({ ref: z.string().regex(/^e\d+$/), text: z.string(), submit: z.boolean().optional() }),
         execute: async ({ ref, text, submit }) => {
           guard()
+          const epoch = this.handoffEpoch(ticketId)
           const page = await this.page(ticketId)
+          this.assertNoHandoff(ticketId, epoch)
           const secret = (await page.locator(`[data-sa-ref="${ref}"]`).first().getAttribute('type', { timeout: 2_000 }).catch(() => null)) === 'password'
+          this.assertNoHandoff(ticketId, epoch)
           await page.fill(`[data-sa-ref="${ref}"]`, text, { timeout: 10_000 })
           if (submit) { await page.press(`[data-sa-ref="${ref}"]`, 'Enter'); await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => {}) }
-          await this.record(ticketId, `${secret ? '输入了密码' : `输入「${text.slice(0, 30)}」`}${submit ? '并提交' : ''}`)
-          return this.snapshot(ticketId, blobs)
+          this.assertNoHandoff(ticketId, epoch)
+          await this.record(ticketId, `${secret ? '输入了密码' : `输入「${text.slice(0, 30)}」`}${submit ? '并提交' : ''}`, epoch)
+          const s = await this.readSnapshot(ticketId, epoch)
+          this.assertNoHandoff(ticketId, epoch)
+          return this.formatSnapshot(s, blobs)
         },
       }),
       browser_screenshot: tool({
         description: 'Save a screenshot of the current page into the working directory and return its path (for reports and verification).',
         inputSchema: z.object({ name: z.string().regex(/^[\w-]{1,40}$/).optional(), full_page: z.boolean().optional() }),
         execute: async ({ name, full_page }) => {
+          guard()
+          const epoch = this.handoffEpoch(ticketId)
+          const buf = await this.guardedScreenshot(ticketId, { fullPage: Boolean(full_page) }, epoch)
           const dir = join(workspace, 'screenshots')
           mkdirSync(dir, { recursive: true })
           const file = join(dir, `${name ?? `shot-${Date.now()}`}.png`)
           const { writeFileSync } = await import('node:fs')
-          writeFileSync(file, await this.screenshot(ticketId, { fullPage: Boolean(full_page) }))
+          this.assertNoHandoff(ticketId, epoch)
+          writeFileSync(file, buf)
           return `已保存 ${file}`
         },
       }),

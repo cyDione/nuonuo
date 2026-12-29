@@ -9,9 +9,10 @@ import { and, asc, desc, eq, gt, inArray, isNull, sql } from 'drizzle-orm'
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fastPath, proactiveSettings, saveProactiveSettings, type FilterVerdict, type ProactiveMode } from './proactive'
+import { cancelFollowupsForTicket, hasActiveFollowup } from './followup'
 import { DEFAULT_SANDBOX, type SandboxSettings } from './sandbox'
-import { sourceOfThread, webchatThread, type Attachment, type Attention, type Ended, type HumanAction, type IncomingTrigger, type Mandate, type Report, type ReportStatus, type SourcePort, type Ticket, type TicketStage } from './model'
-import { summarizeSurfaceResolution, SurfaceValidationError, validateSurface, type NuonuoSurface } from './surface'
+import { normalizeHumanAction, sourceOfThread, webchatThread, type Attachment, type Attention, type Ended, type HumanAction, type IncomingTrigger, type Mandate, type Report, type ReportStatus, type SourcePort, type Ticket, type TicketStage } from './model'
+import { surfaceChoiceValues, summarizeSurfaceResolution, SurfaceValidationError, validateSurface, type NuonuoSurface } from './surface'
 
 export const ROUTER_SESSION = 'ses_router'
 
@@ -124,6 +125,8 @@ export interface EngineOptions {
   sources?: SourcePort
   /** Queues the Slow Path screening of an unaddressed event, inside the caller's transaction. */
   screen?: (triggerId: string) => void
+  /** P2 AC-10: a paused ticket rejects external wakes, late reports and result delivery (manual owner webchat may force). */
+  isTicketPaused?: (ticketId: string) => boolean
 }
 
 /** What an agent message carries when it delivers a finished task: the full result and the files. */
@@ -139,6 +142,11 @@ export class Engine {
 
   constructor(private store: Store, private runtime: AgentRuntime, private bus: Bus, private opts: EngineOptions) {
     this.now = opts.now ?? Date.now
+  }
+
+  /** Whether a ticket is under an active background pause (P2 AC-10). */
+  isTicketPaused(ticketId: string): boolean {
+    return Boolean(this.opts.isTicketPaused?.(ticketId))
   }
 
   addActiveRouterConversations(ids: Iterable<string>): void {
@@ -172,10 +180,17 @@ export class Engine {
 
   // ── Reads ──────────────────────────────────────────────────────────────────
 
+  /** Normalizes legacy/stale attention records (AC-11a): invalid recommendations degrade to plain questions. */
+  private normalizeTicket(row: Ticket): Ticket {
+    if (!row.attention) return row
+    const attention = { ...normalizeHumanAction(row.attention), at: row.attention.at }
+    return { ...row, attention }
+  }
+
   ticket(id: string): Ticket {
     const row = this.store.db.select().from(schema.tickets).where(eq(schema.tickets.id, id)).get()
     if (!row) throw new DomainError('missing', `没有任务 ${id}`)
-    return row as unknown as Ticket
+    return this.normalizeTicket(row as unknown as Ticket)
   }
 
   tickets(filter: { open?: boolean; threadId?: string } = {}): Ticket[] {
@@ -183,7 +198,54 @@ export class Engine {
       filter.open ? isNull(schema.tickets.ended) : undefined,
       filter.threadId ? eq(schema.tickets.threadId, filter.threadId) : undefined,
     ].filter(Boolean)
-    return this.store.db.select().from(schema.tickets).where(and(...where as any)).orderBy(desc(schema.tickets.createdAt)).all() as unknown as Ticket[]
+    return this.store.db.select().from(schema.tickets).where(and(...where as any)).orderBy(desc(schema.tickets.createdAt)).all()
+      .map(row => this.normalizeTicket(row as unknown as Ticket))
+  }
+
+  /** When the owner chose 稍后处理 for a ticket's question (kept in pending lists, hidden from chat interruptions). */
+  attentionDeferredAt(ticketId: string): number | null {
+    const at = kvGet<number>(this.store, `attention:deferred:${ticketId}`)
+    return typeof at === 'number' ? at : null
+  }
+
+  /** Hides the chat interruption for one ordinary question without cancelling the task or its version/state. */
+  deferAttention(ticketId: string): void {
+    const ticket = this.ticket(ticketId)
+    if (ticket.ended) throw new DomainError('conflict', '任务已结束')
+    if (!ticket.attention) throw new DomainError('conflict', '这个任务没有等你回答的问题')
+    if (ticket.attention.kind === 'handoff') throw new DomainError('conflict', '接管请求不能稍后处理')
+    const pendingApproval = this.store.db.select({ id: schema.approvals.id }).from(schema.approvals)
+      .where(and(eq(schema.approvals.ticketId, ticketId), eq(schema.approvals.status, 'pending'))).get()
+    if (pendingApproval) throw new DomainError('conflict', '审批请求不能稍后处理')
+    kvSet(this.store, `attention:deferred:${ticketId}`, this.now())
+    this.changed(ticketId)
+  }
+
+  clearAttentionDeferral(ticketId: string): void {
+    if (kvGet<number>(this.store, `attention:deferred:${ticketId}`) === undefined) return
+    this.store.db.delete(schema.kv).where(eq(schema.kv.key, `attention:deferred:${ticketId}`)).run()
+  }
+
+  /**
+   * Answers one ticket's question (AC-11a) without swallowing any other ticket's question, handoff or approval:
+   * the owner's answer becomes a normal owner message addressed to that ticket only (`replyTo`).
+   */
+  answerAttention(ticketId: string, input: { text?: string; option?: string }): { triggerId: string; messageId: string; deliveredTo: string[] } {
+    const ticket = this.ticket(ticketId)
+    if (ticket.ended) throw new DomainError('conflict', '任务已结束')
+    if (!ticket.attention) throw new DomainError('conflict', '这个任务没有等你回答的问题')
+    if (ticket.attention.kind === 'handoff') throw new DomainError('conflict', '浏览器接管需要在客户端接管页处理')
+    const option = input.option?.trim()
+    const text = input.text?.trim()
+    if (option) {
+      const valid = ticket.attention.options?.includes(option) || (ticket.attention.surface ? surfaceChoiceValues(ticket.attention.surface).includes(option) : false)
+      if (!valid) throw new DomainError('invalid', '这个选项不在当前问题里')
+    }
+    const content = option ?? text
+    if (!content) throw new DomainError('invalid', '需要填写回答或选择有效选项')
+    const conversationId = this.conversationOfThread(ticket.threadId)
+    if (!conversationId) throw new DomainError('missing', '找不到任务所在对话')
+    return this.receiveMessage(conversationId, content, { replyTo: ticket.id })
   }
 
   /** Tickets subscribed to a thread. */
@@ -238,6 +300,11 @@ export class Engine {
     if (!t || !t.human) return false
     if (t.source === 'webchat' || t.source === 'cron') return t.actor === 'owner'
     return Boolean(this.opts.sources?.isChannel?.(t.source)) && this.allowed(t.source, t.actor)
+  }
+
+  /** Whether a ticket was started for the restricted Gmail follow-up Worker (no shell/files/web/gmail writes/memory). */
+  isFollowupTask(ticket: Pick<Ticket, 'mandate'>): boolean {
+    return (ticket.mandate as Mandate | undefined)?.purpose === 'followup'
   }
 
   /** Whether a ticket came from anything other than the owner's own chat (or has no origin): its context may hold other people's words. */
@@ -418,9 +485,12 @@ export class Engine {
       const text = `${t.text || (files.length ? '（发来了附件）' : '')}${listAttachments(files)}`
       this.store.db.insert(schema.triggers).values({ id: t.id, threadId: t.threadId, source: t.source, actor: t.actor, human: t.human, text,
         meta: { ...(t.meta ?? {}), ...(t.url ? { url: t.url } : {}), addressed: t.addressed, ...(files.length ? { attachments: files.map(f => f.id) } : {}) }, at: t.at }).run()
+      // Lightweight clue for bound Gmail follow-ups: no body, no subscription, just the thread identity.
+      this.store.afterCommit(() => this.bus.emit({ type: 'trigger.stored', triggerId: t.id, source: t.source, threadId: t.threadId }))
       const allowed = t.human && this.allowed(t.source, t.actor)
       // A web chat thread (a routine speaking in the main conversation) has no fan-out: the router decides.
-      const targets = t.threadId.startsWith('webchat:') ? [] : this.subscribers(t.threadId).filter(ticket => ticket.ended?.by !== 'person' && (!ticket.ended || allowed))
+      const targets = t.threadId.startsWith('webchat:') ? [] : this.subscribers(t.threadId).filter(ticket =>
+        ticket.ended?.by !== 'person' && (!ticket.ended || allowed) && (t.source === 'webchat' || !this.isTicketPaused(ticket.id)))
       const explicit = allowed && t.addressed
       if (!targets.length && !explicit) {
         const ignored = !t.human ? 'bot' : !allowed ? 'not_allowed' : 'not_addressed'
@@ -753,6 +823,7 @@ export class Engine {
       }
       for (const t of matchingTickets) {
         this.store.db.update(schema.tickets).set({ attention: null, updatedAt: at }).where(eq(schema.tickets.id, t.id)).run()
+        this.clearAttentionDeferral(t.id)
         this.store.afterCommit(() => this.changed(t.id))
       }
 
@@ -957,7 +1028,7 @@ export class Engine {
     this.bus.emit({ type: 'message.created', conversationId: row.conversationId, messageId })
   }
 
-  startTask(input: { conversationId?: string; triggerIds: string[]; title: string; name?: string; note?: string; ack?: string; directory?: string; project?: string; callId?: string }): Ticket {
+  startTask(input: { conversationId?: string; triggerIds: string[]; title: string; name?: string; note?: string; ack?: string; directory?: string; project?: string; callId?: string; purpose?: 'followup' }): Ticket {
     const triggers = input.triggerIds.length
       ? this.store.db.select().from(schema.triggers).where(inArray(schema.triggers.id, input.triggerIds)).all() : []
     if (!triggers.length) throw new DomainError('invalid', 'start_task 需要至少一个 trigger_id')
@@ -977,7 +1048,7 @@ export class Engine {
     const directory = this.chooseDirectory(input.directory, name)
     const sessionId = `ses_${id.slice(4)}`
     const at = this.now()
-    const mandate: Mandate = { by: 'owner', strength: 'explicit', triggerIds: input.triggerIds, at }
+    const mandate: Mandate = { by: 'owner', strength: 'explicit', triggerIds: input.triggerIds, at, ...(input.purpose === 'followup' ? { purpose: 'followup' as const } : {}) }
     this.store.atomic(() => {
       this.runtime.createSession('worker', 'worker', { id: sessionId, ticketId: id })
       this.store.db.insert(schema.tickets).values({ id, name, title: input.title.slice(0, 60), note: input.note ?? null, threadId,
@@ -1000,6 +1071,8 @@ export class Engine {
     if (ticket.ended?.by === 'person') throw new DomainError('conflict', '这个任务已被主人停止，不能再附加；请用 start_task 开新任务')
     const trigger = this.store.db.select().from(schema.triggers).where(eq(schema.triggers.id, input.triggerId)).get()
     if (!trigger) throw new DomainError('missing', `没有 ${input.triggerId}`)
+    // Paused ticket: external (non-webchat) attach is skipped without writing any attachedTo disposition.
+    if (this.isTicketPaused(ticket.id) && trigger.source !== 'webchat') return
     const wasRunning = !ticket.ended && this.runtime.isRunning(ticket.sessionId)
     const runningSubs = input.interrupt && !ticket.ended
       ? this.runtime.children(ticket.sessionId).filter(sub => this.runtime.isRunning(sub))
@@ -1148,28 +1221,41 @@ export class Engine {
 
   report(ticketId: string, input: { status: ReportStatus; summary: string; humanAction?: HumanAction; files?: string[] }): { rejectedFiles: string[] } {
     const ticket = this.ticket(ticketId)
+    // Paused task: background late reports/results are dropped — no report row, no attention change, no Router wake.
+    // A forced owner manual turn (webchat) is allowed to report normally.
+    if (this.isTicketPaused(ticketId) && !this.runtime.isForced(ticket.sessionId)) return { rejectedFiles: [] }
     if (ticket.ended && ticket.ended.by === 'person') return { rejectedFiles: [] }
     if (ticket.ended && (input.status === 'ready' || input.status === 'dropped') && ticket.latestReport?.status === input.status && ticket.latestReport?.summary.trim() === input.summary.trim()) {
       return { rejectedFiles: [] }
     }
     const at = this.now()
+    const activeFollowup = hasActiveFollowup(this.store, ticketId)
+    // A follow-up task with an active agreement stays open and idle while waiting; a worker that reports ready after
+    // registering must not end the ticket (which would cancel the agreement).
+    const status: ReportStatus = this.isFollowupTask(ticket) && activeFollowup && (input.status === 'ready' || input.status === 'dropped') ? 'waiting' : input.status
     const { accepted, rejected } = input.files?.length ? this.registerFiles(ticket, input.files) : { accepted: [], rejected: [] }
-    const report: Report = { status: input.status, summary: input.summary, ...(input.humanAction ? { humanAction: input.humanAction } : {}), ...(accepted.length ? { files: accepted } : {}), at }
+    // AC-11a: invalid/legacy recommendations are stripped here (code-level validation).
+    const humanAction = input.humanAction ? normalizeHumanAction(input.humanAction) : undefined
+    const report: Report = { status, summary: input.summary, ...(humanAction ? { humanAction } : {}), ...(accepted.length ? { files: accepted } : {}), at }
     this.store.atomic(() => {
       const assignment = this.currentAssignment(ticketId)
-      this.store.db.insert(schema.reports).values({ ticketId, assignmentId: assignment?.id ?? null, status: input.status, summary: input.summary,
-        humanAction: (input.humanAction ?? null) as any, at }).run()
+      this.store.db.insert(schema.reports).values({ ticketId, assignmentId: assignment?.id ?? null, status, summary: input.summary,
+        humanAction: (humanAction ?? null) as any, at }).run()
       // A pending browser handoff is not replaced by a plain question the worker adds afterwards.
-      const keepHandoff = ticket.attention?.kind === 'handoff' && input.humanAction && input.humanAction.kind !== 'handoff'
-      const attention: Attention | null = input.humanAction && !keepHandoff ? { ...input.humanAction, at } : ticket.attention
+      const keepHandoff = ticket.attention?.kind === 'handoff' && humanAction && humanAction.kind !== 'handoff'
+      const attention: Attention | null = humanAction && !keepHandoff ? { ...humanAction, at } : ticket.attention
+      if (humanAction && !keepHandoff) this.clearAttentionDeferral(ticketId)
       this.store.db.update(schema.tickets).set({ latestReport: report as any, attention: attention as any, updatedAt: at }).where(eq(schema.tickets.id, ticketId)).run()
       const fresh = this.ticket(ticketId)
-      if (input.status === 'ready') this.end(fresh, { at, by: 'worker', outcome: 'completed' })
-      if (input.status === 'dropped') this.end(fresh, { at, by: 'worker', outcome: 'dropped', reason: input.summary })
+      if (status === 'ready') this.end(fresh, { at, by: 'worker', outcome: 'completed' })
+      if (status === 'dropped') this.end(fresh, { at, by: 'worker', outcome: 'dropped', reason: input.summary })
       // The router speaks for results, questions and problems; progress stays on the task card.
-      const relay = input.humanAction || ['ready', 'blocked', 'failed'].includes(input.status)
-      if (input.status !== 'progress') this.runtime.push(ROUTER_SESSION, { type: 'report', ticketId, status: input.status, summary: input.summary,
-        humanAction: input.humanAction, ...(accepted.length ? { files: accepted } : {}) }, { wake: Boolean(relay) })
+      // A waiting report for a ticket with an active follow-up is relayed once so the owner sees the registration echo,
+      // without ending the ticket (the task stays idle while waiting on the reply).
+      const followupEcho = status === 'waiting' && activeFollowup
+      const relay = humanAction || ['ready', 'blocked', 'failed'].includes(status) || followupEcho
+      if (status !== 'progress') this.runtime.push(ROUTER_SESSION, { type: 'report', ticketId, status, summary: input.summary,
+        humanAction, ...(accepted.length ? { files: accepted } : {}), ...(followupEcho ? { followup: true } : {}) }, { wake: Boolean(relay) })
     })
     this.changed(ticketId)
     return { rejectedFiles: rejected }
@@ -1178,6 +1264,7 @@ export class Engine {
   /** A worker returns a message that is not about its task; the router decides it as a new message. */
   handback(ticketId: string, triggerId: string, reason: string): void {
     const ticket = this.ticket(ticketId)
+    if (this.isTicketPaused(ticketId) && !this.runtime.isForced(ticket.sessionId)) return
     const trigger = this.store.db.select().from(schema.triggers).where(eq(schema.triggers.id, triggerId)).get()
     if (!trigger) throw new DomainError('missing', `没有 ${triggerId}`)
     const disposition = trigger.disposition as { handedBack?: { ticketId: string; reason: string }[] }
@@ -1227,6 +1314,22 @@ export class Engine {
     this.changed(ticketId)
   }
 
+  /**
+   * P2 resume for a paused task: if still open, wake its worker once for the current state (no backlog replay).
+   * Returns cancelled for an ended ticket, already_running when a turn is active.
+   */
+  resumeAfterPause(ticketId: string): 'resumed' | 'already_running' | 'cancelled' {
+    const ticket = this.ticket(ticketId)
+    if (ticket.ended) return 'cancelled'
+    if (this.runtime.isRunning(ticket.sessionId)) return 'already_running'
+    this.store.atomic(() => {
+      this.startAssignment(ticketId, 'resume')
+      this.runtime.push(ticket.sessionId, { type: 'assignment', ticketId, reason: 'resume', note: '后台检查已恢复，请按当前状态继续（不补做暂停期间积压）。' }, { human: true })
+    })
+    this.changed(ticketId)
+    return 'resumed'
+  }
+
   /** Startup: tickets whose worker was mid-turn get a recovery assignment; the router gets a recovery note. */
   recoveryNote(sessionId: string, role: string): unknown {
     if (role !== 'worker') return { type: 'recovery' }
@@ -1243,13 +1346,20 @@ export class Engine {
   // ── Internals ──────────────────────────────────────────────────────────────
 
   private deliver(ticket: Ticket, triggerId: string, human: boolean, note?: string): void {
+    const triggerSource = this.store.db.select({ source: schema.triggers.source }).from(schema.triggers).where(eq(schema.triggers.id, triggerId)).get()?.source
+    // Paused ticket: external/background subscriptions never reach its worker; only the owner's own webchat work is manual.
+    if (this.isTicketPaused(ticket.id) && triggerSource !== 'webchat') return
+    const force = triggerSource === 'webchat' && this.isTicketPaused(ticket.id)
     if (ticket.ended) {
       this.store.db.update(schema.tickets).set({ ended: null, updatedAt: this.now() }).where(eq(schema.tickets.id, ticket.id)).run()
       this.startAssignment(ticket.id, 'resume')
-      this.runtime.push(ticket.sessionId, { type: 'assignment', ticketId: ticket.id, reason: 'resume' }, { human })
+      this.runtime.push(ticket.sessionId, { type: 'assignment', ticketId: ticket.id, reason: 'resume' }, { human, ...(force ? { force: true } : {}) })
     }
-    if (human && ticket.attention) this.store.db.update(schema.tickets).set({ attention: null, updatedAt: this.now() }).where(eq(schema.tickets.id, ticket.id)).run()
-    this.runtime.push(ticket.sessionId, { type: 'trigger', triggerId, ...(note ? { note } : {}) }, { human })
+    if (human && ticket.attention) {
+      this.store.db.update(schema.tickets).set({ attention: null, updatedAt: this.now() }).where(eq(schema.tickets.id, ticket.id)).run()
+      this.clearAttentionDeferral(ticket.id)
+    }
+    this.runtime.push(ticket.sessionId, { type: 'trigger', triggerId, ...(note ? { note } : {}) }, { human, ...(force ? { force: true } : {}) })
     this.store.afterCommit(() => this.changed(ticket.id))
   }
 
@@ -1264,8 +1374,11 @@ export class Engine {
     this.store.db.update(schema.approvals).set({ status: 'expired' })
       .where(and(eq(schema.approvals.ticketId, ticket.id), eq(schema.approvals.status, 'approved'))).run()
     this.store.db.update(schema.tickets).set({ ended: ended as any, attention: null, updatedAt: ended.at }).where(eq(schema.tickets.id, ticket.id)).run()
+    this.clearAttentionDeferral(ticket.id)
     this.store.db.update(schema.assignments).set({ status: 'ended', endedAt: ended.at, endReason: ended.outcome })
       .where(and(eq(schema.assignments.ticketId, ticket.id), eq(schema.assignments.status, 'running'))).run()
+    // A stopped/ended task cancels its open follow-ups in the same transaction (version + 1, queued effect removed).
+    cancelFollowupsForTicket(this.store, ticket.id, 'ticket_ended', ended.at, this.bus)
   }
 
   private startAssignment(ticketId: string, reason: 'start' | 'resume' | 'retry' | 'restart'): void {

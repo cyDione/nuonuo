@@ -4,13 +4,16 @@
  * An escalated action does not block the worker: it becomes an approval card, and the command runs (and its result reaches
  * the worker) once the owner approves. Every decision is written to the audit log.
  */
-import type { LocalAccess } from './access'
+import { APP_NAMES, type LocalAccess, type LocalApp } from './access'
 import type { AgentRuntime, Bus } from '@nuonuo/agent-runtime'
 import { kvGet, newId, schema, type Store } from '@nuonuo/db'
 import type { ModelHub } from '@nuonuo/models'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm'
 import { z } from 'zod'
-import { ROUTER_SESSION, type Engine } from './engine'
+import { DomainError, ROUTER_SESSION, type Engine } from './engine'
 import type { Ticket } from './model'
 import { generateStructured, StructuredCallError, toStructuredError } from './structured'
 
@@ -59,10 +62,32 @@ const CREDENTIALS: [RegExp, string][] = [
  * commands are matched on payment APIs; external tools on their name (a shop's place_order, a payment server's pay).
  */
 const SPEND_SHELL = /\b(api\.stripe\.com|api(-m)?\.paypal\.com|openapi\.alipay\.com|api\.mch\.weixin\.qq\.com)\b/i
-const SPEND_TOOL = /(^|[._-])(purchase|checkout|buy|pay|payment|place_?order|create_?order|subscribe)([._-]|$)/i
-export function spending(action: string, kind: 'shell' | 'tool'): string | undefined {
+const SPEND_TOOL = /(^|[._-])(purchase|checkout|buy|pay|payment|place_?order|create_?order|subscribe|charge|transfer)([._-]|$)/i
+const SPEND_AMOUNT_KEY = /(^|_)(amount|price|total|total_?amount|order_?amount|cost|fee|payment_?amount|charge_?amount|sum)($|_)/i
+const SPEND_WORD = /(pay|payment|purchase|order|checkout|buy|subscribe|charge|transfer|refund|stripe|paypal|alipay|weixin|place_order|create_order)/i
+
+/** Whether structured tool input carries a payment/order intent (tool name or a real amount field). */
+function structuredSpend(input: unknown, depth = 0): boolean {
+  if (!input || typeof input !== 'object' || depth > 5) return false
+  if (Array.isArray(input)) return input.some(v => structuredSpend(v, depth + 1))
+  const rec = input as Record<string, unknown>
+  for (const [k, v] of Object.entries(rec)) {
+    if (k === 'card' || k === '_binding' || k === '_details' || k.startsWith('_')) continue
+    if (typeof v === 'string' && /^(tool|name|action|method|operation|intent|type|server|app)$/i.test(k) && SPEND_WORD.test(v)) return true
+    if (SPEND_AMOUNT_KEY.test(k)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) return true
+      if (typeof v === 'string' && /\d/.test(v)) return true
+    }
+    if (v && typeof v === 'object' && structuredSpend(v, depth + 1)) return true
+  }
+  return false
+}
+
+export function spending(action: string, kind: 'shell' | 'tool', input?: Record<string, unknown>): string | undefined {
   if (kind === 'shell') return SPEND_SHELL.test(action) ? '调用付款接口' : undefined
-  return SPEND_TOOL.test(action.split(/\s/)[0] ?? '') ? '下单或付款' : undefined
+  if (SPEND_TOOL.test(action.split(/\s/)[0] ?? '')) return '下单或付款'
+  if (input && structuredSpend(input)) return '下单或付款'
+  return undefined
 }
 
 export function credentialAccess(command: string): string | undefined {
@@ -177,6 +202,190 @@ const DECISION_REASON: Record<Verdict['decision'], string> = {
   ask_owner: '判断这一步需要主人确认',
 }
 
+// ── AC-11b: deterministic approval facts, attachment hashing and binding fingerprint ──
+
+export interface ApprovalAttachmentFact {
+  path: string
+  name: string
+  exists: boolean
+  size: number | null
+  sha256: string | null
+}
+
+export interface ApprovalDetails {
+  object: string
+  action: string
+  content: string
+  attachments: ApprovalAttachmentFact[]
+  amount: string | null
+  rows: { label: string; value: string }[]
+  truncated: boolean
+}
+
+export interface ApprovalBinding {
+  hash: string
+  ticketId: string
+  tool: string
+  permissionsHash: string
+  accountHash: string
+  argsHash: string
+  attachments: ApprovalAttachmentFact[]
+}
+
+const sha256 = (text: string | Buffer) => createHash('sha256').update(text).digest('hex')
+
+/** Masks card/account-like numbers and obvious tokens, keeping only the last 4 digits of long numbers. */
+export function maskSensitiveText(text: string): string {
+  return text
+    .replace(/\b(?:\d[ -]?){12,19}\b/g, m => {
+      const digits = m.replace(/\D/g, '')
+      return `••••${digits.slice(-4)}`
+    })
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{12,})\b/g, '••••')
+}
+
+function canonicalValue(value: unknown, depth = 0): unknown {
+  if (depth > 8) return '[deep]'
+  if (Array.isArray(value)) return value.map(v => canonicalValue(v, depth + 1))
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      if (key === '_binding' || key === '_details' || key === 'card') continue
+      out[key] = canonicalValue((value as Record<string, unknown>)[key], depth + 1)
+    }
+    return out
+  }
+  return value
+}
+
+export function canonicalArgs(value: unknown): string {
+  return JSON.stringify(canonicalValue(value))
+}
+
+function fileFact(rawPath: string, baseDir?: string): ApprovalAttachmentFact {
+  const path = rawPath.trim()
+  const full = isAbsolute(path) || !baseDir ? path : resolve(baseDir, path)
+  try {
+    if (!existsSync(full)) return { path: full, name: full.split(/[\\/]/).pop() ?? full, exists: false, size: null, sha256: null }
+    const st = statSync(full)
+    if (!st.isFile()) return { path: full, name: full.split(/[\\/]/).pop() ?? full, exists: false, size: null, sha256: null }
+    return { path: full, name: full.split(/[\\/]/).pop() ?? full, exists: true, size: st.size, sha256: sha256(readFileSync(full)) }
+  } catch {
+    return { path: full, name: full.split(/[\\/]/).pop() ?? full, exists: false, size: null, sha256: null }
+  }
+}
+
+/** Finds local file paths referenced by attachment/file fields anywhere in the real tool input (never model text). */
+export function collectApprovalAttachments(input: Record<string, unknown>): ApprovalAttachmentFact[] {
+  const baseDir = typeof input.cwd === 'string' && input.cwd ? input.cwd : undefined
+  const paths: string[] = []
+  const add = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) { if (!paths.includes(v.trim())) paths.push(v.trim()) }
+    else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const rec = v as Record<string, unknown>
+      for (const k of ['path', 'file', 'localPath', 'local_path', 'filePath', 'file_path']) add(rec[k])
+    }
+  }
+  const walk = (value: unknown, depth = 0) => {
+    if (!value || typeof value !== 'object' || depth > 6) return
+    if (Array.isArray(value)) { for (const v of value) walk(v, depth + 1); return }
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === '_binding' || k === '_details' || k === 'card' || k.startsWith('_')) continue
+      if (/^(attachments?|files?|paths?|local_?files?|uploaded_?files?)$/i.test(k)) {
+        if (Array.isArray(v)) for (const item of v) add(item)
+        else add(v)
+      }
+      if (v && typeof v === 'object') walk(v, depth + 1)
+    }
+  }
+  walk(input)
+  return paths.map(p => fileFact(p, baseDir))
+}
+
+function numericAmount(value: unknown, depth = 0): number | undefined {
+  if (!value || typeof value !== 'object' || depth > 5) return undefined
+  if (Array.isArray(value)) { for (const v of value) { const n = numericAmount(v, depth + 1); if (n !== undefined) return n } return undefined }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k === 'card' || k === '_binding' || k === '_details' || k.startsWith('_')) continue
+    if (SPEND_AMOUNT_KEY.test(k)) {
+      const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v.replace(/[^0-9.]/g, '')) : NaN
+      if (Number.isFinite(n) && n > 0) return n
+    }
+    if (v && typeof v === 'object') { const n = numericAmount(v, depth + 1); if (n !== undefined) return n }
+  }
+  return undefined
+}
+
+function amountFromText(text: string): string | undefined {
+  const patterns: [RegExp, string][] = [
+    [/(?:amount|price|total|cost|fee|金额|价格|合计)[=:：\s]*["']?(?:¥|￥|\$|USD|CNY|RMB)?\s*([0-9]+(?:\.[0-9]+)?)/i, ''],
+    [/(?:¥|￥)\s*([0-9]+(?:\.[0-9]+)?)/, '¥'],
+    [/\$\s*([0-9]+(?:\.[0-9]+)?)/, '$'],
+  ]
+  for (const [re, prefix] of patterns) {
+    const m = re.exec(text)
+    if (m) return `${prefix}${m[1]}`
+  }
+  return undefined
+}
+
+/** Deterministically extracts what the executor will really use: object, action, content, attachments and amount. */
+export function extractApprovalDetails(tool: string, input: Record<string, unknown>, display: string): ApprovalDetails {
+  const command = String(input.command ?? display ?? '')
+  const attachments = collectApprovalAttachments(input)
+  const currency = typeof input.currency === 'string' ? input.currency : typeof (input.args as { currency?: unknown } | undefined)?.currency === 'string'
+    ? String((input.args as { currency: string }).currency) : ''
+  const structuredAmount = numericAmount(input)
+  const amount = structuredAmount !== undefined ? `${currency === 'USD' ? '$' : currency === 'CNY' ? '¥' : currency}${structuredAmount}` : amountFromText(command) ?? amountFromText(canonicalArgs(input)) ?? null
+
+  let object = tool
+  let action = tool
+  let rawContent = command
+  if (tool === 'shell') {
+    object = typeof input.cwd === 'string' && input.cwd ? `工作目录 ${input.cwd}` : '本机命令'
+    action = classifyShell(command).reasons.join('、') || '运行命令'
+    rawContent = command
+  } else if (tool === 'computer') {
+    object = `云电脑 ${String(input.computer ?? '')}`.trim()
+    action = classifyShell(command).reasons.join('、') || '在云电脑运行命令'
+    rawContent = command
+  } else if (tool === 'mcp') {
+    object = `${String(input.server ?? '')}.${String(input.tool ?? '')}`.replace(/^\./, '') || tool
+    action = '调用外部工具'
+    rawContent = JSON.stringify(input.args ?? {}, null, 2)
+  } else if (tool === 'localapp') {
+    const app = String(input.app ?? '') as LocalApp
+    object = APP_NAMES[app] ?? app
+    action = String(input.script ?? '修改本地应用')
+    rawContent = JSON.stringify(input.args ?? {}, null, 2)
+  } else if (tool === 'calendar') {
+    object = `日历 ${String(input.backend ?? '')}`.trim()
+    action = '新增日程'
+    rawContent = JSON.stringify(input.event ?? {}, null, 2)
+  } else if (tool.startsWith('plugin:')) {
+    object = tool.slice('plugin:'.length)
+    action = '运行插件写操作'
+    rawContent = command || JSON.stringify(input.args ?? {}, null, 2)
+  } else if (tool.startsWith('source:')) {
+    object = tool.slice('source:'.length)
+    action = '调用来源写操作'
+    rawContent = command || JSON.stringify(input.args ?? {}, null, 2)
+  } else {
+    rawContent = command || JSON.stringify(input.args ?? input, null, 2)
+  }
+  const masked = maskSensitiveText(rawContent)
+  const truncated = masked.length > 2_000
+  const content = masked.slice(0, 2_000)
+  const rows: { label: string; value: string }[] = [
+    { label: '对象', value: object.slice(0, 120) || tool },
+    { label: '动作', value: action.slice(0, 120) || tool },
+  ]
+  if (content.trim()) rows.push({ label: '内容', value: content.replace(/\s+/g, ' ').slice(0, 180) })
+  if (attachments.length) rows.push({ label: '附件', value: attachments.map(a => `${a.name}${a.exists ? `（${a.size} B）` : '（不存在）'}`).join('、').slice(0, 180) })
+  if (amount) rows.push({ label: '金额', value: amount })
+  return { object, action, content, attachments, amount, rows, truncated }
+}
+
 export class Reviewer {
   constructor(private store: Store, private hub: ModelHub, private engine: Engine, private runtime: AgentRuntime, private bus: Bus,
     private now: () => number = Date.now) {}
@@ -238,7 +447,7 @@ export class Reviewer {
       this.audit({ ticketId: ticket.id, actor: 'rule', action: 'review', tool, input: command, risk, decision: 'block', reason })
       return { action: 'block', by: 'rule', reason }
     }
-    const granted = risk !== 'destructive' ? this.granted(ticket.id, tool, grantKey(tool, command, remote?.input)) : undefined
+    const granted = risk !== 'destructive' ? this.granted(ticket.id, tool, this.grantKeyFor(tool, command, remote?.input)) : undefined
     if (granted) {
       this.audit({ ticketId: ticket.id, actor: 'owner', action: 'review', tool, input: command, risk, decision: 'allow', reason: `你已允许这件事里：${granted.label}` })
       return { action: 'allow', by: 'rule' }
@@ -307,6 +516,68 @@ export class Reviewer {
     return this.store.db.select().from(schema.approvals).where(eq(schema.approvals.id, id)).get()
   }
 
+  /** Account/source identity fingerprint (set by the daemon; covers the bound Gmail account and source config). */
+  accountFingerprint?: () => string
+
+  private permissionState(): string {
+    return JSON.stringify({ review: this.settings(), access: this.access?.settings() ?? null })
+  }
+
+  private accountState(): string {
+    try { return this.accountFingerprint?.() ?? '' } catch { return '' }
+  }
+
+  private grantKeyFor(tool: string, display: string, input: Record<string, unknown> = {}): string {
+    const base = grantKey(tool, display, input)
+    const acct = this.accountState()
+    return acct ? `${base}:acct=${sha256(acct).slice(0, 12)}` : base
+  }
+
+  /** Computes the binding fingerprint for one approval input (task, permissions, account, normalized args, attachments). */
+  computeBinding(ticketId: string, tool: string, input: Record<string, unknown>): ApprovalBinding {
+    const permissionsHash = sha256(this.permissionState())
+    const accountHash = sha256(this.accountState())
+    const argsHash = sha256(canonicalArgs(input))
+    const attachments = collectApprovalAttachments(input)
+    const hash = sha256(JSON.stringify({ ticketId, tool, permissionsHash, accountHash, argsHash, attachments }))
+    return { hash, ticketId, tool, permissionsHash, accountHash, argsHash, attachments }
+  }
+
+  private stampInput(ticketId: string, tool: string, input: Record<string, unknown>): Record<string, unknown> {
+    const details = extractApprovalDetails(tool, input, String(input.command ?? ''))
+    const binding = this.computeBinding(ticketId, tool, input)
+    return { ...input, _details: details, _binding: binding }
+  }
+
+  /** Re-verifies an approval against the current ticket, permissions, account, arguments and attachment content. */
+  verifyApproval(approval: Pick<Approval, 'ticketId' | 'tool' | 'input'>): { ok: true } | { ok: false; reason: string } {
+    const stored = (approval.input as { _binding?: ApprovalBinding })._binding
+    if (!stored || typeof stored.hash !== 'string') return { ok: false, reason: '审批缺少绑定指纹，无法核验实参与附件' }
+    const current = this.computeBinding(approval.ticketId, approval.tool, approval.input)
+    if (current.hash === stored.hash) return { ok: true }
+    if (current.permissionsHash !== stored.permissionsHash) return { ok: false, reason: '权限或来源设置已变化' }
+    if (current.accountHash !== stored.accountHash) return { ok: false, reason: '绑定的目标账号已变化' }
+    if (current.argsHash !== stored.argsHash) return { ok: false, reason: '关键实参已修改' }
+    const before = JSON.stringify(stored.attachments ?? [])
+    const after = JSON.stringify(current.attachments)
+    if (before !== after) return { ok: false, reason: '本地附件大小或内容哈希已变化' }
+    return { ok: false, reason: '审批绑定信息与当前状态不一致' }
+  }
+
+  private expireApproval(approval: Approval, reason: string): void {
+    const at = this.now()
+    const command = String(approval.input.command ?? '')
+    this.store.atomic(() => {
+      const updated = this.store.db.update(schema.approvals)
+        .set({ status: 'expired', decidedBy: 'system', decidedAt: at, note: reason })
+        .where(and(eq(schema.approvals.id, approval.id), eq(schema.approvals.status, 'pending'))).run()
+      if (updated.changes === 0) return
+      this.audit({ ticketId: approval.ticketId, actor: 'system', action: 'approval', tool: approval.tool, input: command, risk: approval.risk, decision: 'expired', reason })
+    })
+    this.engine.changed(approval.ticketId)
+    this.bus.emit({ type: 'approval.updated', approvalId: approval.id, ticketId: approval.ticketId })
+  }
+
   /**
    * The owner's answer to an approval. Approving records `'approved'` and enqueues durable execution in the same
    * transaction; denying tells the worker why and wakes it immediately.
@@ -319,8 +590,17 @@ export class Reviewer {
     if (!approval) throw new Error(`没有审批 ${id}`)
     if (approval.status !== 'pending') throw new Error('这个审批已经处理过了')
     const ticket = this.engine.ticket(approval.ticketId)
+    if (approve) {
+      const check = this.verifyApproval(approval)
+      if (!check.ok) {
+        this.expireApproval(approval, check.reason)
+        throw new DomainError('conflict', `审批已失效（${check.reason}），请按最新实参重新确认`)
+      }
+    }
     const at = this.now()
     const command = String(approval.input.command)
+    const isSpending = Boolean(spending(command, approval.tool === 'shell' ? 'shell' : 'tool', approval.input))
+    const effectiveScope = isSpending ? 'once' : scope
     let grantId: string | undefined
     let runInline = false
     this.store.atomic(() => {
@@ -328,10 +608,10 @@ export class Reviewer {
         .set({ status: approve ? 'approved' : 'denied', decidedBy: 'owner', decidedAt: at, note: note ?? null })
         .where(and(eq(schema.approvals.id, id), eq(schema.approvals.status, 'pending'))).run()
       if (updated.changes === 0) throw new Error('这个审批已经处理过了')
-      if (approve && scope !== 'once' && canGrant(approval)) {
-        const key = grantKey(approval.tool, command, approval.input)
+      if (approve && effectiveScope !== 'once' && canGrant(approval)) {
+        const key = this.grantKeyFor(approval.tool, command, approval.input)
         const label = grantLabel(approval.tool, command, approval.input)
-        if (scope === 'always') {
+        if (effectiveScope === 'always') {
           this.store.db.insert(schema.standingGrants).values({ id: newId('grt'), tool: approval.tool, key, label, createdAt: at })
             .onConflictDoUpdate({ target: [schema.standingGrants.tool, schema.standingGrants.key], set: { revokedAt: null, createdAt: at } }).run()
           grantId = this.granted(ticket.id, approval.tool, key)?.id
@@ -375,6 +655,22 @@ export class Reviewer {
         this.engine.changed(ticket.id)
         this.bus.emit({ type: 'approval.updated', approvalId: id, ticketId: ticket.id })
       }
+      return
+    }
+
+    // AC-11b: re-verify the binding right before execution; any changed argument, permission, account or tampered
+    // local attachment stops the action and expires the approval.
+    const check = this.verifyApproval(approval)
+    if (!check.ok) {
+      const at = this.now()
+      const command = String(approval.input.command ?? '')
+      this.store.atomic(() => {
+        this.store.db.update(schema.approvals).set({ status: 'expired', decidedBy: 'system', decidedAt: at, note: check.reason })
+          .where(and(eq(schema.approvals.id, id), eq(schema.approvals.status, 'executing'))).run()
+        this.audit({ ticketId: ticket.id, actor: 'system', action: 'approval', tool: approval.tool, input: command, risk: approval.risk, decision: 'expired', reason: check.reason })
+      })
+      this.engine.changed(ticket.id)
+      this.bus.emit({ type: 'approval.updated', approvalId: id, ticketId: ticket.id })
       return
     }
 
@@ -562,12 +858,27 @@ export class Reviewer {
     }
     const id = newId('apv')
     const at = this.now()
+    const storedInput = this.stampInput(ticket.id, tool, { ...input, command: display })
+    const superseded: string[] = []
     this.store.atomic(() => {
-      this.store.db.insert(schema.approvals).values({ id, ticketId: ticket.id, sessionId, tool, risk, reason, createdAt: at, input: { ...input, command: display } }).run()
+      // A worker resubmitting the same kind of action with new arguments supersedes the old pending approval.
+      const old = this.store.db.select().from(schema.approvals)
+        .where(and(eq(schema.approvals.ticketId, ticket.id), eq(schema.approvals.tool, tool), eq(schema.approvals.status, 'pending'))).all()
+      for (const row of old) {
+        const updated = this.store.db.update(schema.approvals)
+          .set({ status: 'expired', decidedBy: 'system', decidedAt: at, note: '任务重提了新的参数，旧审批已作废' })
+          .where(and(eq(schema.approvals.id, row.id), eq(schema.approvals.status, 'pending'))).run()
+        if (updated.changes > 0) {
+          superseded.push(row.id)
+          this.audit({ ticketId: ticket.id, actor: 'system', action: 'approval', tool, input: String(row.input.command ?? ''), risk, decision: 'expired', reason: '任务重提了新的参数，旧审批已作废' })
+        }
+      }
+      this.store.db.insert(schema.approvals).values({ id, ticketId: ticket.id, sessionId, tool, risk, reason, createdAt: at, input: storedInput }).run()
       this.audit({ ticketId: ticket.id, actor: 'reviewer', action: 'review', tool, input: display, risk, decision: 'escalate', reason })
       this.runtime.push(ROUTER_SESSION, { type: 'approval', approvalId: id, ticketId: ticket.id, command: display, reason }, { wake: true })
     })
     this.engine.changed(ticket.id)
+    for (const oldId of superseded) this.bus.emit({ type: 'approval.updated', approvalId: oldId, ticketId: ticket.id })
     this.bus.emit({ type: 'approval.updated', approvalId: id, ticketId: ticket.id })
     void this.describe(id, ticket, display, reason)
     return { action: 'escalate', approvalId: id, reason }
@@ -606,7 +917,9 @@ export class Reviewer {
    * unless the owner said 这类以后直接做 for it. Silent proactive work is blocked instead, as for any approval.
    */
   askOwner(ticket: Ticket, sessionId: string, tool: string, display: string, input: Record<string, unknown>, reason: string): GateDecision {
-    const granted = this.granted(ticket.id, tool, grantKey(tool, display, input))
+    const spend = spending(display, 'tool', input)
+    if (spend) return this.escalateAction(ticket, sessionId, tool, display, input, 'external', `${spend}：花钱的事每次都问你`)
+    const granted = this.granted(ticket.id, tool, this.grantKeyFor(tool, display, input))
     if (granted) {
       this.audit({ ticketId: ticket.id, actor: 'owner', action: 'review', tool, input: display, risk: 'external', decision: 'allow', reason: `你已允许：${granted.label}` })
       return { action: 'allow', by: 'rule' }
@@ -627,14 +940,14 @@ export class Reviewer {
       this.audit({ ticketId: ticket.id, actor: 'rule', action: 'review', tool, input: display, risk, decision: 'block', reason: `命中禁止规则 /${denied}/` })
       return { action: 'block', by: 'rule', reason: `命中禁止规则 /${denied}/` }
     }
-    const spend = spending(display, 'tool')
+    const spend = spending(display, 'tool', input)
     if (spend) return this.escalateAction(ticket, sessionId, tool, display, input, risk, `${spend}：花钱的事每次都问你`)
     if (settings.external === 'deny') {
       const reason = '调用外部工具：按你的权限设置，这类事不让做'
       this.audit({ ticketId: ticket.id, actor: 'rule', action: 'review', tool, input: display, risk, decision: 'block', reason })
       return { action: 'block', by: 'rule', reason }
     }
-    const granted = this.granted(ticket.id, tool, grantKey(tool, display, input))
+    const granted = this.granted(ticket.id, tool, this.grantKeyFor(tool, display, input))
     if (granted) {
       this.audit({ ticketId: ticket.id, actor: 'owner', action: 'review', tool, input: display, risk, decision: 'allow', reason: `你已允许这件事里：${granted.label}` })
       return { action: 'allow', by: 'rule' }
@@ -725,7 +1038,7 @@ export const STANDING = '*'
 export function canGrant(approval: { risk: string; tool: string; input: Record<string, unknown> }): boolean {
   if (approval.risk === 'destructive') return false
   const display = String(approval.input.command ?? '')
-  return !spending(display, approval.tool === 'shell' ? 'shell' : 'tool')
+  return !spending(display, approval.tool === 'shell' ? 'shell' : 'tool', approval.input)
 }
 
 const WRAPPER_WORDS = new Set(['sudo', 'su', 'doas', 'env', 'command', 'nohup', 'exec', 'time', 'nice'])
@@ -751,6 +1064,58 @@ function externalHost(command: string): string | undefined {
   return ssh?.[1]?.toLowerCase()
 }
 
+function gitRemote(command: string): string | undefined {
+  const m = /\bgit\s+(?:-[^\s]+\s+)*push\b([^;&|\n]*)/.exec(command)
+  if (!m) return undefined
+  const tokens = m[1]!.trim().split(/\s+/).map(w => w.replace(/^['"]|['"]$/g, '')).filter(Boolean)
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!
+    if (t === '--repo' || t === '--receive-pack' || t === '--exec' || t === '-o' || t === '--push-option') { i++; continue }
+    if (t.startsWith('-')) continue
+    return t
+  }
+  return undefined
+}
+
+function ghRepo(command: string): string | undefined {
+  const m = /\bgh\b[^;&|\n]*?(?:\s(?:-R|--repo)(?:=|\s+))(['"]?)([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\1/.exec(command)
+  return m?.[2]?.toLowerCase()
+}
+
+const GRANT_TARGET_KEY = /^(backend|account|account_?id|account_?email|to|cc|bcc|recipient|recipients|email|target|target_?email|channel|channel_?id|chat_?id|thread_?id|repo|repository|owner|project|bucket|database|table|collection|calendar|host)$/i
+const GRANT_URL_KEY = /^(url|endpoint|webhook|uri)$/i
+
+function structuredGrantTargets(input: Record<string, unknown>): string {
+  const pairs: string[] = []
+  const walk = (value: unknown, depth = 0) => {
+    if (!value || typeof value !== 'object' || depth > 5) return
+    if (Array.isArray(value)) { for (const item of value) walk(item, depth + 1); return }
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      if (key === 'card' || key === '_binding' || key === '_details' || key.startsWith('_')) continue
+      const v = (value as Record<string, unknown>)[key]
+      if (GRANT_TARGET_KEY.test(key)) {
+        const norm = Array.isArray(v)
+          ? v.map(x => String(x ?? '').trim().toLowerCase()).filter(Boolean).sort().join(',')
+          : (typeof v === 'string' || typeof v === 'number') ? String(v).trim().toLowerCase() : ''
+        if (norm) pairs.push(`${key.toLowerCase()}=${norm.slice(0, 120)}`)
+      } else if (GRANT_URL_KEY.test(key) && typeof v === 'string' && v.trim()) {
+        try {
+          const u = new URL(v.trim())
+          pairs.push(`${key.toLowerCase()}=${u.origin.toLowerCase()}`)
+        } catch {
+          pairs.push(`${key.toLowerCase()}=${v.trim().toLowerCase().slice(0, 120)}`)
+        }
+      }
+      if (v && typeof v === 'object') walk(v, depth + 1)
+    }
+  }
+  walk(input)
+  for (const att of collectApprovalAttachments(input)) {
+    pairs.push(`att=${att.path}:${att.sha256 ?? 'missing'}`)
+  }
+  return [...new Set(pairs)].sort().join('&')
+}
+
 /** What "the same kind of action" means for a task-wide grant: the action's category plus its target. */
 export function grantKey(tool: string, display: string, input: Record<string, unknown> = {}): string {
   if (tool === 'shell') {
@@ -760,20 +1125,32 @@ export function grantKey(tool: string, display: string, input: Record<string, un
     if (program) parts.push(program)
     const host = externalHost(display)
     if (host) parts.push(host)
+    const remote = gitRemote(display)
+    if (remote) parts.push(`remote=${remote}`)
+    const repo = ghRepo(display)
+    if (repo) parts.push(`repo=${repo}`)
     return parts.length ? `shell:${parts.join(':')}` : `shell:${display.trim().slice(0, 120)}`
   }
   if (tool === 'computer') {
     const reasons = classifyShell(display).reasons.slice().sort().join('+') || 'command'
     const host = externalHost(display)
-    return `computer:${String(input.computer ?? '')}:${reasons}${host ? `:${host}` : ''}`
+    const remote = gitRemote(display)
+    const repo = ghRepo(display)
+    return `computer:${String(input.computer ?? '')}:${reasons}${host ? `:${host}` : ''}${remote ? `:remote=${remote}` : ''}${repo ? `:repo=${repo}` : ''}`
   }
   if (tool === 'localapp') {
     const app = String(input.app ?? 'unknown')
     const script = String(input.script ?? '')
     return `localapp:${app}${script ? `:${script}` : ''}`
   }
-  if (tool === 'mcp') return `${String(input.server ?? '')}.${String(input.tool ?? '')}`
-  return tool
+  if (tool === 'calendar') {
+    const backend = String(input.backend ?? '')
+    const cal = String((input.event as { calendar?: unknown } | undefined)?.calendar ?? '')
+    return `calendar:${backend}${cal ? `:${cal}` : ''}`
+  }
+  const base = tool === 'mcp' ? `${String(input.server ?? '')}.${String(input.tool ?? '')}` : tool
+  const targets = structuredGrantTargets(input)
+  return targets ? `${base}:${targets}` : base
 }
 
 export function grantLabel(tool: string, display: string, input: Record<string, unknown> = {}): string {

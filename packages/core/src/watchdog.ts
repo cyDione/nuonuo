@@ -6,7 +6,7 @@
 import { recallTool, today, type AgentDefinition, type AgentRuntime, type InboxItem } from '@nuonuo/agent-runtime'
 import { kvGet, kvSet, schema, type Store } from '@nuonuo/db'
 import { tool, type ToolSet } from 'ai'
-import { desc, eq } from 'drizzle-orm'
+import { desc, eq, and, gt } from 'drizzle-orm'
 import { z } from 'zod'
 import { clip, ROUTER_SESSION, type Engine } from './engine'
 import type { Ticket } from './model'
@@ -35,6 +35,10 @@ export interface WatchdogOptions {
   systemProblems?: () => string[]
   /** Tools that let the watchdog correct the system online (edit instructions, the proactive strategy). */
   correctionTools?: () => ToolSet
+  /** P2: tickets under an active background pause are skipped (no findings, no model wake-up). */
+  isPaused?: (ticketId: string) => boolean
+  /** P2: paused follow-ups are skipped as waiting items (no false stall findings). */
+  isFollowupPaused?: (f: { id: string; source: string; ticketId: string }) => boolean
   now?: () => number
 }
 
@@ -62,6 +66,7 @@ export class Watchdog {
     const findings: Finding[] = []
     const now = this.now()
     for (const ticket of this.engine.tickets({ open: true })) {
+      if (this.options.isPaused?.(ticket.id)) continue
       const session = this.runtime.session(ticket.sessionId)
       const events = this.store.db.select().from(schema.sessionEvents).where(eq(schema.sessionEvents.sessionId, ticket.sessionId))
         .orderBy(desc(schema.sessionEvents.id)).limit(200).all()
@@ -94,7 +99,8 @@ export class Watchdog {
       }
       const report = ticket.latestReport
       if (report?.status === 'progress' && session?.state === 'idle' && now - report.at > this.options.stalledMs
-        && this.runtime.jobs.running(ticket.sessionId).length === 0 && this.runtime.pending(ticket.sessionId).length === 0) {
+        && this.runtime.jobs.running(ticket.sessionId).length === 0 && this.runtime.pending(ticket.sessionId).length === 0
+        && !this.waitingOnFollowup(ticket.id, now)) {
         findings.push({ kind: 'stalled', ticketId: ticket.id, detail: `汇报「继续中」后 ${Math.round((now - report.at) / 60_000)} 分钟没有动静，也没有在运行的命令` })
       }
     }
@@ -133,6 +139,13 @@ export class Watchdog {
     if (healed && this.fresh({ kind: 'system', detail: healed }, this.now())) findings.push({ kind: 'system', detail: healed })
     if (findings.length) this.store.atomic(() => { for (const f of findings) this.runtime.push(WATCHDOG_SESSION, { type: 'finding', ...f }) })
     return findings
+  }
+
+  /** A task idle on a waiting follow-up with a known future due time is not stalled (AC-02); paused waiting items are skipped. */
+  private waitingOnFollowup(ticketId: string, now: number): boolean {
+    const rows = this.store.db.select().from(schema.followups)
+      .where(and(eq(schema.followups.ticketId, ticketId), eq(schema.followups.status, 'waiting'))).all()
+    return rows.some(row => row.dueAt > now || Boolean(this.options.isFollowupPaused?.(row as any)))
   }
 
   private fresh(f: Finding, now: number): boolean {

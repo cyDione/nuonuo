@@ -2,11 +2,44 @@
  * Domain types, adapted for a single owner from dsh-superagent's model (MIT): a Source's events are Triggers on Threads;
  * the router turns them into Tickets (units of authorized work) whose Workers subscribe to the Threads they came from.
  */
-import type { NuonuoSurface } from './surface'
+import { surfaceChoiceValues, type NuonuoSurface } from './surface'
 
 export type ReportStatus = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
 
-export interface HumanAction { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface }
+export interface HumanAction {
+  question: string
+  options?: string[]
+  kind?: 'question' | 'handoff'
+  surface?: NuonuoSurface
+  /** Optional recommended option (AC-11a). Must match one of `options`, or a choice value in `surface`. */
+  recommended?: string
+  /** One-sentence reason for the recommendation; never authorizes anything. */
+  reason?: string
+}
+
+/**
+ * Cleans a HumanAction at the code boundary (AC-11a): trims/dedupes options, and strips a recommendation
+ * that does not match a currently valid option (legacy records or stale suggestions degrade to a plain question).
+ * Handoff requests never carry a recommendation.
+ */
+export function normalizeHumanAction(action: HumanAction): HumanAction {
+  const options = action.options?.map(o => String(o).trim()).filter(Boolean).slice(0, 6)
+  const unique = options?.length ? [...new Set(options)] : undefined
+  const base: HumanAction = {
+    question: action.question,
+    ...(unique ? { options: unique } : {}),
+    ...(action.kind ? { kind: action.kind } : {}),
+    ...(action.surface ? { surface: action.surface } : {}),
+  }
+  if (action.kind === 'handoff') return base
+  const recommended = typeof action.recommended === 'string' ? action.recommended.trim() : ''
+  const reason = typeof action.reason === 'string' ? action.reason.trim().slice(0, 160) : ''
+  const valid = Boolean(recommended) && (
+    unique ? unique.includes(recommended) : action.surface ? surfaceChoiceValues(action.surface).includes(recommended) : false
+  )
+  if (!valid) return base
+  return { ...base, recommended, ...(reason ? { reason } : {}) }
+}
 
 export interface Report { status: ReportStatus; summary: string; humanAction?: HumanAction; files?: string[]; at: number }
 
@@ -21,7 +54,7 @@ export interface Ended {
 }
 
 /** `explicit`: the owner (or an allowed account) asked. `proactive`: the owner's proactive strategy chose it; it works silently. */
-export interface Mandate { by: 'owner' | 'policy'; strength: 'explicit' | 'proactive'; triggerIds: string[]; at: number; reason?: string; policy?: number }
+export interface Mandate { by: 'owner' | 'policy'; strength: 'explicit' | 'proactive'; triggerIds: string[]; at: number; reason?: string; policy?: number; purpose?: 'followup' }
 
 export interface Ticket {
   id: string

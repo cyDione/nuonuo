@@ -1,4 +1,5 @@
 import { AgentRuntime, Bus } from '@nuonuo/agent-runtime'
+import { eq } from 'drizzle-orm'
 import { generateOf, lastUserText, streamOf, systemText, type Scripted } from '@nuonuo/agent-runtime/src/testing'
 import { kvSet, newId, openStore, schema, type Store } from '@nuonuo/db'
 import { MemorySecrets, ModelHub } from '@nuonuo/models'
@@ -9,6 +10,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { registerAgents, routerContextOf } from './agents'
 import { cleanSpokenBubbles, Engine, ROUTER_SESSION } from './engine'
+import { validateSurface } from './surface'
 
 let store: Store
 let runtime: AgentRuntime
@@ -665,5 +667,168 @@ describe('PR 3: foreground priority dequeue, surgical stop, 1-step short-circuit
     expect(workerSeen[1]).toContain('补充要求：用 Markdown 格式')
     expect(workerSeen[1]).not.toContain('<interrupted_calls>')
     expect(engine.ticket(ticket.id).ended?.outcome).toBe('completed')
+  })
+})
+
+describe('P2-R3: paused task forced owner turn vs background late reports', () => {
+  it('allows the owner webchat forced turn to report and wake the router while dropping background late reports and external attach', async () => {
+    store = openStore(':memory:')
+    const home = mkdtempSync(join(tmpdir(), 'sa-core-r3-'))
+    const pausedIds = new Set<string>()
+    let paused = false
+    const isTicketPaused = (id: string) => paused && pausedIds.has(id)
+    const script = (o: any): Scripted => {
+      const system = systemText(o)
+      const last = lastUserText(o)
+      const role = lastRole(o)
+      if (system.includes("You are the owner's personal assistant")) {
+        if (role === 'tool') return { text: 'done' }
+        if (last.includes('<report')) {
+          return { calls: [{ name: 'reply', input: { conversation_id: ids(last, 'conversation_id')[0], ticket_id: ids(last, 'ticket_id')[0], text: '收到报告' } }] }
+        }
+        if (last.includes('开始任务')) {
+          return { calls: [{ name: 'start_task', input: { conversation_id: ids(last, 'conversation_id')[0], trigger_ids: [ids(last, 'trigger_id')[0]], title: '暂停任务', ack: '开始' } }] }
+        }
+        return { text: '好' }
+      }
+      if (last.includes('继续处理')) return { calls: [{ name: 'report', input: { status: 'ready', summary: '按主人要求完成' } }] }
+      return { calls: [{ name: 'report', input: { status: 'progress', summary: '初始进展' } }] }
+    }
+    const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
+    const hub = new ModelHub(store, new MemorySecrets(), { language: () => model, embedding: () => { throw new Error('x') } })
+    const p = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+    hub.saveRole('router', { chain: [{ providerId: p.id, model: 'm' }] })
+    const bus = new Bus()
+    runtime = new AgentRuntime(store, hub, bus, { maxWorkers: 3, isTicketPaused })
+    const engine = new Engine(store, runtime, bus, { home, isTicketPaused })
+    registerAgents(store, runtime, engine)
+    const settle = async () => { for (let i = 0; i < 8; i++) { await new Promise(r => setTimeout(r, 30)); await runtime.idle() } }
+    const cnv = engine.mainConversation()
+    engine.receiveMessage(cnv, '开始任务')
+    await settle()
+    const ticket = engine.tickets().find(t => t.title === '暂停任务')!
+    expect(ticket).toBeTruthy()
+    expect(engine.ticket(ticket.id).latestReport).toMatchObject({ status: 'progress', summary: '初始进展' })
+    const reportsBefore = store.db.select().from(schema.reports).where(eq(schema.reports.ticketId, ticket.id)).all().length
+
+    // Pause the task: background late report is dropped.
+    pausedIds.add(ticket.id)
+    paused = true
+    engine.report(ticket.id, { status: 'progress', summary: '后台迟到' })
+    expect(store.db.select().from(schema.reports).where(eq(schema.reports.ticketId, ticket.id)).all()).toHaveLength(reportsBefore)
+    expect(engine.ticket(ticket.id).latestReport).toMatchObject({ summary: '初始进展' })
+
+    // External trigger attach while paused is skipped without writing attachedTo.
+    const extId = newId('trg')
+    store.db.insert(schema.triggers).values({ id: extId, threadId: ticket.threadId, source: 'gmail', actor: 'boss@work.com', human: true, text: '外部消息', at: Date.now() }).run()
+    engine.attach({ ticketId: ticket.id, triggerId: extId })
+    expect((store.db.select().from(schema.triggers).where(eq(schema.triggers.id, extId)).get()!.disposition as any).attachedTo).toBeUndefined()
+
+    // Owner's explicit webchat message runs a forced turn: report is written, ticket updated and Router wakes to reply.
+    engine.receiveMessage(cnv, '继续处理', { replyTo: ticket.id })
+    await settle()
+    expect(engine.ticket(ticket.id).latestReport).toMatchObject({ summary: '按主人要求完成' })
+    expect(store.db.select().from(schema.reports).where(eq(schema.reports.ticketId, ticket.id)).all().length).toBeGreaterThan(reportsBefore)
+    const assistant = store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content)
+    expect(assistant).toContain('收到报告')
+    expect(runtime.isForced(ticket.sessionId)).toBe(false)
+  })
+})
+
+describe('AC-11a recommendations and grouped questions', () => {
+  const makeTicket = (engine: Engine, threadId: string, title: string) => {
+    const id = newId('tkt')
+    const at = Date.now()
+    store.db.insert(schema.threads).values({ id: threadId, source: 'webchat', ref: threadId, meta: {}, createdAt: at }).onConflictDoNothing().run()
+    store.db.insert(schema.sessions).values({ id: `ses_${id.slice(4)}`, role: 'worker', modelRole: 'worker', ticketId: id, state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    store.db.insert(schema.tickets).values({ id, name: 'q', title, note: null, threadId, origin: { triggerIds: [] }, mandate: { by: 'owner', strength: 'explicit', triggerIds: [], at }, directory: '/tmp', sessionId: `ses_${id.slice(4)}`, createdAt: at, updatedAt: at }).run()
+    store.db.insert(schema.subscriptions).values({ ticketId: id, threadId, kind: 'own', createdAt: at }).run()
+    return id
+  }
+
+  it('keeps a valid recommendation, strips invalid/legacy ones, and preserves one-sentence reason', async () => {
+    const { engine, conversation } = await setup()
+    const cnv = conversation()
+    const threadId = `webchat:${cnv}`
+    const t1 = makeTicket(engine, threadId, '选格式')
+    engine.report(t1, { status: 'waiting', summary: '问格式', humanAction: { question: '要哪种格式？', options: ['A', 'B'], recommended: 'B', reason: 'B 更清晰' } })
+    expect(engine.ticket(t1).attention).toMatchObject({ question: '要哪种格式？', options: ['A', 'B'], recommended: 'B', reason: 'B 更清晰' })
+
+    const t2 = makeTicket(engine, threadId, '无效建议')
+    engine.report(t2, { status: 'waiting', summary: '问格式', humanAction: { question: '要哪个？', options: ['A', 'B'], recommended: 'C', reason: '不该保留' } })
+    expect(engine.ticket(t2).attention).toMatchObject({ question: '要哪个？', options: ['A', 'B'] })
+    expect(engine.ticket(t2).attention?.recommended).toBeUndefined()
+    expect(engine.ticket(t2).attention?.reason).toBeUndefined()
+
+    // Legacy DB row with an invalid recommendation degrades automatically on read.
+    const t3 = makeTicket(engine, threadId, '旧记录')
+    store.db.update(schema.tickets).set({ attention: { question: '旧问题', options: ['X', 'Y'], recommended: 'Z', reason: '旧建议', at: Date.now() } as any }).where(eq(schema.tickets.id, t3)).run()
+    expect(engine.ticket(t3).attention).toMatchObject({ question: '旧问题', options: ['X', 'Y'] })
+    expect(engine.ticket(t3).attention?.recommended).toBeUndefined()
+  })
+
+  it('answers one ticket without swallowing another ticket question, a handoff or an approval', async () => {
+    const { engine, conversation } = await setup()
+    const cnv = conversation()
+    const threadId = `webchat:${cnv}`
+    const q1 = makeTicket(engine, threadId, '问题一')
+    const q2 = makeTicket(engine, threadId, '问题二')
+    const handoff = makeTicket(engine, threadId, '接管')
+    engine.report(q1, { status: 'waiting', summary: 'q1', humanAction: { question: '一选哪个？', options: ['甲', '乙'], recommended: '甲', reason: '甲更稳' } })
+    engine.report(q2, { status: 'waiting', summary: 'q2', humanAction: { question: '二选哪个？', options: ['子', '丑'] } })
+    engine.report(handoff, { status: 'waiting', summary: '接管', humanAction: { question: '请登录', kind: 'handoff' } })
+    // A pending approval on another ticket stays untouched.
+    const apvTicket = makeTicket(engine, threadId, '审批')
+    const apvId = newId('apv')
+    store.db.insert(schema.approvals).values({ id: apvId, ticketId: apvTicket, sessionId: `ses_${apvTicket.slice(4)}`, tool: 'shell', input: { command: 'git push' }, risk: 'external', reason: '推送', status: 'pending', createdAt: Date.now() }).run()
+
+    // 稍后处理 keeps the question/state in the ticket (and is refused for handoffs/approvals).
+    engine.deferAttention(q2)
+    expect(engine.attentionDeferredAt(q2)).toBeGreaterThan(0)
+    expect(engine.ticket(q2).attention).not.toBeNull()
+    expect(() => engine.deferAttention(handoff)).toThrow(/接管请求不能稍后处理/)
+
+    // Answering q1 by option only clears q1's attention and does not touch q2/handoff/approval.
+    const res = engine.answerAttention(q1, { option: '乙' })
+    expect(res.deliveredTo).toEqual([q1])
+    expect(engine.ticket(q1).attention).toBeNull()
+    expect(engine.ticket(q2).attention).toMatchObject({ question: '二选哪个？' })
+    expect(engine.attentionDeferredAt(q2)).toBeGreaterThan(0)
+    expect(engine.ticket(handoff).attention).toMatchObject({ kind: 'handoff' })
+    expect(store.db.select().from(schema.approvals).where(eq(schema.approvals.id, apvId)).get()?.status).toBe('pending')
+    const answerMsg = store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'user').at(-1)
+    expect(answerMsg?.content).toBe('乙')
+    // Invalid option is rejected, and handoff cannot be answered as a plain question.
+    expect(() => engine.answerAttention(q2, { option: '不存在' })).toThrow(/不在当前问题里/)
+    expect(() => engine.answerAttention(handoff, { text: '好了' })).toThrow(/接管页/)
+  })
+
+  it('chat replies like 同意/好 never approve a pending approval, and recommendation submission never approves either', async () => {
+    const { engine, conversation } = await setup()
+    const cnv = conversation()
+    const threadId = `webchat:${cnv}`
+    const t = makeTicket(engine, threadId, '外发邮件')
+    const apvId = newId('apv')
+    store.db.insert(schema.approvals).values({ id: apvId, ticketId: t, sessionId: `ses_${t.slice(4)}`, tool: 'mcp', input: { command: 'mail.send {}', server: 'mail', tool: 'send', args: { to: 'a@b.c' } }, risk: 'external', reason: '发送邮件', status: 'pending', createdAt: Date.now() }).run()
+    engine.receiveMessage(cnv, '好，同意', { replyTo: t })
+    engine.receiveMessage(cnv, '同意')
+    expect(store.db.select().from(schema.approvals).where(eq(schema.approvals.id, apvId)).get()?.status).toBe('pending')
+
+    const q = makeTicket(engine, threadId, '推荐卡')
+    engine.report(q, { status: 'waiting', summary: '选择', humanAction: { question: '选一个', options: ['A', 'B'], recommended: 'A', reason: '推荐 A' } })
+    // Recommendation is only a default highlight; submitting the surface does not approve anything.
+    const surf = validateSurface({
+      root: 'root', interactive: true, recommended: 'A', reason: '推荐 A',
+      components: [
+        { id: 'root', component: 'Card', title: '选择', children: ['choice', 'actions'] },
+        { id: 'choice', component: 'ChoiceGroup', bind: '@pick', options: [{ value: 'A', label: 'A' }, { value: 'B', label: 'B' }] },
+        { id: 'actions', component: 'ActionBar', actions: [{ id: 'ok', label: '确定', style: 'primary' }] },
+      ],
+    })
+    engine.reply({ conversationId: cnv, ticketId: q, text: '请选', extra: { surface: surf } })
+    engine.submitSurfaceAction(surf.surfaceId, { actionId: 'ok', values: { '@pick': 'B' } })
+    expect(store.db.select().from(schema.approvals).where(eq(schema.approvals.id, apvId)).get()?.status).toBe('pending')
+    expect(store.db.select().from(schema.grants).all()).toEqual([])
+    expect(store.db.select().from(schema.standingGrants).all()).toEqual([])
   })
 })

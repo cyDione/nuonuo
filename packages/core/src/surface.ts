@@ -226,6 +226,10 @@ export const NuonuoSurfaceSchema = z.object({
   interactive: z.boolean().optional(),
   status: z.enum(['pending', 'submitted']).optional(),
   resolution: SurfaceResolutionSchema.optional(),
+  /** AC-11a: optional recommended ChoiceGroup option value / ActionBar action id (validated against real controls). */
+  recommended: z.string().trim().min(1).max(80).optional(),
+  /** One-sentence reason for the recommendation. */
+  reason: z.string().trim().max(160).optional(),
 })
 
 export interface NuonuoSurface {
@@ -238,6 +242,18 @@ export interface NuonuoSurface {
   interactive: boolean
   status?: 'pending' | 'submitted'
   resolution?: SurfaceResolution
+  recommended?: string
+  reason?: string
+}
+
+/** Every selectable value a surface really offers (ChoiceGroup options and ActionBar action ids). */
+export function surfaceChoiceValues(surface: Pick<NuonuoSurface, 'components'>): string[] {
+  const values: string[] = []
+  for (const comp of surface.components) {
+    if (comp.component === 'ChoiceGroup') for (const o of comp.options) values.push(o.value)
+    else if (comp.component === 'ActionBar') for (const a of comp.actions) values.push(a.id)
+  }
+  return values
 }
 
 export const SurfaceBriefSchema = z.object({
@@ -492,6 +508,12 @@ export function validateSurface(raw: unknown, opts: { fallbackId?: string } = {}
   const prunedComponents = data.components.filter(c => reachable.has(c.id))
   let model = sanitizeDataObject(data.dataModel)
 
+  // AC-11a: a recommendation must hit a real option/action; otherwise drop it (legacy/stale suggestions degrade).
+  const validRecommended = data.recommended && surfaceChoiceValues({ components: prunedComponents }).includes(data.recommended)
+    ? data.recommended : undefined
+  const recommended = validRecommended
+  const recommendedReason = recommended && data.reason ? data.reason.trim().slice(0, 160) : undefined
+
   // Seed sensible defaults for any bound interactive control whose path is missing in `dataModel`.
   let hasActionBar = false
   for (const comp of prunedComponents) {
@@ -505,7 +527,9 @@ export function validateSurface(raw: unknown, opts: { fallbackId?: string } = {}
     } else if (comp.component === 'ChoiceGroup') {
       const cur = getSurfaceValue(model, comp.bind)
       if (cur === undefined) {
-        model = setSurfaceValue(model, comp.bind, comp.multiple ? [] : comp.options[0]!.value)
+        // A recommendation only preselects the default; it never submits the surface.
+        const preferred = recommended && comp.options.some(o => o.value === recommended) ? recommended : comp.options[0]!.value
+        model = setSurfaceValue(model, comp.bind, comp.multiple ? [] : preferred)
       }
       // Also expose `<id>_options` if options carry `price` and user expressions reference them, when not present.
     } else if (comp.component === 'ToggleRow') {
@@ -531,6 +555,8 @@ export function validateSurface(raw: unknown, opts: { fallbackId?: string } = {}
     interactive,
     ...(status ? { status } : {}),
     ...(data.resolution ? { resolution: data.resolution } : {}),
+    ...(recommended ? { recommended } : {}),
+    ...(recommendedReason ? { reason: recommendedReason } : {}),
   }
 }
 

@@ -3,6 +3,7 @@ import { generateOf, lastUserText, streamOf, systemText, type Scripted } from '@
 import { newId, openStore, schema, type Store } from '@nuonuo/db'
 import { MemorySecrets, ModelHub } from '@nuonuo/models'
 import { MockLanguageModelV4 } from 'ai/test'
+import { eq } from 'drizzle-orm'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -70,6 +71,25 @@ describe('Watchdog', () => {
     expect(watchdog.probe()).toEqual([])
     advance(31 * 60_000)
     expect(watchdog.probe()).toEqual([expect.objectContaining({ kind: 'stalled', ticketId: ticket.id })])
+  })
+
+  it('does not flag an idle task waiting on a follow-up with a future due time, but still flags a stuck running turn', async () => {
+    const { engine, watchdog, ticket, advance } = setup()
+    await settle()
+    engine.report(ticket.id, { status: 'progress', summary: '等小林回复' })
+    await settle()
+    store.db.insert(schema.followups).values({
+      id: 'fup_wd', ticketId: ticket.id, conversationId: 'cnv_wd', originTriggerId: 'trg_wd', idempotencyKey: 'k_wd',
+      accountEmail: 'me@example.com', threadId: 't1', anchorMessageId: 'm1', anchorSentAt: 1,
+      targetEmail: 'x@example.com', dueAt: Date.now() + 2 * 3_600_000, timezone: 'Asia/Shanghai',
+      status: 'waiting', createdAt: Date.now(), updatedAt: Date.now(),
+    }).run()
+    advance(31 * 60_000)
+    expect(watchdog.probe()).toEqual([])
+    // A due-check/draft turn actually running and silent is still reported as stuck.
+    store.db.update(schema.sessions).set({ state: 'running' }).where(eq(schema.sessions.id, ticket.sessionId)).run()
+    advance(11 * 60_000)
+    expect(watchdog.probe().map(f => f.kind)).toContain('stuck')
   })
 
   it('flags a task that spends too many tokens (a hard signal beside the model\'s judgement)', async () => {

@@ -6,7 +6,7 @@ import { and, asc, desc, eq, inArray } from 'drizzle-orm'
 import { z } from 'zod'
 import { cleanSpokenBubbles, clip, DomainError, Engine, ROUTER_SESSION } from './engine'
 import { sourceOfThread, STAGE_LABEL, type Mandate, type Ticket } from './model'
-import { PROACTIVE_WORKER_PROMPT, ROUTER_PROMPT, SUBAGENT_PROMPT, WORKER_PROMPT } from './prompts'
+import { FOLLOWUP_WORKER_PROMPT, PROACTIVE_WORKER_PROMPT, ROUTER_PROMPT, SUBAGENT_PROMPT, WORKER_PROMPT } from './prompts'
 import { LOCAL_APPS, type LocalAccess } from './access'
 import type { LocalApps } from './localapps'
 import type { ToolGate, ToolPolicy } from './gate'
@@ -342,7 +342,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       const cnvIds = items.map(i => engine.inboxItemConversation(i.payload)).filter((c): c is string => Boolean(c))
       engine.addActiveRouterConversations(cnvIds)
       const routerContext = routerContextOf(engine)
-      if (items.some(i => ANSWERABLE.has(i.payload.type) && (i.payload.type !== 'report' || ['ready', 'blocked', 'failed'].includes(i.payload.status) || i.payload.humanAction))) answerable = true
+      if (items.some(i => ANSWERABLE.has(i.payload.type) && (i.payload.type !== 'report' || ['ready', 'blocked', 'failed'].includes(i.payload.status) || i.payload.humanAction || i.payload.followup === true))) answerable = true
       // What the router may remember directly depends on whose words this batch carries, decided here in code.
       const requests = items.filter(i => i.payload.type === 'trigger' || i.payload.type === 'handback' || i.payload.type === 'proactive').map(i => String(i.payload.triggerId))
       unanswered.push(...items.filter(i => i.payload.type === 'trigger').map(i => String(i.payload.triggerId)))
@@ -532,11 +532,13 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           note: z.string().max(200).optional().describe('Routing facts only (≤30 words), never a plan'),
           directory: z.string().optional().describe('An existing project directory, only if the owner named one'),
           project: z.string().optional().describe('The project this belongs to (e.g. a repository or a long-running effort), for project memory'),
+          purpose: z.enum(['followup']).optional().describe('Set "followup" for a Gmail email follow-up request: the worker gets only the restricted follow-up toolset (no shell/files/web/browser/gmail writes/memory)'),
         }),
         execute: async (input, { toolCallId }) => {
           const ticket = engine.startTask({ ...(input.conversation_id ? { conversationId: input.conversation_id } : {}), triggerIds: input.trigger_ids, title: input.title, callId: toolCallId,
             ...(input.name ? { name: input.name } : {}), ...(input.ack ? { ack: input.ack } : {}), ...(input.note ? { note: input.note } : {}),
-            ...(input.directory ? { directory: input.directory } : {}), ...(input.project ? { project: input.project } : {}) })
+            ...(input.directory ? { directory: input.directory } : {}), ...(input.project ? { project: input.project } : {}),
+            ...(input.purpose ? { purpose: input.purpose } : {}) })
           const ackText = input.ack?.trim()
           return { ok: true, ticket_id: ticket.id, directory: ticket.directory, ...(ackText ? { delivered: ackText } : {}) }
         },
@@ -658,9 +660,9 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         const proactive = isProactive(t)
         const artMap = new Map(engine.artifacts({ ticketId: t.id }).map(a => [a.path, a.id]))
         const fileList = p.files?.map((fp: string) => { const aid = artMap.get(fp); return aid ? `${fp} (${aid})` : fp })
-        return [`<report ticket_id="${t.id}" title="${t.title}" status="${p.status}" conversation_id="${engine.conversationOfThread(t.threadId) ?? ''}" origin="${sourceOfThread(t.threadId)}"${proactive ? ` proactive="true" why="${String((t.mandate as Mandate).reason ?? '').replace(/"/g, "'")}"` : ''}>`,
+        return [`<report ticket_id="${t.id}" title="${t.title}" status="${p.status}" conversation_id="${engine.conversationOfThread(t.threadId) ?? ''}" origin="${sourceOfThread(t.threadId)}"${p.followup ? ' followup="true"' : ''}${proactive ? ` proactive="true" why="${String((t.mandate as Mandate).reason ?? '').replace(/"/g, "'")}"` : ''}>`,
           clip(p.summary, 3_000), fileList?.length ? `files (auto-attached directly to your reply in chat when ticket_id is passed): ${fileList.join(', ')}` : '',
-          p.humanAction ? `human_action: ${JSON.stringify({ question: p.humanAction.question, ...(p.humanAction.options ? { options: p.humanAction.options } : {}) })}${p.humanAction.surface ? ` (interactive card ${p.humanAction.surface.surfaceId} already prepared — pass ticket_id to reply and it attaches automatically)` : ''}${answered ? ' (already answered by the owner — do not forward it)' : ''}` : '', '</report>'].filter(Boolean).join('\n')
+          p.humanAction ? `human_action: ${JSON.stringify({ question: p.humanAction.question, ...(p.humanAction.options ? { options: p.humanAction.options } : {}), ...(p.humanAction.recommended ? { recommended: p.humanAction.recommended } : {}), ...(p.humanAction.reason ? { reason: p.humanAction.reason } : {}) })}${p.humanAction.surface ? ` (interactive card ${p.humanAction.surface.surfaceId} already prepared — pass ticket_id to reply and it attaches automatically)` : ''}${answered ? ' (already answered by the owner — do not forward it)' : ''}` : '', '</report>'].filter(Boolean).join('\n')
       }
       case 'approval': {
         let title = p.ticketId
@@ -685,8 +687,10 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     maxSteps: 150,
     system: session => {
       const ticket = engine.ticket(session.ticketId!)
-      const extra = [isProactive(ticket) ? PROACTIVE_WORKER_PROMPT : '', ext.workerPrompt?.(ticket), ext.sharedPrompt?.('worker', ticket)].filter(Boolean).join('\n\n')
-      return `${WORKER_PROMPT}${extra ? `\n\n${extra}` : ''}\n\n## Environment\n- Working directory: ${ticket.directory}\n- Task id: ${ticket.id}\n- OS: ${process.platform}\n- Today: ${today()}`
+      const followupTask = engine.isFollowupTask(ticket)
+      const extra = followupTask ? '' : [isProactive(ticket) ? PROACTIVE_WORKER_PROMPT : '', ext.workerPrompt?.(ticket), ext.sharedPrompt?.('worker', ticket)].filter(Boolean).join('\n\n')
+      const base = followupTask ? FOLLOWUP_WORKER_PROMPT : WORKER_PROMPT
+      return `${base}${extra ? `\n\n${extra}` : ''}\n\n## Environment\n- Working directory: ${ticket.directory}\n- Task id: ${ticket.id}\n- OS: ${process.platform}\n- Today: ${today()}`
     },
     formatInbox: async (items, session) => {
       const body = items.map(item => renderWorkerItem(item, session.ticketId!, session.id)).join('\n\n')
@@ -694,6 +698,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       if (!start || !ext.inlineContext) return body
       try {
         const t = engine.ticket(session.ticketId!)
+        if (engine.isFollowupTask(t)) return body
         const origin = store.db.select().from(schema.triggers).where(inArray(schema.triggers.id, t.origin.triggerIds)).all()
         const block = await ext.inlineContext(`${t.title}\n${origin.map(o => o.text).join('\n')}`.slice(0, 4_000), engine.projectOf(t))
         return block ? `${body}\n\n${block}` : body
@@ -722,6 +727,8 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             human_action: z.object({
               question: z.string().min(1),
               options: z.array(z.string()).max(6).optional(),
+              recommended: z.string().min(1).max(80).optional().describe('Optional recommended option; MUST exactly match one of options (or a choice value in surface_brief). Only a hint — never authorization'),
+              reason: z.string().min(1).max(160).optional().describe('One short sentence explaining why that option is recommended'),
               surface_brief: SurfaceBriefSchema.optional()
                 .describe('Optional interactive card (multi-select checklist, slider, date/time picker, or comparison) so the owner can answer with structured controls'),
             }).optional()
@@ -729,7 +736,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             files: z.array(z.string()).max(20).optional().describe('Deliverable files the work produced (paths relative to the working directory); automatically attached to the assistant\'s chat reply and saved in the file library'),
           }),
           execute: async ({ status, summary, human_action, files }) => {
-            let humanAction: { question: string; options?: string[]; surface?: NuonuoSurface } | undefined
+            let humanAction: { question: string; options?: string[]; surface?: NuonuoSurface; recommended?: string; reason?: string } | undefined
             if (human_action) {
               const surface = status === 'waiting' && human_action.surface_brief
                 ? await synthesizeSurface(runtime.hub, 'worker', { ...human_action.surface_brief, interactive: true }, { ref: ticket.id })
@@ -738,6 +745,8 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
                 question: human_action.question,
                 ...(human_action.options ? { options: human_action.options } : {}),
                 ...(surface ? { surface } : {}),
+                ...(human_action.recommended ? { recommended: human_action.recommended } : {}),
+                ...(human_action.reason ? { reason: human_action.reason } : {}),
               }
             }
             const { rejectedFiles } = engine.report(ticket.id, { status, summary, ...(humanAction ? { humanAction } : {}), ...(files?.length ? { files } : {}) })
@@ -783,7 +792,12 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         }),
       }
       guardTool(tools, 'log_goal', () => (engine.externalOrigin(ticket) || engine.tainted(ctx.session.id) ? '只有主人直接对话的任务才能记录目标进度' : undefined))
-      return guardRecall(tools, ctx.session.id)
+      // Restricted follow-up Worker (AC-07): single-thread read-only registration only — no shell, files, web,
+      // browser, gmail writes/search, subagents or memory tools are ever mounted for this ticket.
+      const restricted = engine.isFollowupTask(ticket)
+        ? Object.fromEntries(Object.entries(tools).filter(([name]) => ['followup_register', 'report', 'handback'].includes(name)))
+        : tools
+      return guardRecall(restricted, ctx.session.id)
     },
     onTurnEnd: (session, info) => {
       const reported = reportedThisTurn.delete(session.id)
@@ -819,7 +833,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         }
         if (p.reason === 'start') {
           const origin = store.db.select().from(schema.triggers).where(inArray(schema.triggers.id, t.origin.triggerIds)).orderBy(asc(schema.triggers.at)).all()
-          if (!origin.length || origin.some(o => !engine.isOwnerTrigger(o.id))) engine.taint(sessionId)
+          if (engine.isFollowupTask(t) || !origin.length || origin.some(o => !engine.isOwnerTrigger(o.id))) engine.taint(sessionId)
           const cnv = engine.conversationOfThread(t.threadId) ?? ''
           const info = sourceOfThread(t.threadId) !== 'webchat' ? ext.threadInfo?.(t.threadId) : undefined
           return [`<assignment task_id="${t.id}" title="${t.title}" conversation_id="${cnv}" source="${sourceOfThread(t.threadId)}">`,

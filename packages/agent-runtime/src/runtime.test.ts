@@ -398,4 +398,61 @@ describe('PR 3: selectBatch, discardPendingWhere, and mid-step interrupt()', () 
     expect(seen[1]).toContain('old.txt')
     expect(runtime.history(id).at(-1)).toMatchObject({ role: 'assistant' })
   })
+
+  it('paused ticket sessions never wake, run background steps or recover; forced owner work still runs (P2 B4)', async () => {
+    const calls: string[] = []
+    let paused = true
+    setup(opts => { calls.push(lastUserText(opts).replace(/\n<now>.*<\/now>$/, '')); return { text: 'ok' } }, { isTicketPaused: () => paused })
+    runtime.register(def())
+    const id = runtime.createSession('test', 'worker', { ticketId: 'tkt_pause' })
+    // Background/external wake while paused: stored but not woken, zero model calls.
+    store.atomic(() => runtime.push(id, { text: 'background' }, { human: true }))
+    await new Promise(r => setTimeout(r, 40)); await runtime.idle()
+    expect(calls).toEqual([])
+    expect(runtime.pending(id)).toHaveLength(1)
+    // Forced manual owner work may run even while paused.
+    runtime.discardPending(id)
+    store.atomic(() => runtime.push(id, { text: 'manual owner work' }, { human: true, force: true }))
+    await new Promise(r => setTimeout(r, 40)); await runtime.idle()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain('manual owner work')
+    // Another background input stays blocked.
+    store.atomic(() => runtime.push(id, { text: 'background-2' }, { human: false }))
+    await new Promise(r => setTimeout(r, 30)); await runtime.idle()
+    expect(calls).toHaveLength(1)
+    // Recovery skips a paused session's interrupted state (no recovery note, state reset to idle).
+    store.sqlite.prepare("UPDATE sessions SET state = 'running' WHERE id = ?").run(id)
+    const notes: string[] = []
+    runtime.recover(s => { notes.push(s.id); return { type: 'recovery' } })
+    expect(notes).toEqual([])
+    expect(runtime.session(id)?.state).toBe('idle')
+    // After resume, a fresh background input wakes and runs once.
+    paused = false
+    store.atomic(() => runtime.push(id, { text: 'after resume' }, { human: false }))
+    await new Promise(r => setTimeout(r, 40)); await runtime.idle()
+    expect(calls.length).toBeGreaterThanOrEqual(2)
+    expect(calls.join('\n')).toContain('after resume')
+  })
+
+  it('R2-3: isForced covers child sessions and cancel() clears forced marks immediately', async () => {
+    let release!: () => void
+    const hold = new Promise<void>(resolve => { release = resolve })
+    setup((opts, call) => call === 0 ? { calls: [{ name: 'hold', input: {} }] } : { text: 'done' }, { isTicketPaused: () => true })
+    runtime.register(def({ tools: () => ({ hold: tool({ inputSchema: z.object({}), execute: async () => { await hold; return 'ok' } }) }) }))
+    const parent = runtime.createSession('test', 'worker', { ticketId: 'tkt_force' })
+    const child = runtime.createSession('test', 'worker', { ticketId: 'tkt_force', meta: { parent } })
+    store.atomic(() => runtime.push(parent, { text: 'manual' }, { human: true, force: true }))
+    await new Promise(r => setTimeout(r, 30))
+    expect(runtime.isForced(parent)).toBe(true)
+    expect(runtime.isForced(child)).toBe(true)
+    // A child created during the forced turn inherits the forced mark.
+    const lateChild = runtime.createSession('test', 'worker', { ticketId: 'tkt_force', meta: { parent } })
+    expect(runtime.isForced(lateChild)).toBe(true)
+    runtime.cancel(parent)
+    expect(runtime.isForced(parent)).toBe(false)
+    expect(runtime.isForced(child)).toBe(false)
+    expect(runtime.isForced(lateChild)).toBe(false)
+    release()
+    await new Promise(r => setTimeout(r, 30)); await runtime.idle()
+  })
 })

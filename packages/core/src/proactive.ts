@@ -91,12 +91,13 @@ export const FilterVerdict = z.object({
 export type FilterVerdict = z.infer<typeof FilterVerdict>
 
 export class Screener {
-  constructor(private store: Store, private hub: ModelHub, private engine: Engine) {}
+  constructor(private store: Store, private hub: ModelHub, private engine: Engine, private options: { isPaused?: (source: string) => boolean } = {}) {}
 
   /** Slow Path for one trigger; records the decision and, in auto mode, starts the silent task. */
   async screen(triggerId: string): Promise<FilterVerdict | undefined> {
     const trigger = this.store.db.select().from(schema.triggers).where(eq(schema.triggers.id, triggerId)).get()
     if (!trigger) return undefined
+    if (this.options.isPaused?.(trigger.source)) return undefined
     const settings = proactiveSettings(this.store)
     if (settings.mode === 'off') { this.engine.proactiveDecision(triggerId, { act: false, reason: '主动处理已关闭' }, 'off'); return undefined }
     const thread = this.store.db.select().from(schema.threads).where(eq(schema.threads.id, trigger.threadId)).get()
@@ -113,6 +114,8 @@ export class Screener {
     // The filter layer is optional; without it the main agent's model screens (roles.ts: "关闭时由主 Agent 兼做").
     const output = await generateStructured(this.hub, this.hub.resolve('filter') ? 'filter' : 'router', { system: FILTER_PROMPT, prompt, schema: FilterVerdict,
       ref: triggerId, intent: 'filter', maxOutputTokens: 2_048, fields: FILTER_FIELDS, example: { act: false, reason: '机器人的例行通知，按策略不用管。' } })
+    // Pause that began while the model ran: drop the late verdict without writing or starting work.
+    if (this.options.isPaused?.(trigger.source)) return undefined
     this.engine.proactiveDecision(triggerId, output, settings.mode)
     return output
   }

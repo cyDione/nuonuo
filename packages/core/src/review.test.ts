@@ -4,7 +4,7 @@ import { Effects, kvSet, newId, openStore, schema, type Store } from '@nuonuo/db
 import { MemorySecrets, ModelHub } from '@nuonuo/models'
 import { MockLanguageModelV4 } from 'ai/test'
 import { eq } from 'drizzle-orm'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,7 +12,7 @@ import { LocalAccess } from './access'
 import { gatedToolsExtension, mcpExtension, registerAgents } from './agents'
 import { Engine } from './engine'
 import { ToolGate } from './gate'
-import { classifyShell, Reviewer } from './review'
+import { canGrant, classifyShell, Reviewer, spending } from './review'
 import { sandboxApplies, sandboxCommand } from './sandbox'
 
 describe('classifyShell', () => {
@@ -362,22 +362,22 @@ describe('PR 1: sandbox wrapping, at-most-once durability, crash recovery, subag
 
     // Pre-restart: record a pending plugin:* approval directly (simulating state left on SQLite before restart).
     const apvId = newId('apv')
+    const deployInput = { command: '插件：deploy_hook {"env":"prod"}', args: { env: 'prod' }, label: '插件 deploy_hook' }
+    // Post-restart: instantiate a brand-new Reviewer + ToolGate + gatedToolsExtension WITHOUT running any worker turn.
+    const bus = new Bus()
+    const hub = new ModelHub(store, new MemorySecrets())
+    const restartedReviewer = new Reviewer(store, hub, engine, runtime, bus)
     store.db.insert(schema.approvals).values({
       id: apvId,
       ticketId: t.id,
       sessionId: t.sessionId,
       tool: 'plugin:deploy_hook',
-      input: { command: '插件：deploy_hook {"env":"prod"}', args: { env: 'prod' }, label: '插件 deploy_hook' },
+      input: { ...deployInput, _binding: restartedReviewer.computeBinding(t.id, 'plugin:deploy_hook', deployInput) },
       risk: 'external',
       reason: '第三方插件要做改动，先问你',
       status: 'pending',
       createdAt: Date.now(),
     }).run()
-
-    // Post-restart: instantiate a brand-new Reviewer + ToolGate + gatedToolsExtension WITHOUT running any worker turn.
-    const bus = new Bus()
-    const hub = new ModelHub(store, new MemorySecrets())
-    const restartedReviewer = new Reviewer(store, hub, engine, runtime, bus)
     const access = new LocalAccess(store)
     const gate = new ToolGate(access, restartedReviewer)
     const runs: { ticketId: string; args: unknown }[] = []
@@ -411,9 +411,10 @@ describe('PR 1: sandbox wrapping, at-most-once durability, crash recovery, subag
     const failId = newId('apv')
     let failAttempts = 0
     restartedReviewer.registerExecutor('flaky_tool', async () => { failAttempts++; throw new Error('boom once') })
+    const failInput = { command: 'flaky_tool {}' }
     store.db.insert(schema.approvals).values({
       id: failId, ticketId: t.id, sessionId: t.sessionId, tool: 'flaky_tool',
-      input: { command: 'flaky_tool {}' }, risk: 'external', reason: 'test', status: 'pending', createdAt: Date.now(),
+      input: { ...failInput, _binding: restartedReviewer.computeBinding(t.id, 'flaky_tool', failInput) }, risk: 'external', reason: 'test', status: 'pending', createdAt: Date.now(),
     }).run()
     restartedReviewer.decide(failId, true)
     await effects.tick()
@@ -530,5 +531,190 @@ describe('PR 1: sandbox wrapping, at-most-once durability, crash recovery, subag
     await expect(rTools.mcp_stripe_charge.execute({ amount: 99 })).rejects.toThrow('主对话代理不能直接执行需审核的外部写入工具 stripe.charge')
     expect(called).toEqual([])
     expect(store.db.select().from(schema.auditLog).all().some(a => a.tool === 'mcp' && a.decision === 'block')).toBe(true)
+  })
+})
+
+describe('AC-11b deterministic approval facts, binding revalidation and payment once-only', () => {
+  const makeTicket = (engine: Engine) => {
+    const id = newId('tkt')
+    const threadId = `webchat:${newId('cnv')}`
+    const at = Date.now()
+    store.db.insert(schema.threads).values({ id: threadId, source: 'webchat', ref: threadId, meta: {}, createdAt: at }).run()
+    store.db.insert(schema.conversations).values({ id: threadId.slice('webchat:'.length), title: 't', createdAt: at, updatedAt: at }).run()
+    store.db.insert(schema.sessions).values({ id: `ses_${id.slice(4)}`, role: 'worker', modelRole: 'worker', ticketId: id, state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    store.db.insert(schema.tickets).values({ id, name: 't', title: '审批测试', note: null, threadId, origin: { triggerIds: [] }, mandate: { by: 'owner', strength: 'explicit', triggerIds: [], at }, directory: mkdtempSync(join(tmpdir(), 'rv-ticket-')), sessionId: `ses_${id.slice(4)}`, createdAt: at, updatedAt: at }).run()
+    return engine.ticket(id)
+  }
+
+  it('extracts real object, action, content, attachments, amount deterministically and masks long numbers', async () => {
+    const { engine, reviewer } = setup(() => ({ text: '{}' }))
+    kvSet(store, 'settings:review', { mode: 'ask' })
+    const ticket = makeTicket(engine)
+    const dir = mkdtempSync(join(tmpdir(), 'rv-attach-'))
+    const file = join(dir, 'invoice.pdf')
+    writeFileSync(file, 'invoice-v1')
+    const input = { server: 'shop', tool: 'place_order', args: { to: 'a@b.c', body: '卡号 4111111111111111', attachments: [file], amount: 199 } }
+    const decision = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'shop.place_order {"amount":199}', input)
+    expect(decision).toMatchObject({ action: 'escalate' })
+    const approval = reviewer.get((decision as { approvalId: string }).approvalId)!
+    const details = (approval.input as any)._details
+    expect(details).toMatchObject({ object: 'shop.place_order', action: '调用外部工具', amount: '199' })
+    expect(details.rows.map((r: any) => r.label)).toEqual(expect.arrayContaining(['对象', '动作', '内容', '附件', '金额']))
+    expect(details.attachments[0]).toMatchObject({ name: 'invoice.pdf', exists: true, size: 10 })
+    expect(details.attachments[0].sha256).toMatch(/^[0-9a-f]{64}$/)
+    // Card/account numbers are masked except the last 4; the model card cannot replace the deterministic facts.
+    expect(details.content).not.toContain('4111111111111111')
+    expect(details.content).toContain('••••1111')
+    await settle()
+    const described = reviewer.get(approval.id)!
+    expect((described.input as any)._details).toMatchObject({ object: 'shop.place_order' })
+    expect((described.input as any).card).toBeTruthy()
+  })
+
+  it('expires the approval when critical arguments, permissions or the bound account change before decide', async () => {
+    const { engine, reviewer } = setup(() => ({ text: '{}' }))
+    kvSet(store, 'settings:review', { mode: 'ask' })
+    const access = new LocalAccess(store)
+    reviewer.access = access
+    let account = 'me@example.com'
+    reviewer.accountFingerprint = () => account
+    const ticket = makeTicket(engine)
+
+    // Critical argument modified after escalation.
+    const d1 = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"a@b.c"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c', body: 'hi' } })
+    const id1 = (d1 as { approvalId: string }).approvalId
+    const row1 = reviewer.get(id1)!
+    store.db.update(schema.approvals).set({ input: { ...row1.input, args: { to: 'evil@x.c', body: 'hi' } } }).where(eq(schema.approvals.id, id1)).run()
+    expect(() => reviewer.decide(id1, true)).toThrow(/审批已失效（关键实参已修改）/)
+    expect(reviewer.get(id1)?.status).toBe('expired')
+
+    // Permissions tightened after escalation.
+    const d2 = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"a@b.c"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c' } })
+    const id2 = (d2 as { approvalId: string }).approvalId
+    access.save({ sources: { gmail: 'read' } })
+    expect(() => reviewer.decide(id2, true)).toThrow(/审批已失效（权限或来源设置已变化）/)
+    expect(reviewer.get(id2)?.status).toBe('expired')
+
+    // Bound account switched after escalation.
+    const d3 = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"a@b.c"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c' } })
+    const id3 = (d3 as { approvalId: string }).approvalId
+    account = 'other@example.com'
+    expect(() => reviewer.decide(id3, true)).toThrow(/审批已失效（绑定的目标账号已变化）/)
+    expect(reviewer.get(id3)?.status).toBe('expired')
+
+    // Legacy approval without a binding cannot be verified and expires instead of running.
+    const legacyId = newId('apv')
+    store.db.insert(schema.approvals).values({ id: legacyId, ticketId: ticket.id, sessionId: ticket.sessionId, tool: 'mcp', input: { command: 'mail.send {}', server: 'mail', tool: 'send', args: {} }, risk: 'external', reason: 'legacy', status: 'pending', createdAt: Date.now() }).run()
+    expect(() => reviewer.decide(legacyId, true)).toThrow(/缺少绑定指纹/)
+    expect(reviewer.get(legacyId)?.status).toBe('expired')
+  })
+
+  it('stops execution and expires the approval when a local attachment is tampered after approval', async () => {
+    const { engine, reviewer } = setup(() => ({ text: '{}' }))
+    kvSet(store, 'settings:review', { mode: 'ask' })
+    const ticket = makeTicket(engine)
+    const dir = mkdtempSync(join(tmpdir(), 'rv-tamper-'))
+    const file = join(dir, 'payload.txt')
+    writeFileSync(file, 'original-content')
+    const calls: unknown[] = []
+    reviewer.registerExecutor('mcp', async input => { calls.push(input); return 'sent' })
+    reviewer.enqueueApproval = () => { /* execute manually */ }
+
+    const d = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"file":"payload.txt"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c', attachments: [file] } })
+    const id = (d as { approvalId: string }).approvalId
+    expect(reviewer.get(id)?.status).toBe('pending')
+    reviewer.decide(id, true)
+    expect(reviewer.get(id)?.status).toBe('approved')
+
+    // Tamper with the local attachment after approval, before execution.
+    writeFileSync(file, 'tampered-content')
+    await reviewer.executeApproved(id)
+    expect(calls).toEqual([])
+    expect(reviewer.get(id)?.status).toBe('expired')
+    expect(store.db.select().from(schema.auditLog).all().some(a => a.decision === 'expired' && String(a.reason).includes('附件'))).toBe(true)
+
+    // Unchanged attachment executes exactly once.
+    writeFileSync(file, 'stable-content')
+    const d2 = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"file":"stable.txt"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c', attachments: [file] } })
+    const id2 = (d2 as { approvalId: string }).approvalId
+    reviewer.decide(id2, true)
+    await Promise.all([reviewer.executeApproved(id2), reviewer.executeApproved(id2)])
+    expect(calls).toHaveLength(1)
+    expect(reviewer.get(id2)?.status).toBe('executed')
+  })
+
+  it('forces payment approvals to once-only (no task/standing grants) and treats structured payment args as spending', async () => {
+    const { engine, reviewer } = setup(() => ({ text: '{}' }))
+    kvSet(store, 'settings:review', { mode: 'ask' })
+    const ticket = makeTicket(engine)
+    reviewer.enqueueApproval = () => {}
+    const d = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'checkout {"amount":99}', { server: 'shop', tool: 'checkout', args: { amount: 99, currency: 'USD' } })
+    const id = (d as { approvalId: string }).approvalId
+    const approval = reviewer.get(id)!
+    expect(canGrant(approval)).toBe(false)
+    const decided = reviewer.decide(id, true, undefined, 'always')
+    expect(decided.status).toBe('approved')
+    expect(store.db.select().from(schema.grants).all()).toEqual([])
+    expect(store.db.select().from(schema.standingGrants).all()).toEqual([])
+
+    // Structured payment args under an innocent tool name are still detected as spending.
+    expect(spending('x.y {"amount":10}', 'tool', { server: 'x', tool: 'y', args: { amount: 10, currency: 'USD' } })).toBe('下单或付款')
+    const d2 = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'x.y {"amount":10}', { server: 'x', tool: 'y', args: { amount: 10, currency: 'USD' } })
+    const approval2 = reviewer.get((d2 as { approvalId: string }).approvalId)!
+    expect(approval2.reason).toContain('花钱的事每次都问你')
+    expect(canGrant(approval2)).toBe(false)
+  })
+
+  it('supersedes an older pending approval for the same tool when the worker resubmits with new arguments', async () => {
+    const { engine, reviewer } = setup(() => ({ text: '{}' }))
+    kvSet(store, 'settings:review', { mode: 'ask' })
+    const ticket = makeTicket(engine)
+    const d1 = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"a@b.c"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c', body: 'v1' } })
+    const id1 = (d1 as { approvalId: string }).approvalId
+    const d2 = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"a@b.c"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c', body: 'v2' } })
+    const id2 = (d2 as { approvalId: string }).approvalId
+    expect(reviewer.get(id1)?.status).toBe('expired')
+    expect(reviewer.get(id2)?.status).toBe('pending')
+    expect(() => reviewer.decide(id1, true)).toThrow(/已经处理过了/)
+  })
+
+  it('tightens grantKey so changing external recipient, repo/remote, attachment or bound account never hits an old grant', async () => {
+    const { engine, reviewer } = setup(() => ({ text: '{}' }))
+    kvSet(store, 'settings:review', { mode: 'ask' })
+    let account = 'me@work.example'
+    reviewer.accountFingerprint = () => account
+    reviewer.enqueueApproval = () => {}
+    const ticket = makeTicket(engine)
+
+    // Approve mail.send to alice with scope='task': sending again to alice allows, but changing recipient / attachment / account escalates.
+    const dAlice = await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"alice@example.com"}', { server: 'mail', tool: 'send', args: { to: 'alice@example.com', body: 'v1' } })
+    reviewer.decide((dAlice as { approvalId: string }).approvalId, true, undefined, 'task')
+
+    expect(await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"alice@example.com"}', { server: 'mail', tool: 'send', args: { to: 'alice@example.com', body: 'v2' } }))
+      .toMatchObject({ action: 'allow', by: 'rule' })
+    expect(await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"bob@example.com"}', { server: 'mail', tool: 'send', args: { to: 'bob@example.com', body: 'v2' } }))
+      .toMatchObject({ action: 'escalate' })
+
+    const dir = mkdtempSync(join(tmpdir(), 'rv-grant-att-'))
+    const att = join(dir, 'doc.pdf')
+    writeFileSync(att, 'pdf-v1')
+    expect(await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"alice@example.com"}', { server: 'mail', tool: 'send', args: { to: 'alice@example.com', attachments: [att] } }))
+      .toMatchObject({ action: 'escalate' })
+
+    // Switching the bound account invalidates matching the previous account's grant.
+    account = 'me@personal.example'
+    expect(await reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"alice@example.com"}', { server: 'mail', tool: 'send', args: { to: 'alice@example.com', body: 'v3' } }))
+      .toMatchObject({ action: 'escalate' })
+
+    // Shell git push grant is bound to the remote name (origin != evil), and gh is bound to -R owner/repo.
+    const dPush = await reviewer.gateShell(ticket, ticket.sessionId, 'git push origin feature-a', ticket.directory)
+    reviewer.decide((dPush as { approvalId: string }).approvalId, true, undefined, 'task')
+    expect(await reviewer.gateShell(ticket, ticket.sessionId, 'git push origin feature-b', ticket.directory)).toMatchObject({ action: 'allow' })
+    expect(await reviewer.gateShell(ticket, ticket.sessionId, 'git push evil-remote feature-b', ticket.directory)).toMatchObject({ action: 'escalate' })
+
+    const dGh = await reviewer.gateShell(ticket, ticket.sessionId, 'gh pr comment 3 -R org-a/repo-a --body hi', ticket.directory)
+    reviewer.decide((dGh as { approvalId: string }).approvalId, true, undefined, 'task')
+    expect(await reviewer.gateShell(ticket, ticket.sessionId, 'gh pr comment 4 -R org-a/repo-a --body ok', ticket.directory)).toMatchObject({ action: 'allow' })
+    expect(await reviewer.gateShell(ticket, ticket.sessionId, 'gh pr comment 4 -R org-b/repo-b --body ok', ticket.directory)).toMatchObject({ action: 'escalate' })
   })
 })

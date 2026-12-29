@@ -11,7 +11,24 @@ import type { AgentExtensions } from './agents'
 export const FEED_ICONS = ['bell', 'tag', 'weather', 'mail', 'wifi', 'plane', 'calendar', 'package', 'chart', 'news', 'home', 'heart'] as const
 export type FeedIcon = (typeof FEED_ICONS)[number]
 export type FeedItem = typeof schema.feed.$inferSelect
-export interface FeedInput { title: string; text?: string; icon?: FeedIcon; card?: FeedItem['card']; action?: FeedItem['action']; conversationId?: string | null; ticketId?: string | null }
+export interface FeedInput {
+  title: string
+  text?: string
+  icon?: FeedIcon
+  card?: FeedItem['card']
+  action?: FeedItem['action']
+  conversationId?: string | null
+  ticketId?: string | null
+  /** Stable business identifier for the same matter across updates (P2 AC-09); omit to keep the item independent. */
+  matterKey?: string | null
+  source?: string
+  scope?: string
+  checkedAt?: number
+  eventAt?: number
+  eventSeq?: number
+  qualify?: boolean
+  validUntil?: number | null
+}
 
 const DAYS = 14 * 86_400_000
 
@@ -34,6 +51,14 @@ export class Feed {
     this.store.db.insert(schema.feed).values({
       id, at: this.now(), title: input.title, text: input.text ?? '', icon: input.icon ?? 'bell', card: input.card ?? null, action: input.action ?? null,
       conversationId: input.conversationId ?? null, ticketId: input.ticketId ?? null,
+      matterKey: input.matterKey?.trim() || null,
+      source: (input.source ?? '').trim(),
+      scope: (input.scope ?? '').trim(),
+      checkedAt: input.checkedAt ?? null,
+      eventAt: input.eventAt ?? null,
+      eventSeq: Math.trunc(input.eventSeq ?? 0),
+      qualify: input.qualify !== false,
+      validUntil: input.validUntil ?? null,
     }).run()
     this.changed()
     return this.get(id)
@@ -98,8 +123,20 @@ export function feedExtension(feed: Feed): AgentExtensions {
       icon: z.enum(FEED_ICONS).optional(),
       card: CardFields.optional(),
       action: z.object({ label: z.string().max(8).describe('e.g. 去下单, 帮我升级'), say: z.string().max(200).describe('What the owner says to you in the main chat when they tap it') }).optional(),
+      matter_key: z.string().min(1).max(120).optional().describe('Stable business id for the same matter across updates (e.g. flight MU529 2026-11-28 price). Omit when there is no reliable id — separate items are never merged.'),
+      qualify: z.boolean().optional().describe('Whether the latest fact still meets the owner\'s condition. Set false when it no longer qualifies (e.g. a price rose back above budget) so the old value is not reported.'),
     }),
-    execute: async input => { const item = feed.post({ ...input, ticketId: ticketId ?? null }); return { ok: true, id: item.id } },
+    execute: async input => {
+      const at = Date.now()
+      const { matter_key, qualify, ...rest } = input
+      const item = feed.post({
+        ...rest, ticketId: ticketId ?? null,
+        ...(matter_key ? { matterKey: matter_key } : {}),
+        ...(qualify !== undefined ? { qualify } : {}),
+        source: 'feed', scope: 'global', checkedAt: at, eventAt: at,
+      })
+      return { ok: true, id: item.id }
+    },
   })
   return {
     routerPrompt: () => `## 动态

@@ -291,3 +291,43 @@ describe('Nuonuo Surface v1 (A2UI v1.0 wire schema & validator)', () => {
     ).toThrow(DomainError)
   })
 })
+
+describe('AC-11a surface recommendations', () => {
+  const base = () => ({
+    version: '1.0' as const,
+    catalogId: NUONUO_CATALOG_ID,
+    root: 'root',
+    interactive: true,
+    recommended: 'b',
+    reason: 'B 更省钱',
+    dataModel: {},
+    components: [
+      { id: 'root', component: 'Card' as const, title: '选一个', children: ['choice', 'actions'] },
+      { id: 'choice', component: 'ChoiceGroup' as const, bind: '@pick', options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] },
+      { id: 'actions', component: 'ActionBar' as const, actions: [{ id: 'ok', label: '确定', style: 'primary' as const }] },
+    ],
+  })
+
+  it('keeps a recommendation that matches a real option and preselects it without submitting', () => {
+    const s = validateSurface(base())
+    expect(s.recommended).toBe('b')
+    expect(s.reason).toBe('B 更省钱')
+    expect(s.status).toBe('pending')
+    expect(getSurfaceValue(s.dataModel, '@pick')).toBe('b')
+  })
+
+  it('strips an invalid or legacy recommendation instead of failing or guessing', () => {
+    const s = validateSurface({ ...base(), recommended: 'ghost', reason: '不存在的选项' })
+    expect(s.recommended).toBeUndefined()
+    expect(s.reason).toBeUndefined()
+    expect(getSurfaceValue(s.dataModel, '@pick')).toBe('a')
+    const legacy = validateSurface({ ...base(), recommended: undefined, reason: undefined })
+    expect(legacy.recommended).toBeUndefined()
+  })
+
+  it('accepts an ActionBar action id as a recommendation target', () => {
+    const s = validateSurface({ ...base(), recommended: 'ok', reason: '默认确认' })
+    expect(s.recommended).toBe('ok')
+    expect(s.reason).toBe('默认确认')
+  })
+})

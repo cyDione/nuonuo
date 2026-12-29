@@ -67,6 +67,8 @@ export interface TurnEndInfo { steps: number; lastText: string; stepLimit: boole
 
 export interface RuntimeOptions {
   maxWorkers?: number
+  /** P2 AC-10: a ticket under an active background pause never wakes/advances on its own (manual owner work may force). */
+  isTicketPaused?: (ticketId: string) => boolean
   /**
    * Compact a session once a step's prompt exceeds this many tokens. Unset: a share of the layer's context window where the
    * provider lists it ({@link COMPACT_SHARE}), else {@link DEFAULT_COMPACT_AT}.
@@ -102,7 +104,9 @@ export class AgentRuntime {
   private running = new Map<string, AbortController>()
   /** Consecutive failed turns per session, for the back-off before waking it again. */
   private failures = new Map<string, number>()
-  private queue: { sessionId: string; human: boolean }[] = []
+  private queue: { sessionId: string; human: boolean; force?: boolean }[] = []
+  /** Sessions currently running a forced (manual owner) turn while their ticket is paused. */
+  private forced = new Set<string>()
   private workerTurns = 0
   private stopped = false
   private idleWaiters: (() => void)[] = []
@@ -110,7 +114,7 @@ export class AgentRuntime {
   readonly options: Required<Omit<RuntimeOptions, 'compactAtTokens'>> & Pick<RuntimeOptions, 'compactAtTokens'>
 
   constructor(private store: Store, readonly hub: ModelHub, readonly bus: Bus, options: RuntimeOptions = {}) {
-    this.options = { maxWorkers: 3, keepRecent: 12, stepIdleMs: 180_000, ...options }
+    this.options = { maxWorkers: 3, keepRecent: 12, stepIdleMs: 180_000, isTicketPaused: () => false, ...options }
     this.blobs = new Blobs(store)
     this.jobs = new Jobs(store, (sessionId, result, command) => this.jobFinished(sessionId, result, command))
     this.registerResolver('blob', (ref, page) => {
@@ -140,6 +144,8 @@ export class AgentRuntime {
     const at = Date.now()
     this.store.db.insert(schema.sessions).values({ id, role, modelRole, ticketId: opts.ticketId ?? null, meta: opts.meta ?? {}, createdAt: at, updatedAt: at })
       .onConflictDoNothing().run()
+    const parent = typeof opts.meta?.parent === 'string' ? opts.meta.parent : undefined
+    if (parent && this.forced.has(parent)) this.forced.add(id)
     return id
   }
 
@@ -153,13 +159,39 @@ export class AgentRuntime {
     return this.store.sqlite.prepare(`SELECT id FROM sessions WHERE json_extract(meta, '$.parent') = ?`).all(parentId).map((r: any) => r.id as string)
   }
 
+  /** Whether this session's ticket is under an active background pause. */
+  private sessionPaused(session: SessionRecord | undefined | null): boolean {
+    return Boolean(session?.ticketId && this.options.isTicketPaused?.(session.ticketId))
+  }
+
+  isSessionPaused(sessionId: string): boolean {
+    return this.sessionPaused(this.session(sessionId))
+  }
+
+  /** Whether this session (or its subagent ancestry) is running an explicit forced owner turn while paused. */
+  isForced(sessionId: string): boolean {
+    return this.forced.has(sessionId)
+  }
+
+  private markForced(sessionId: string): void {
+    this.forced.add(sessionId)
+    for (const child of this.children(sessionId)) this.markForced(child)
+  }
+
+  private clearForced(sessionId: string): void {
+    this.forced.delete(sessionId)
+    for (const child of this.children(sessionId)) this.clearForced(child)
+  }
+
   /** Queues input for a session; it wakes after the surrounding transaction commits unless `wake` is false. */
-  push(sessionId: string, payload: unknown, opts: { human?: boolean; wake?: boolean } = {}): void {
-    this.store.db.insert(schema.sessionInbox).values({ sessionId, payload, human: Boolean(opts.human), wake: opts.wake !== false, createdAt: Date.now() }).run()
-    if (opts.wake !== false) this.store.afterCommit(() => {
+  push(sessionId: string, payload: unknown, opts: { human?: boolean; wake?: boolean; force?: boolean } = {}): void {
+    const paused = this.isSessionPaused(sessionId)
+    const wake = opts.wake !== false && (Boolean(opts.force) || !paused)
+    this.store.db.insert(schema.sessionInbox).values({ sessionId, payload, human: Boolean(opts.human), wake, createdAt: Date.now() }).run()
+    if (wake) this.store.afterCommit(() => {
       // Full duplex: a person's message must not wait behind a long foreground command.
       if (opts.human && this.running.has(sessionId)) this.jobs.promote(sessionId)
-      this.wake(sessionId, Boolean(opts.human))
+      this.wake(sessionId, Boolean(opts.human), Boolean(opts.force))
     })
   }
 
@@ -198,8 +230,9 @@ export class AgentRuntime {
     return true
   }
 
-  /** Aborts the session's current turn, if any; background jobs are stopped too. */
+  /** Aborts the session's current turn, if any; background jobs are stopped too and any forced mark is cleared. */
   cancel(sessionId: string): void {
+    this.clearForced(sessionId)
     this.running.get(sessionId)?.abort()
     this.queue = this.queue.filter(q => q.sessionId !== sessionId)
     this.jobs.stopAll(sessionId)
@@ -210,18 +243,22 @@ export class AgentRuntime {
       .where(and(eq(schema.sessionInbox.sessionId, sessionId), isNull(schema.sessionInbox.takenAt), eq(schema.sessionInbox.wake, true))).get()!.n > 0
   }
 
-  wake(sessionId: string, human = false): void {
+  wake(sessionId: string, human = false, force = false): void {
     if (this.stopped || this.running.has(sessionId) || this.queue.some(q => q.sessionId === sessionId)) return
     const session = this.session(sessionId)
     if (!session) return
     const def = this.defs.get(session.role)
     if (!def) return
+    // A paused ticket's worker is never woken by external subscriptions, background steps, job callbacks or recovery;
+    // only explicit owner manual work (force) may run.
+    if (this.sessionPaused(session) && !force) return
     if (!this.hasWakingPending(sessionId)) return
+    if (force) this.markForced(sessionId)
     if (def.pool === 'router' || this.workerTurns < this.options.maxWorkers || (human && this.workerTurns < this.options.maxWorkers + 1)) {
       void this.runTurn(session, def)
     } else {
       // A person's message goes ahead of queued launches.
-      if (human) this.queue.unshift({ sessionId, human }); else this.queue.push({ sessionId, human })
+      if (human) this.queue.unshift({ sessionId, human, force }); else this.queue.push({ sessionId, human, force })
       this.setState(session, 'queued')
     }
   }
@@ -250,10 +287,11 @@ export class AgentRuntime {
       for (const row of interrupted) {
         this.store.db.update(schema.sessions).set({ state: 'idle' }).where(eq(schema.sessions.id, row.id)).run()
         const session = this.session(row.id)!
+        if (this.sessionPaused(session)) continue
         this.push(row.id, note(session))
       }
       for (const job of killed) {
-        if (!shouldWake(job.sessionId)) continue
+        if (!shouldWake(job.sessionId) || this.isSessionPaused(job.sessionId)) continue
         this.push(job.sessionId, { type: 'job', jobId: job.id, command: job.command, status: 'killed', output: '服务重启时被终止' }, { wake: true })
       }
     })
@@ -330,6 +368,8 @@ export class AgentRuntime {
       const maxSteps = def.maxSteps ?? 100
       for (;;) {
         if (controller.signal.aborted) break
+        // Background steps stop for a paused ticket; only an explicit forced owner turn may continue.
+        if (this.sessionPaused(session) && !this.forced.has(session.id)) break
         const items = this.pending(session.id)
         if (items.length) {
           const picked = def.selectBatch ? def.selectBatch(items, session) : items
@@ -391,6 +431,7 @@ export class AgentRuntime {
       }
     } finally {
       this.running.delete(session.id)
+      this.clearForced(session.id)
       if (def.pool === 'worker') this.workerTurns--
       this.next()
       // Input that arrived after the last check (e.g. while onTurnEnd ran) starts a new turn. After a failed turn it
@@ -565,8 +606,15 @@ export class AgentRuntime {
       if (!free) return
       this.queue.shift()
       const session = this.session(head.sessionId)
+      if (session && this.sessionPaused(session) && !head.force) {
+        this.setState(session, 'idle')
+        continue
+      }
       const def = session && this.defs.get(session.role)
-      if (session && def) void this.runTurn(session, def)
+      if (session && def) {
+        if (head.force) this.markForced(session.id)
+        void this.runTurn(session, def)
+      }
     }
   }
 

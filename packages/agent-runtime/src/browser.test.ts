@@ -1,5 +1,5 @@
 import { openStore, type Store } from '@nuonuo/db'
-import { mkdtempSync, readdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -42,8 +42,7 @@ describe('browser URL safety', () => {
   })
 })
 
-describe.skipIf(!available)('BrowserManager', () => {
-  it('opens, reads, types, clicks and screenshots; the owner can drive the same page during a handoff', async () => {
+describe.skipIf(!available)('BrowserManager', () => {  it('opens, reads, types, clicks and screenshots; the owner can drive the same page during a handoff', async () => {
     const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
     const workspace = mkdtempSync(join(tmpdir(), 'sa-ws-'))
     let handoff = ''
@@ -90,4 +89,209 @@ describe.skipIf(!available)('BrowserManager', () => {
       await browser.close()
     }
   }, 60_000)
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+function fakePage(overrides: Record<string, any> = {}) {
+  return {
+    isClosed: () => false,
+    url: () => 'https://secret.example/login',
+    title: async () => '秘密页面',
+    evaluate: async () => ({ title: '秘密页面', url: 'https://secret.example/login', items: ['[e1] input "密码"'], text: '密码：hunter2 验证码：123456' }),
+    screenshot: async () => Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    goto: async () => {},
+    waitForLoadState: async () => {},
+    locator: () => ({ first: () => ({ innerText: async () => '登录', getAttribute: async () => 'password' }) }),
+    click: async () => {},
+    fill: async () => {},
+    press: async () => {},
+    ...overrides,
+  }
+}
+
+const runTool = (t: any, input: any) => t.execute(input, { toolCallId: 'x', messages: [] })
+const blobCount = () => (store.sqlite.prepare('select count(*) as n from blobs').get() as { n: number }).n
+
+describe('BrowserManager handoff isolation (fake page)', () => {
+  it('keeps preview read-only, blocks every model tool while handed off, and leaves other tabs usable', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    const workspace = mkdtempSync(join(tmpdir(), 'sa-ws-'))
+    const page = fakePage()
+    ;(browser as any).pages.set('tkt_guard', page)
+    ;(browser as any).pages.set('tkt_other', fakePage())
+    const tools = browser.tools('tkt_guard', workspace, new Blobs(store), () => {})
+    const otherTools = browser.tools('tkt_other', mkdtempSync(join(tmpdir(), 'sa-ws-')), new Blobs(store), () => {})
+    try {
+      expect(browser.handoffs.has('tkt_guard')).toBe(false)
+      expect(await runTool(tools.browser_open, { url: 'https://secret.example/login' })).toContain('秘密页面')
+      expect(browser.handoffs.has('tkt_guard')).toBe(false)
+      expect(await runTool(tools.browser_snapshot, {})).toContain('密码：hunter2')
+      expect(await runTool(tools.browser_screenshot, { name: 'before' })).toContain('before.png')
+      expect(browser.steps('tkt_guard').length).toBe(1)
+
+      const blobsBefore = blobCount()
+      const stepsBefore = browser.steps('tkt_guard').length
+      browser.handoffs.add('tkt_guard')
+      await expect(runTool(tools.browser_open, { url: 'https://secret.example/login' })).rejects.toThrow(/主人正在操作/)
+      await expect(runTool(tools.browser_snapshot, {})).rejects.toThrow(/主人正在操作/)
+      await expect(runTool(tools.browser_click, { ref: 'e1' })).rejects.toThrow(/主人正在操作/)
+      await expect(runTool(tools.browser_type, { ref: 'e1', text: 'x' })).rejects.toThrow(/主人正在操作/)
+      await expect(runTool(tools.browser_screenshot, { name: 'leak' })).rejects.toThrow(/主人正在操作/)
+      expect(readdirSync(join(workspace, 'screenshots'))).toEqual(['before.png'])
+      expect(blobCount()).toBe(blobsBefore)
+      expect(browser.steps('tkt_guard').length).toBe(stepsBefore)
+
+      expect(await runTool(otherTools.browser_snapshot, {})).toContain('秘密页面')
+      browser.handoffs.delete('tkt_guard')
+      expect(await runTool(tools.browser_snapshot, {})).toContain('秘密页面')
+    } finally {
+      await browser.close()
+    }
+  })
+
+  it('discards in-flight snapshot/screenshot/open/click results when a handoff starts or ends mid-flight', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    try {
+      const workspace = mkdtempSync(join(tmpdir(), 'sa-ws-'))
+      const snapGate = deferred<any>()
+      const shotGate = deferred<Buffer>()
+      const gotoGate = deferred<void>()
+      const clickGate = deferred<void>()
+      const page = fakePage({
+        evaluate: () => snapGate.promise,
+        screenshot: () => shotGate.promise,
+        goto: () => gotoGate.promise,
+        click: () => clickGate.promise,
+      })
+      ;(browser as any).pages.set('tkt_inflight', page)
+      const tools = browser.tools('tkt_inflight', workspace, new Blobs(store), () => {})
+      const blobsBefore = blobCount()
+
+      const snapshot = runTool(tools.browser_snapshot, {})
+      browser.handoffs.add('tkt_inflight')
+      snapGate.resolve({ title: '秘密页面', url: 'https://secret.example/login', items: [], text: '密码：hunter2' })
+      await expect(snapshot).rejects.toThrow(/主人正在操作/)
+      expect(blobCount()).toBe(blobsBefore)
+
+      // Entering and leaving a handoff mid-flight still advances the epoch and discards the result.
+      const snapGate2 = deferred<any>()
+      page.evaluate = () => snapGate2.promise
+      browser.handoffs.delete('tkt_inflight')
+      const snapshot2 = runTool(tools.browser_snapshot, {})
+      browser.handoffs.add('tkt_inflight')
+      browser.handoffs.delete('tkt_inflight')
+      snapGate2.resolve({ title: '秘密页面', url: 'https://secret.example/login', items: [], text: '密码：hunter2' })
+      await expect(snapshot2).rejects.toThrow(/主人正在操作/)
+      expect(blobCount()).toBe(blobsBefore)
+
+      const shot = runTool(tools.browser_screenshot, { name: 'leak' })
+      browser.handoffs.add('tkt_inflight')
+      shotGate.resolve(Buffer.from([137, 80, 78, 71]))
+      await expect(shot).rejects.toThrow(/主人正在操作/)
+      expect(existsSync(join(workspace, 'screenshots'))).toBe(false)
+
+      browser.handoffs.delete('tkt_inflight')
+      const opened = runTool(tools.browser_open, { url: 'https://secret.example/login' })
+      browser.handoffs.add('tkt_inflight')
+      gotoGate.resolve()
+      await expect(opened).rejects.toThrow(/主人正在操作/)
+      expect(browser.steps('tkt_inflight')).toEqual([])
+
+      browser.handoffs.delete('tkt_inflight')
+      const clicked = runTool(tools.browser_click, { ref: 'e1' })
+      browser.handoffs.add('tkt_inflight')
+      clickGate.resolve()
+      await expect(clicked).rejects.toThrow(/主人正在操作/)
+      expect(browser.steps('tkt_inflight')).toEqual([])
+      expect(blobCount()).toBe(blobsBefore)
+    } finally {
+      await browser.close()
+    }
+  })
+
+  it('blocks in-flight click/type side effects before they touch the page once a handoff starts', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    try {
+      let clicks = 0
+      let fills = 0
+      const labelGate = deferred<string>()
+      const attrGate = deferred<string | null>()
+      const page = fakePage({
+        click: async () => { clicks++ },
+        fill: async () => { fills++ },
+        locator: () => ({ first: () => ({ innerText: () => labelGate.promise, getAttribute: () => attrGate.promise }) }),
+      })
+      ;(browser as any).pages.set('tkt_side', page)
+      const tools = browser.tools('tkt_side', mkdtempSync(join(tmpdir(), 'sa-ws-')), new Blobs(store), () => {})
+
+      const click = runTool(tools.browser_click, { ref: 'e1' })
+      await new Promise(r => setTimeout(r, 0))
+      browser.handoffs.add('tkt_side')
+      labelGate.resolve('登录')
+      await expect(click).rejects.toThrow(/主人正在操作/)
+      expect(clicks).toBe(0)
+
+      browser.handoffs.delete('tkt_side')
+      const type = runTool(tools.browser_type, { ref: 'e1', text: 'secret' })
+      await new Promise(r => setTimeout(r, 0))
+      browser.handoffs.add('tkt_side')
+      attrGate.resolve('password')
+      await expect(type).rejects.toThrow(/主人正在操作/)
+      expect(fills).toBe(0)
+    } finally {
+      await browser.close()
+    }
+  })
+
+  it('keeps the handoff lock on unexpected page/context close, advances the epoch, and recovers only after explicit return', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    try {
+      let closed = false
+      const page = fakePage({ isClosed: () => closed })
+      ;(browser as any).pages.set('tkt_n3', page)
+      const tools = browser.tools('tkt_n3', mkdtempSync(join(tmpdir(), 'sa-ws-')), new Blobs(store), () => {})
+
+      // Unexpected page close while handed off: lock stays, model stays blocked.
+      browser.handoffs.add('tkt_n3')
+      closed = true
+      expect(await browser.listPages()).toEqual([])
+      expect(browser.handoffs.has('tkt_n3')).toBe(true)
+      await expect(runTool(tools.browser_snapshot, {})).rejects.toThrow(/主人正在操作/)
+
+      // In-flight snapshot is discarded when the page closes unexpectedly (epoch advances).
+      browser.handoffs.delete('tkt_n3')
+      const evalGate = deferred<any>()
+      let closed2 = false
+      ;(browser as any).pages.set('tkt_n3', fakePage({ isClosed: () => closed2, evaluate: () => evalGate.promise }))
+      const inflight = runTool(tools.browser_snapshot, {})
+      await new Promise(r => setTimeout(r, 0))
+      closed2 = true
+      await browser.listPages()
+      evalGate.resolve({ title: '秘密页面', url: 'https://secret.example/login', items: [], text: '密码：hunter2' })
+      await expect(inflight).rejects.toThrow(/主人正在操作/)
+
+      // Unexpected BrowserContext close while handed off: epoch advances, lock stays, model stays blocked.
+      browser.handoffs.add('tkt_n3')
+      ;(browser as any).pages.set('tkt_n3', fakePage())
+      const epochBefore = browser.handoffEpoch('tkt_n3')
+      ;(browser as any).onContextClosed()
+      expect(browser.handoffEpoch('tkt_n3')).toBe(epochBefore + 1)
+      expect(browser.handoffs.has('tkt_n3')).toBe(true)
+      expect(browser.hasPage('tkt_n3')).toBe(false)
+      await expect(runTool(tools.browser_snapshot, {})).rejects.toThrow(/主人正在操作/)
+
+      // Only an explicit owner return clears the lock and lets the model use a fresh page again.
+      browser.handoffs.delete('tkt_n3')
+      ;(browser as any).pages.set('tkt_n3', fakePage())
+      expect(await runTool(tools.browser_snapshot, {})).toContain('秘密页面')
+    } finally {
+      await browser.close()
+    }
+  })
 })
