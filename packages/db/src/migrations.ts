@@ -414,4 +414,112 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE memories ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]';
   UPDATE memories SET pending_reason = 'unknown' WHERE status = 'pending' AND pending_reason IS NULL;
   `,
+  /* 16: Gmail follow-up agreements (owner-requested due checks with versioned delivery) */ `
+  CREATE TABLE followups (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL,
+    origin_trigger_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'gmail',
+    account_email TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    anchor_message_id TEXT NOT NULL,
+    anchor_sent_at INTEGER NOT NULL,
+    target_email TEXT NOT NULL,
+    target_label TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    thread_url TEXT,
+    due_at INTEGER NOT NULL,
+    timezone TEXT NOT NULL,
+    quiet_anomaly INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    outcome_reason TEXT,
+    detail TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    claimed_at INTEGER,
+    last_verified_at INTEGER,
+    result_message_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX followups_origin_trigger ON followups(origin_trigger_id);
+  CREATE UNIQUE INDEX followups_idempotency ON followups(idempotency_key);
+  CREATE INDEX followups_ticket ON followups(ticket_id);
+  CREATE UNIQUE INDEX followups_ticket_active ON followups(ticket_id)
+    WHERE status IN ('waiting','checking','needs_decision','unverifiable','draft_delivered');
+  CREATE UNIQUE INDEX followups_target_active ON followups(account_email, anchor_message_id, target_email)
+    WHERE status IN ('waiting','checking','needs_decision','unverifiable','draft_delivered');
+  CREATE INDEX followups_thread ON followups(account_email, thread_id);
+  CREATE INDEX followups_status_due ON followups(status, due_at);
+  `,
+  /* 17: follow-up resend anchors + active-only idempotency (terminal rows no longer block a new delegation) */ `
+  ALTER TABLE followups ADD COLUMN resent_anchor_message_id TEXT;
+  ALTER TABLE followups ADD COLUMN resent_anchor_sent_at INTEGER;
+  DROP INDEX IF EXISTS followups_origin_trigger;
+  DROP INDEX IF EXISTS followups_idempotency;
+  CREATE UNIQUE INDEX followups_origin_trigger ON followups(origin_trigger_id)
+    WHERE status IN ('waiting','checking','needs_decision','unverifiable','draft_delivered');
+  CREATE UNIQUE INDEX followups_idempotency ON followups(idempotency_key)
+    WHERE status IN ('waiting','checking','needs_decision','unverifiable','draft_delivered');
+  CREATE INDEX followups_origin_trigger_query ON followups(origin_trigger_id);
+  CREATE INDEX followups_idempotency_query ON followups(idempotency_key);
+  `,
+  /* 18: P2 matter digest references (AC-09) + persisted mute/pause scopes (AC-10) */ `
+  ALTER TABLE feed ADD COLUMN matter_key TEXT;
+  ALTER TABLE feed ADD COLUMN source TEXT NOT NULL DEFAULT '';
+  ALTER TABLE feed ADD COLUMN scope TEXT NOT NULL DEFAULT '';
+  ALTER TABLE feed ADD COLUMN checked_at INTEGER;
+  ALTER TABLE feed ADD COLUMN event_at INTEGER;
+  ALTER TABLE feed ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE feed ADD COLUMN qualify INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE feed ADD COLUMN valid_until INTEGER;
+  CREATE TABLE matters (
+    id TEXT PRIMARY KEY,
+    matter_key TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    feed_id TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    card TEXT,
+    kind TEXT NOT NULL DEFAULT 'feed',
+    checked_at INTEGER NOT NULL,
+    event_at INTEGER NOT NULL,
+    event_seq INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'valid',
+    qualifies INTEGER NOT NULL DEFAULT 1,
+    valid_until INTEGER,
+    version INTEGER NOT NULL DEFAULT 1,
+    notified_version INTEGER NOT NULL DEFAULT 0,
+    delivered_at INTEGER,
+    delivered_channel TEXT,
+    read_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX matters_identity ON matters(matter_key, source, scope);
+  CREATE INDEX matters_pending ON matters(status, notified_version);
+  CREATE TABLE background_pauses (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    reason TEXT,
+    paused_at INTEGER NOT NULL,
+    paused_by TEXT NOT NULL DEFAULT 'owner',
+    resumed_at INTEGER,
+    active INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX background_pauses_active ON background_pauses(scope_key) WHERE active = 1;
+  CREATE INDEX background_pauses_kind ON background_pauses(active, kind);
+  `,
+  /* 19: AC-11a vacation follow-up recommendation (deterministic, null unless an explicit return date was parsed) */ `
+  ALTER TABLE followups ADD COLUMN recommended_due_at INTEGER;
+  ALTER TABLE followups ADD COLUMN recommended_reason TEXT;
+  `,
 ]

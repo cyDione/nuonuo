@@ -1,6 +1,6 @@
 /** Drizzle table definitions. The SQL in migrations.ts is the source of truth for the on-disk shape; keep both in sync. */
 import { sql } from 'drizzle-orm'
-import { integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 
 const now = sql`(unixepoch('subsec') * 1000)`
 
@@ -369,7 +369,78 @@ export const feed = sqliteTable('feed', {
   /** 收藏: kept past the two weeks. */
   saved: integer('saved', { mode: 'boolean' }).notNull().default(false),
   dismissed: integer('dismissed', { mode: 'boolean' }).notNull().default(false),
+  /** Stable business identifier for the same matter across updates (P2 AC-09); null keeps each item independent. */
+  matterKey: text('matter_key'),
+  /** Where the change came from (e.g. `feed`, `travel`). */
+  source: text('source').notNull().default(''),
+  /** Visibility scope of the matter (e.g. `global`). */
+  scope: text('scope').notNull().default(''),
+  /** When the fact was verified, distinct from when the event arrived. */
+  checkedAt: integer('checked_at'),
+  /** Monotonic event ordering for out-of-order protection (event_at, event_seq). */
+  eventAt: integer('event_at'),
+  eventSeq: integer('event_seq').notNull().default(0),
+  /** Whether the latest fact still meets the owner's condition (a price back above budget is false). */
+  qualify: integer('qualify', { mode: 'boolean' }).notNull().default(true),
+  /** After this instant the fact is stale and must not be reported as current. */
+  validUntil: integer('valid_until'),
 })
+
+/**
+ * Pending digest reference for one ordinary matter (P2 AC-09): the latest valid fact, its verified time, ordering,
+ * version and delivery watermark. Never stores mail bodies or credentials.
+ */
+export const matters = sqliteTable('matters', {
+  id: text('id').primaryKey(),
+  matterKey: text('matter_key').notNull(),
+  source: text('source').notNull().default(''),
+  scope: text('scope').notNull().default(''),
+  feedId: text('feed_id'),
+  title: text('title').notNull().default(''),
+  text: text('text').notNull().default(''),
+  card: json<{ label?: string; value: number; was?: number; unit?: string; note?: string; series?: number[] } | null>('card'),
+  kind: text('kind').notNull().default('feed'),
+  checkedAt: integer('checked_at').notNull(),
+  eventAt: integer('event_at').notNull(),
+  eventSeq: integer('event_seq').notNull().default(0),
+  /** valid | resolved | expired | unknown */
+  status: text('status').notNull().default('valid'),
+  qualifies: integer('qualifies', { mode: 'boolean' }).notNull().default(true),
+  validUntil: integer('valid_until'),
+  version: integer('version').notNull().default(1),
+  notifiedVersion: integer('notified_version').notNull().default(0),
+  deliveredAt: integer('delivered_at'),
+  deliveredChannel: text('delivered_channel'),
+  readAt: integer('read_at'),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, t => [
+  uniqueIndex('matters_identity').on(t.matterKey, t.source, t.scope),
+  index('matters_pending').on(t.status, t.notifiedVersion),
+])
+
+/**
+ * P2 background pause scopes (AC-10): a server-persisted, versioned pause over a source, one agreement, one routine,
+ * proactive screening or one task. Active rows are unique per scope_key; history is kept for audit/restart.
+ */
+export const backgroundPauses = sqliteTable('background_pauses', {
+  id: text('id').primaryKey(),
+  /** source | followup | routine | proactive | task */
+  kind: text('kind').notNull(),
+  targetId: text('target_id').notNull(),
+  scopeKey: text('scope_key').notNull(),
+  reason: text('reason'),
+  pausedAt: integer('paused_at').notNull(),
+  pausedBy: text('paused_by').notNull().default('owner'),
+  resumedAt: integer('resumed_at'),
+  active: integer('active', { mode: 'boolean' }).notNull().default(true),
+  version: integer('version').notNull(),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, t => [
+  uniqueIndex('background_pauses_active').on(t.scopeKey).where(sql`active = 1`),
+  index('background_pauses_kind').on(t.active, t.kind),
+])
 
 /** Authenticated client devices (desktop, web, phone, watch, speaker, CLI, third-party apps). */
 export const authDevices = sqliteTable('auth_devices', {
@@ -425,3 +496,56 @@ export const authAudit = sqliteTable('auth_audit', {
   ip: text('ip'),
   detail: text('detail'),
 })
+
+/**
+ * A Gmail follow-up agreement: one owner-requested read-only check of a sent thread at `due_at`.
+ * Version is the optimistic-concurrency/fencing token; active rows are unique per ticket and per (account, anchor message, target).
+ */
+export const followups = sqliteTable('followups', {
+  id: text('id').primaryKey(),
+  ticketId: text('ticket_id').notNull().references(() => tickets.id, { onDelete: 'cascade' }),
+  conversationId: text('conversation_id').notNull(),
+  originTriggerId: text('origin_trigger_id').notNull(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  source: text('source').notNull().default('gmail'),
+  accountEmail: text('account_email').notNull(),
+  threadId: text('thread_id').notNull(),
+  anchorMessageId: text('anchor_message_id').notNull(),
+  anchorSentAt: integer('anchor_sent_at').notNull(),
+  targetEmail: text('target_email').notNull(),
+  targetLabel: text('target_label').notNull().default(''),
+  subject: text('subject').notNull().default(''),
+  threadUrl: text('thread_url'),
+  dueAt: integer('due_at').notNull(),
+  timezone: text('timezone').notNull(),
+  quietAnomaly: integer('quiet_anomaly', { mode: 'boolean' }).notNull().default(false),
+  status: text('status', { enum: ['waiting', 'checking', 'draft_delivered', 'replied_silent', 'replied_expired', 'needs_decision', 'unverifiable', 'cancelled', 'handled'] }).notNull().default('waiting'),
+  outcomeReason: text('outcome_reason'),
+  detail: text('detail'),
+  version: integer('version').notNull().default(1),
+  attempts: integer('attempts').notNull().default(0),
+  claimedAt: integer('claimed_at'),
+  lastVerifiedAt: integer('last_verified_at'),
+  resultMessageId: text('result_message_id'),
+  resentAnchorMessageId: text('resent_anchor_message_id'),
+  resentAnchorSentAt: integer('resent_anchor_sent_at'),
+  /** AC-11a: deterministic vacation recommendation when an explicit return date was parsed. */
+  recommendedDueAt: integer('recommended_due_at'),
+  recommendedReason: text('recommended_reason'),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, t => [
+  uniqueIndex('followups_origin_trigger').on(t.originTriggerId)
+    .where(sql`status IN ('waiting','checking','needs_decision','unverifiable','draft_delivered')`),
+  uniqueIndex('followups_idempotency').on(t.idempotencyKey)
+    .where(sql`status IN ('waiting','checking','needs_decision','unverifiable','draft_delivered')`),
+  index('followups_origin_trigger_query').on(t.originTriggerId),
+  index('followups_idempotency_query').on(t.idempotencyKey),
+  index('followups_ticket').on(t.ticketId),
+  uniqueIndex('followups_ticket_active').on(t.ticketId)
+    .where(sql`status IN ('waiting','checking','needs_decision','unverifiable','draft_delivered')`),
+  uniqueIndex('followups_target_active').on(t.accountEmail, t.anchorMessageId, t.targetEmail)
+    .where(sql`status IN ('waiting','checking','needs_decision','unverifiable','draft_delivered')`),
+  index('followups_thread').on(t.accountEmail, t.threadId),
+  index('followups_status_due').on(t.status, t.dueAt),
+])
