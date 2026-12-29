@@ -8,13 +8,13 @@
 2. **凭据读取/导出拦截（`credentialAccess(command)`）** → 无条件 `block`（覆盖 SSH 私钥、`.git-credentials`、`.netrc`、`gh auth token`、`hosts.yml`、AWS/GCP/Azure/kube/docker/npmrc/pypirc、macOS `security` / Linux `secret-tool` / `gpg --export`、`/etc/shadow`、`.nuonuo/secrets|token`）。
 3. **只读来源保护（`sources.github === 'read'`）** → `block`。
 4. **永不访问目录（`access.shellTouchesNever` + `LOCKED_NEVER`）** → `block`（`~/.ssh`、`~/.gnupg`、`~/Library/Keychains`、`~/.aws`、`~/.config/gcloud`、`~/.kube`、`~/.docker` 及用户自定义 `never`）。
-5. **花钱与支付行为（`spending(action, 'shell' | 'tool')`）** → 无条件 `escalate` 给主人审批（覆盖 Stripe/PayPal/Alipay/WeChat Pay API 及支付/下单类工具），且 **`canGrant` 永不允许授权豁免**（破坏性操作同理）。
+5. **花钱与支付行为（`spending(action, 'shell' | 'tool', input?)`）** → 无条件 `escalate` 给主人审批（同时覆盖 `SPEND_SHELL` 付款接口域名、`SPEND_TOOL` 工具名及 `structuredSpend(input)` 递归结构化金额/支付意图字段），且 **`canGrant` 永不允许授权豁免，`Reviewer.decide()` 代码层强制降为 `scope = 'once'` 逐次确认**（破坏性操作同理）。
 6. **越界写盘升级**：非沙箱且非远端执行时，`access.shellWritesOutside` 命中工作区外写入自动升为 `risk: 'external'`。
 7. **静默主动任务永不打扰主人**：`mandate.strength === 'proactive'` 的任务命中升级时，由 `escalateAction` 直接转为 `block`，绝不弹窗审批。
 
 **审核执行与 `ToolGate`**：
 - `Reviewer` 支持 TypeSafe Jev 决策模型（置信度阈值 `DECISION_CONFIDENCE = 0.75`，不可达时回退 `router` LLM，但绝不绕过 `budget` 错误）与 LLM `generateStructured`。
-- 审批是持久化且严格最多执行一次（At-Most-Once）的：`Reviewer.decide(id, true)` 在同一 `store.atomic()` 事务内将状态置为 `'approved'` 并入队 `Effects('approval.execute')`；`executeApproved(id)` 先用 `'approved' -> 'executing'` 原子 CAS 抢锁，通过 `wrapShell` 强制走同一 Docker 沙箱与超时配置（`jobs.run(..., { promotable: false })` 等待完整退出），并将所有业务错误捕获为工具消息写入 `'executed'`（严禁抛错触发 `Effects` 退避二次重跑）；`describe()` 异步补齐结构化 `ApprovalCard`。
+- 审批是持久化且严格最多执行一次（At-Most-Once）的：`escalateAction` 入库时同步写入确定性实参摘要 `_details`（`extractApprovalDetails`）与绑定指纹 `_binding`（`computeBinding`）；`Reviewer.decide(id, true)` 先核验 `verifyApproval`、在同一 `store.atomic()` 事务内将状态置为 `'approved'` 并入队 `Effects('approval.execute')`；`executeApproved(id)` 先用 `'approved' -> 'executing'` 原子 CAS 抢锁，再次调用 `verifyApproval` 复验任务/权限/目标账号/实参与本地附件 `sha256` 无篡改后，通过 `wrapShell` 强制走同一 Docker 沙箱与超时配置（`jobs.run(..., { promotable: false })` 等待完整退出），并将所有业务错误捕获为工具消息写入 `'executed'`（严禁抛错触发 `Effects` 退避二次重跑）；`describe()` 异步补齐结构化 `ApprovalCard`（仅作标题润色，永不替代 `_details` 真实参数）。
 - `ToolGate`（`gate.ts`）对 `off` 应用隐藏全部工具、对 `read` 应用/来源隐藏写工具；**第三方插件写工具（`thirdParty: true`）强制每次询问主人**（未启用 Reviewer 时直接拒绝）。`source:*` 与 `plugin:*` 执行器在启动期通过 `gatedToolsExtension(..., gate, engine, runtime)` 注册 `DynamicApprovalExecutor`，按批准记录自身的 `{ ticketId, sessionId, cwd }` 动态解析原始工具，严禁在 `ToolGate.wrap()` 内写全局无 `ticketId` 闭包。
 
 ## Scenario: At-Most-Once Sandboxed Approval Execution & Crash Recovery
@@ -65,6 +65,76 @@ const claimed = this.store.sqlite.prepare("UPDATE approvals SET status = 'execut
 if (claimed === 0) return
 const wrapped = this.wrapShell ? this.wrapShell(ticket, command, ctx.cwd) : { command, timeoutMs }
 const jobRes = await this.runtime.jobs.run({ sessionId, command: wrapped.command, cwd: ctx.cwd, env, foregroundMs, timeoutMs: wrapped.timeoutMs, promotable: false })
+```
+
+## Scenario: Deterministic Approval Facts, Dual Binding Re-Verification & Single-Use Payment Guard
+
+### 1. Scope / Trigger
+- Trigger: 修改 `packages/core/src/review.ts`、`packages/core/src/gate.ts`、`apps/daemon/src/channel-approvals.ts`、`apps/daemon/src/app.ts`（`/v1/approvals*`），或新增携带外部目标、金额或本地文件附件的 `shell` / `computer` / `mcp` / `source:*` / `plugin:*` / `localapp` / `calendar` 写工具审批链路时触发。
+
+### 2. Signatures
+- `extractApprovalDetails(tool: string, input: Record<string, unknown>, display: string): ApprovalDetails`
+- `collectApprovalAttachments(input: Record<string, unknown>): ApprovalAttachmentFact[]`（元素为 `{ path: string; name: string; exists: boolean; size: number | null; sha256: string | null }`）
+- `canonicalArgs(value: unknown): string`
+- `Reviewer.accountFingerprint?: () => string`
+- `Reviewer.computeBinding(ticketId: string, tool: string, input: Record<string, unknown>): ApprovalBinding`（含 `{ hash, ticketId, tool, permissionsHash, accountHash, argsHash, attachments }`）
+- `Reviewer.verifyApproval(approval: Pick<Approval, 'ticketId' | 'tool' | 'input'>): { ok: true } | { ok: false; reason: string }`
+- `grantKey(tool: string, display: string, input?: Record<string, unknown>): string`（由 `Reviewer` 内部 `grantKeyFor` 进一步拼入 `:acct=<sha256(accountState).slice(0, 12)>`）
+- `spending(action: string, kind: 'shell' | 'tool', input?: Record<string, unknown>): string | undefined` & `canGrant(approval: { risk: string; tool: string; input: Record<string, unknown> }): boolean`
+- `approvalNeedsClient(approval: { tool: string; input: Record<string, unknown> }): boolean`（`apps/daemon/src/channel-approvals.ts`）
+
+### 3. Contracts
+- **确定性实参提取与同工单旧单作废（已实现）**：
+  - `escalateAction` 通过 `stampInput` 从执行器将实际消费的 `input` 确定性生成 `_details`（`object`、`action`、`content`、`attachments`、`amount`、`rows`、`truncated`，经 `maskSensitiveText` 对 12–19 位卡号保留末 4 位、常见 API Token 掩码为 `••••`，正文超 2,000 字符置 `truncated: true`）与 `_binding`；模型 `describe()` 产出的 `card` 仅用于可读标题展示，绝不覆盖 `_details`。
+  - 同一 `ticketId + tool` 重提新参数时，在同一 `store.atomic()` 事务内将该工单旧 `pending` 审批置为 `'expired'` 并广播 `approval.updated`。
+  - Daemon `approvalView` 对外剥离 `input._binding` 与 `input._details`，在顶层返回 `details` 与 `standing: canGrant(a)`。
+- **双重绑定二次核验（已实现）**：
+  - `computeBinding` 对 `ticketId`、`tool`、`permissionsHash`（`review` + `access` 当前设置）、`accountHash`（`accountFingerprint()` 返回的 `source:*` 绑定账号与配置快照）、`argsHash`（`canonicalArgs(input)` 排序键并忽略 `card`/`_details`/`_binding`）及 `attachments`（磁盘文件实测 `exists`/`size`/`sha256`）计算总 `sha256`。
+  - 在 **`Reviewer.decide(id, true)` 落库入队前** 与 **`Reviewer.executeApproved(id)` 抢占 `'executing'` CAS 锁后、调起执行器前** 双重执行 `verifyApproval()`。
+- **外部目标/账号粒度授权与花钱强制单次（已实现）**：
+  - `grantKey` 提取 `shell`/`computer` 的可执行程序、外部主机、`git push` remote、`gh --repo`，以及结构化工具的目标键（收件人、账号、渠道、仓库、日历、数据库、URL origin）与附件 `path:sha256`，并经 `grantKeyFor` 绑定当前账号指纹摘要，修改外部目标或切换账号绝不命中旧 `grant`。
+  - `spending()` 同时覆盖命令支付域名、工具名及 `structuredSpend(input)`（深度 ≤5 扫描正数金额字段 `amount`/`price`/`total`/`fee` 等与支付意图词）；一旦命中，`canGrant()` 恒为 `false` 且 `decide()` 强制 `effectiveScope = 'once'`，绝不写入 `grants` 或 `standingGrants`（非 `admin` 设备传入 `scope: 'always'` 亦在 `/v1/approvals/:id` 强制降为 `'once'`）。
+- **低能力聊天渠道拦截与授权通道物理隔离（已实现）**：
+  - `ChannelApprovals` 通过 `approvalNeedsClient()` 判定：凡缺失 `_details`、含任何 `attachments`、`truncated === true`、`content` 或 `command` 超过 500 字符、或 `tool` 非 `shell`/`computer` 的结构化写操作，一律仅向聊天渠道发送回客户端核对引导（`guided: true`，无一键同意状态），并在 `ChannelApprovals.answer()` 中硬拒绝渠道回调；普通对话回复「好/同意」及决策推荐项提交均不调用 `Reviewer.decide()`。
+- **将来扩展约定（`OBS-R1-2` · 相对路径附件 `cwd` 显式透传）**：
+  - `collectApprovalAttachments(input)` 仅在 `typeof input.cwd === 'string' && input.cwd` 时以 `input.cwd` 为基准目录解析相对路径本地附件（当前 `shell` 与 `computer` 已显式携带 `cwd`）。
+  - **将来扩展约定**：未来任何以工单工作目录解析相对路径本地附件的 `plugin:*` / `source:*` / `mcp` 写工具（及其审批包装入口如 `ToolGate.wrap`、`mcpExtension`），**必须在构造 `ToolCall.input` 时显式提供 `cwd: ticket.directory`**，确保审批入库采样、`verifyApproval` 二次重验与最终执行器读取的是同一基准目录下的同一文件。
+
+### 4. Validation & Error Matrix
+- `decide(id, true)` 时 `_binding` 缺失，或权限/来源设置、绑定账号、规范化实参、本地附件 `exists/size/sha256` 任一发生变化 → 原子置为 `'expired'`、写 `auditLog(decision: 'expired')`、发 `approval.updated`，抛出 `DomainError('conflict')` → HTTP `409`。
+- `executeApproved(id)` 抢占 `'executing'` 后发现 `ticket.ended` 或 `verifyApproval` 失败（含批准后执行前本地附件被篡改或删除） → 立即停止执行，原子置为 `'expired'` 并写 `auditLog`，零外部写入副作用。
+- 花钱或 `destructive` 审批传入 `scope: 'task' | 'always'` → `effectiveScope` 强制归为 `'once'` 且 `canGrant === false`，零长期/任务级授权落库。
+- `approvalNeedsClient(approval) === true` 时经聊天渠道回调 `ChannelApprovals.answer()` → 抛出错误拦截，不触发 `Reviewer.decide()`。
+
+### 5. Good/Base/Bad Cases
+- Good: 外发命令携带本地附件，批准后 Worker 在后台改写了该附件字节，`executeApproved` 在调用执行器前检出 `sha256` 不一致，立即将审批置为 `'expired'` 并阻止发送。
+- Base: 结构化 MCP 工具参数含 `{ order_amount: "88.00", currency: "CNY" }`，`extractApprovalDetails` 提取 `金额: ¥88`，且即便请求传 `scope: 'always'` 也仅执行当次，不生成 `standingGrants`。
+- Bad: 仅把模型生成的 `ApprovalCard` 展示给主人而隐藏 `_details` 真实参数；或在新增按 `ticket.directory` 解析相对附件路径的 `plugin:*` / `source:*` / `mcp` 写工具时漏传 `input.cwd: ticket.directory`，导致 `collectApprovalAttachments` 按守护进程工作目录解析失准。
+
+### 6. Tests Required
+- `packages/core/src/review.test.ts`：断言 `extractApprovalDetails` 实参与脱敏提取、`decide` 与 `executeApproved` 前修改权限/账号/实参/磁盘附件内容触发 `'expired'` 停执、`grantKey` 目标与账号隔离、`structuredSpend` 强制 `'once'` 不写 `grants`。
+- `apps/daemon/src/channel-approvals.test.ts` & `apps/daemon/src/app.test.ts`：断言含附件/超长/结构化工具的渠道审批仅下发客户端引导且拒绝渠道确认、绑定漂移返回 HTTP `409`、聊天文本「同意」不触发审批放行。
+
+### 7. Wrong vs Correct
+#### Wrong
+```ts
+// 错误 1：批准后直接按入库参数执行而不重验磁盘附件哈希与当前账号/权限，且信任调用方传入的 scope
+if (approve && scope === 'always') saveStandingGrant(approval.tool)
+await executor(approval.input, ctx)
+
+// 错误 2（OBS-R1-2）：新增按 ticket.directory 解析相对附件路径的 source/plugin/mcp 写工具时漏传 cwd
+const call: ToolCall = { toolId: `source:${name}`, display, input: { args } } // 相对路径 './report.pdf' 无法按 ticket.directory 哈希绑定
+```
+#### Correct
+```ts
+// 正确 1：decide 与 executeApproved 双重 verifyApproval 重验，花钱操作在代码层强制降为 once
+const check = this.verifyApproval(approval)
+if (!check.ok) { this.expireApproval(approval, check.reason); throw new DomainError('conflict', check.reason) }
+const isSpending = Boolean(spending(command, approval.tool === 'shell' ? 'shell' : 'tool', approval.input))
+const effectiveScope = isSpending ? 'once' : scope
+
+// 正确 2（OBS-R1-2 扩展约定）：凡以工单目录解析相对路径本地附件的 plugin:*/source:*/mcp 写工具，显式提供 cwd: ticket.directory
+const call: ToolCall = { toolId: `source:${name}`, display, input: { args, cwd: ticket.directory } }
 ```
 
 ## 2. 记忆信任隔离与分级召回（`memory.ts`, `distiller.ts`, `agents.ts`）
