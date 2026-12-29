@@ -48,7 +48,8 @@ import {
 import type { PluginManager, SourceRegistry } from '@nuonuo/sources'
 import { tool, type ToolSet } from 'ai'
 import { z } from 'zod'
-import { notifySettings, saveNotifySettings, type NotifySettings } from './notices'
+import { notifySettings, saveNotifySettings, type Notices, type NotifySettings } from './notices'
+import type { PauseService } from './pauses'
 
 export const CLIENT_PREFS_KEY = 'settings:client_prefs'
 export const TONE_PRESET_DEFAULT_STRENGTH = 0.78
@@ -282,6 +283,8 @@ export interface SettingsToolsDeps {
   plugins: PluginManager
   sources: SourceRegistry
   mcp: McpManager
+  notices?: Notices
+  pauses?: PauseService
   isOwnerDirectTurn?: () => boolean
 }
 
@@ -384,6 +387,7 @@ export const UpdateMySettingsSchema = z.object({
     sound: z.boolean().optional(),
     tone: z.enum(['nuonuo', 'system']).optional(),
     badge: z.boolean().optional(),
+    muted: z.boolean().optional().describe('Mute ordinary reminders only (静音); background checks and approvals continue'),
     quiet_on: z.boolean().optional().describe('Enable or disable quiet hours (安静时间/免打扰)'),
     quiet_from: TimeStringSchema.optional().describe('Quiet hours start HH:mm, e.g. "23:00"'),
     quiet_to: TimeStringSchema.optional().describe('Quiet hours end HH:mm, e.g. "08:00"'),
@@ -632,6 +636,7 @@ export function settingsTools(deps: SettingsToolsDeps): ToolSet {
 
         const updated: Record<string, unknown> = {}
         const updatedKeys = new Set<string>()
+        let muteChanged = false
 
         // 1. Persona
         if (input.persona) {
@@ -822,6 +827,7 @@ export function settingsTools(deps: SettingsToolsDeps): ToolSet {
           if (n.sound !== undefined) patch.sound = n.sound
           if (n.tone !== undefined) patch.tone = n.tone
           if (n.badge !== undefined) patch.badge = n.badge
+          if (n.muted !== undefined) { patch.muted = n.muted; muteChanged = true }
           if (n.quiet || n.quiet_on !== undefined || n.quiet_from !== undefined || n.quiet_to !== undefined) {
             patch.quiet = {
               on: n.quiet?.on ?? n.quiet_on ?? cur.quiet.on,
@@ -830,8 +836,11 @@ export function settingsTools(deps: SettingsToolsDeps): ToolSet {
             }
           }
           const saved = saveNotifySettings(store, patch)
+          if (n.muted === true) deps.notices?.suppressPending('muted')
           updatedKeys.add('notify')
+          if (n.muted !== undefined) updatedKeys.add('attention')
           updated.notifications = saved
+          if (n.muted !== undefined && deps.pauses) updated.muteImpact = deps.pauses.muteImpact()
         }
 
         // 6. Ideas Cadence
@@ -890,6 +899,7 @@ export function settingsTools(deps: SettingsToolsDeps): ToolSet {
         if (updatedKeys.size > 0) {
           bus.emit({ type: 'settings.updated', keys: [...updatedKeys] })
         }
+        if (muteChanged) bus.emit({ type: 'pause.updated' })
 
         return { ok: true, updated }
       },

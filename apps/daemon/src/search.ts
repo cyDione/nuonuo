@@ -20,7 +20,7 @@ export function around(text: string, q: string, width = 60): string {
   return `${start ? '…' : ''}${flat.slice(start, start + width)}${start + width < flat.length ? '…' : ''}`
 }
 
-export function search(store: Store, raw: string, opts: { includeWatchdog?: boolean } = {}): SearchResults {
+export function search(store: Store, raw: string, opts: { includeWatchdog?: boolean; includeMessages?: boolean } = {}): SearchResults {
   const q = raw.trim().slice(0, 80)
   if (!q) return { messages: [], artifacts: [], memories: [] }
   const { db } = store
@@ -30,7 +30,8 @@ export function search(store: Store, raw: string, opts: { includeWatchdog?: bool
     contains(schema.messages.content, q),
     ...(opts.includeWatchdog ? [] : [ne(schema.conversations.source, 'watchdog')]),
   ]
-  const messages = db.select({ id: schema.messages.id, content: schema.messages.content, at: schema.messages.createdAt, conversationId: schema.messages.conversationId,
+  // Without the `chat` scope a device may not read conversations, so it must not search their messages either.
+  const messages = opts.includeMessages === false ? [] : db.select({ id: schema.messages.id, content: schema.messages.content, at: schema.messages.createdAt, conversationId: schema.messages.conversationId,
     title: schema.conversations.title, meta: schema.conversations.meta })
     .from(schema.messages).innerJoin(schema.conversations, eq(schema.conversations.id, schema.messages.conversationId))
     .where(and(...messageConds))

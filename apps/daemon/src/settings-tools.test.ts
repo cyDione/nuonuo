@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { resolveConfig } from './config'
 import { EventMapper, type ClientEvent } from './events'
+import { eq } from 'drizzle-orm'
 import { notifySettings } from './notices'
 import { createRuntime, type Runtime } from './runtime'
 import { clientPrefs, settingsTools, UpdateMySettingsSchema } from './settings-tools'
@@ -431,5 +432,37 @@ describe('settings-tools (get_my_settings & update_my_settings)', () => {
       '好呀，以后就叫我千绪啦',
       '语调也乖乖帮你切到温和模式啦',
     ])
+  })
+
+  it('5) N2: direct-chat mute aligns with HTTP (suppressPending, SSE notify/attention + pause.updated, returns muteImpact)', async () => {
+    const at = Date.now()
+    rt.store.db.insert(schema.matters).values({
+      id: 'mat_n2', matterKey: 'flight:N2', source: 'travel', scope: 'global', feedId: null, title: '待汇总',
+      kind: 'price', checkedAt: at, eventAt: at, eventSeq: 0, status: 'valid', qualifies: true, version: 1, notifiedVersion: 0, createdAt: at, updatedAt: at,
+    }).run()
+    const mapper = new EventMapper()
+    const events: ClientEvent[] = []
+    const off = rt.bus.on(ev => { events.push(...mapper.map(ev)) })
+    try {
+      const tools = settingsTools(rt)
+      const res = await tools.update_my_settings!.execute!({ notifications: { muted: true } }, callCtx) as any
+      expect(res.ok).toBe(true)
+      expect(notifySettings(rt.store).muted).toBe(true)
+      expect(res.updated.notifications).toMatchObject({ muted: true })
+      expect(res.updated.muteImpact).toMatchObject({ muted: true, ordinaryReminders: false, approvalsUnaffected: true })
+      expect(res.updated.muteImpact.agreements).toMatchObject({ followups: expect.any(Array), routines: expect.any(Array), sources: expect.any(Array), tasks: expect.any(Array) })
+      expect(rt.store.db.select().from(schema.matters).where(eq(schema.matters.id, 'mat_n2')).get()).toMatchObject({ notifiedVersion: 1, deliveredChannel: 'muted' })
+      expect(events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'settings.updated', keys: expect.arrayContaining(['notify', 'attention']) }),
+        { type: 'pause.updated' },
+      ]))
+      events.length = 0
+      const res2 = await tools.update_my_settings!.execute!({ notifications: { muted: false } }, callCtx) as any
+      expect(res2.ok).toBe(true)
+      expect(res2.updated.muteImpact).toMatchObject({ muted: false, ordinaryReminders: true })
+      expect(events).toEqual(expect.arrayContaining([{ type: 'pause.updated' }]))
+    } finally {
+      off()
+    }
   })
 })

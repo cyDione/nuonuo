@@ -1,17 +1,21 @@
 import { mkdtempSync } from 'node:fs'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MockLanguageModelV4 } from 'ai/test'
 import { generateOf, lastUserText, streamOf, systemText } from '@nuonuo/agent-runtime/src/testing'
+import { formatZonedTime, followupStats, followupUsage, resolveZonedTime, saveProactiveSettings } from '@nuonuo/core'
 import { EventHub, EventMapper, partialString } from './events'
 import { eventAllowedForScopes, requiredScopeFor } from './v1-rbac'
+import { eq } from 'drizzle-orm'
 import { ModelHub } from '@nuonuo/models'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { schema } from '@nuonuo/db'
+import { kvSet, newId, schema } from '@nuonuo/db'
 import { createApp } from './app'
 import { FULL_ADMIN_SCOPES } from './auth-service'
 import { resolveConfig } from './config'
 import { createRuntime, type Runtime } from './runtime'
+import { FakeGmail } from '../../../packages/plugins/src/fakes'
 
 let rt: Runtime
 let app: ReturnType<typeof createApp>
@@ -694,6 +698,8 @@ describe('unified browsers & cloud desktop endpoints', () => {
     expect(gotoRoot).toEqual({ ok: true, url: 'https://baidu.com/', title: 'Opened', key: tabKey })
     const retRoot = await (await call('/v1/browsers/return', json('POST', { key: 'cloud:instabox:desktop:root' }))).json() as any
     expect(retRoot).toEqual({ ok: true })
+    // goto migrated desktop:root to desktop:browser; the retired old key is now a no-op.
+    expect(controls).toEqual(['takeover', 'takeover'])
 
     const inpDesk = await (await call('/v1/browsers/input', json('POST', {
       key: tabKey, mode: 'desktop', action: { type: 'key', key: 'Control+a' },
@@ -704,7 +710,7 @@ describe('unified browsers & cloud desktop endpoints', () => {
     const ret = await (await call('/v1/browsers/return', json('POST', { key: tabKey, note: '已登录完成' }))).json() as any
     expect(ret).toEqual({ ok: true })
     expect(handoffActive).toBe(false)
-    expect(controls).toEqual(['takeover', 'takeover', 'handback', 'handback'])
+    expect(controls).toEqual(['takeover', 'takeover', 'handback'])
     const msgs = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv)
     expect(msgs.at(-1)?.content).toBe('已登录完成')
 
@@ -1687,5 +1693,1828 @@ describe('Track B security hardening, RBAC, isolation & cleanup regressions', ()
     expect(delSide.status).toBe(204)
     expect(fs.existsSync(uploadDir)).toBe(false)
     expect((await call(`/v1/uploads/${upload.id}`)).status).toBe(404)
+  })
+})
+
+describe('AC-12 browser and cloud desktop handoff isolation', () => {
+  const json = (method: string, b: unknown) => ({ method, body: JSON.stringify(b) })
+  const callAs = (token: string, path: string, init: RequestInit = {}) => app.request(`${base}${path}`, {
+    ...init,
+    headers: {
+      host: '127.0.0.1:7420',
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      ...(init.headers as object),
+    },
+  })
+  const messageCount = (cnv: string) => rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv).length
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+    return { promise, resolve, reject }
+  }
+
+  it('local browser: preview never grants control, input needs handoff, observers cannot read handed-off state, and return wakes once', async () => {
+    const fakePng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, '打开本地页面')
+    const task = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '本地浏览器' })
+    const pageId = task.id
+    const key = `local:${pageId}`
+    let shotCalls = 0
+    ;(rt.browser as any).listPages = async () => [{ id: pageId, url: 'https://local.example/', title: '本地页', handoff: rt.browser.handoffs.has(pageId) }]
+    ;(rt.browser as any).hasPage = (id: string) => id === pageId
+    ;(rt.browser as any).state = async (id: string) => (id === pageId ? { url: 'https://local.example/', title: '本地页', handoff: rt.browser.handoffs.has(id) } : null)
+    ;(rt.browser as any).screenshot = async () => { shotCalls++; return fakePng }
+    ;(rt.browser as any).input = async (_id: string, a: any) => ({ url: a.url ?? 'https://local.example/', title: '本地页2' })
+    ;(rt.browser as any).steps = () => [{ n: 0, at: 1, action: '打开', url: 'https://local.example/', title: '本地页', shot: true }]
+    ;(rt.browser as any).stepShot = () => Buffer.from([255, 216, 255])
+    ;(rt.browser as any).closePage = async (id: string) => { rt.browser.handoffs.delete(id) }
+
+    const reader = rt.auth.issueDeviceSession({ name: 'Watch', kind: 'watch' }, ['tasks:read'], {}, 'test').accessToken
+
+    // Preview reads and open do not grant or clear control.
+    expect((await call('/v1/browsers')).status).toBe(200)
+    expect((await call(`/v1/browsers/screenshot?key=${encodeURIComponent(key)}`)).status).toBe(200)
+    expect((await call(`/v1/browser/${pageId}/screenshot`)).status).toBe(200)
+    expect((await callAs(reader, `/v1/browser/${pageId}/state`)).status).toBe(200)
+    expect((await callAs(reader, `/v1/browser/${pageId}/steps/0`)).status).toBe(200)
+    expect(rt.browser.handoffs.has(pageId)).toBe(false)
+    expect((await call('/v1/browsers/input', json('POST', { key, action: { type: 'reload' } }))).status).toBe(409)
+
+    const ho = await call('/v1/browsers/handoff', json('POST', { key }))
+    expect(ho.status).toBe(200)
+    expect(rt.browser.handoffs.has(pageId)).toBe(true)
+    expect((await call('/v1/browsers/handoff', json('POST', { key }))).status).toBe(200)
+    expect(rt.browser.handoffs.has(pageId)).toBe(true)
+
+    // Ordinary tasks:read observers cannot see handed-off live state or frames, even with forged query/body markers.
+    expect((await callAs(reader, `/v1/browsers/screenshot?key=${encodeURIComponent(key)}&owner=true`)).status).toBe(409)
+    expect((await callAs(reader, `/v1/browser/${pageId}/screenshot`)).status).toBe(409)
+    expect((await callAs(reader, `/v1/browser/${pageId}/state`)).status).toBe(409)
+    expect((await callAs(reader, `/v1/browser/${pageId}/steps/0`)).status).toBe(409)
+    expect((await callAs(reader, '/v1/browsers/input', json('POST', { key, action: { type: 'reload' }, owner: true }))).status).toBe(403)
+    expect((await callAs(reader, '/v1/browsers/return', json('POST', { key }))).status).toBe(403)
+    expect(rt.browser.handoffs.has(pageId)).toBe(true)
+
+    // Trusted admin/owner context can still view and operate the handed-off page.
+    expect((await call(`/v1/browsers/screenshot?key=${encodeURIComponent(key)}`)).status).toBe(200)
+    expect((await call(`/v1/browser/${pageId}/screenshot`)).status).toBe(200)
+    expect(shotCalls).toBeGreaterThanOrEqual(2)
+    const inp = await call('/v1/browsers/input', json('POST', { key, action: { type: 'reload' }, owner: true, principal: { scopes: ['admin'] } }))
+    expect(inp.status).toBe(200)
+
+    const before = messageCount(cnv)
+    expect((await call('/v1/browsers/return', json('POST', { key, note: '本地完成' }))).status).toBe(200)
+    expect(rt.browser.handoffs.has(pageId)).toBe(false)
+    expect(messageCount(cnv)).toBe(before + 1)
+    expect((await call('/v1/browsers/return', json('POST', { key, note: '重复' }))).status).toBe(200)
+    expect(messageCount(cnv)).toBe(before + 1)
+    expect((await callAs(reader, `/v1/browser/${pageId}/screenshot`)).status).toBe(200)
+  })
+
+  it('cloud desktop: input needs handoff, return failure keeps protection, success wakes once, observers stay blocked', async () => {
+    const fakePng = Buffer.from([137, 80, 78, 71])
+    const controls: string[] = []
+    const desktopInputs: unknown[] = []
+    let failHandback = false
+    const fakeComp = {
+      id: 'deskbox',
+      title: '桌面云电脑',
+      pluginId: 'test',
+      capabilities: { sudo: false, docker: false, sleeps: false, dataDir: '/data', maxExecSeconds: 60, desktop: { display: ':1', width: 1280, height: 800 } },
+      status: async () => ({ state: 'ready' as const }),
+      wake: async () => ({ state: 'ready' as const }),
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      startDesktop: async () => {},
+      desktopControl: async (action: 'takeover' | 'handback') => {
+        if (action === 'handback' && failHandback) throw new Error('cloud offline')
+        controls.push(action)
+      },
+    }
+    ;(rt.computers as any).list = () => [fakeComp]
+    ;(rt.computers as any).ready = async () => {}
+    ;(rt.computers as any).ensureDesktop = async () => {}
+    ;(rt.computers as any).focusBrowserWindow = async () => {}
+    ;(rt.computers as any).desktopBrowserStatus = async () => ({ running: true, title: '登录页', url: 'https://example.com/login', handoff: rt.computers.hasDesktopHandoff(fakeComp as any) })
+    ;(rt.computers as any).desktopScreenshot = async () => fakePng
+    ;(rt.computers as any).desktopInput = async (_c: unknown, action: unknown) => { desktopInputs.push(action) }
+    ;(rt.computers as any).openDesktopBrowser = async () => ({ running: true, title: 'Opened', url: 'https://example.com' })
+
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, '登录云桌面')
+    rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '云桌面登录' })
+    const key = 'cloud:deskbox:desktop:browser'
+    const reader = rt.auth.issueDeviceSession({ name: 'Watch', kind: 'watch' }, ['tasks:read'], {}, 'test').accessToken
+
+    expect((await call('/v1/browsers/input', json('POST', { key, mode: 'page', action: { type: 'reload' } }))).status).toBe(409)
+    expect((await call('/v1/computers/deskbox/desktop', json('POST', { viewOnly: true }))).status).toBe(200)
+    expect((await call('/v1/computers/deskbox/desktop', json('POST', { viewOnly: false }))).status).toBe(409)
+    const ho = await call('/v1/browsers/handoff', json('POST', { key }))
+    expect(ho.status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(true)
+    expect(controls).toEqual(['takeover'])
+    expect((await call('/v1/computers/deskbox/desktop', json('POST', { viewOnly: false }))).status).toBe(200)
+    // Duplicate handoff keeps the existing lock and does not re-notify takeover.
+    expect((await call('/v1/browsers/handoff', json('POST', { key }))).status).toBe(200)
+    expect(controls).toEqual(['takeover'])
+
+    expect((await call('/v1/browsers/input', json('POST', { key, mode: 'page', action: { type: 'reload' } }))).status).toBe(200)
+    expect(desktopInputs).toHaveLength(1)
+
+    expect((await callAs(reader, `/v1/browsers/screenshot?key=${encodeURIComponent(key)}`)).status).toBe(409)
+    expect((await callAs(reader, '/v1/computers/deskbox/desktop/screenshot')).status).toBe(403)
+    expect((await callAs(reader, '/v1/computers/deskbox/browsers')).status).toBe(403)
+    expect((await callAs(reader, '/v1/browsers/handoff', json('POST', { key }))).status).toBe(403)
+    expect((await call(`/v1/browsers/screenshot?key=${encodeURIComponent(key)}`)).status).toBe(200)
+    expect((await call('/v1/computers/deskbox/desktop/screenshot')).status).toBe(200)
+
+    const before = messageCount(cnv)
+    failHandback = true
+    expect((await call('/v1/browsers/return', json('POST', { key, note: '已登录完成' }))).status).toBe(409)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(true)
+    expect(messageCount(cnv)).toBe(before)
+    expect((await call('/v1/browsers/input', json('POST', { key, mode: 'page', action: { type: 'reload' } }))).status).toBe(200)
+
+    failHandback = false
+    expect((await call('/v1/browsers/return', json('POST', { key, note: '已登录完成' }))).status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(false)
+    expect(messageCount(cnv)).toBe(before + 1)
+    expect(controls).toEqual(['takeover', 'handback'])
+    expect((await call('/v1/browsers/return', json('POST', { key, note: '重复' }))).status).toBe(200)
+    expect(messageCount(cnv)).toBe(before + 1)
+    expect(controls).toEqual(['takeover', 'handback'])
+  })
+
+  it('cloud browserd: server tracks handoff keys, passes owner only from trusted context, keeps lock on release failure, and wakes once', async () => {
+    const fakePng = Buffer.from([137, 80, 78, 71])
+    const calls: Record<string, any>[] = []
+    const controls: string[] = []
+    let handoffActive = false
+    let failRelease = false
+    const fakeComp = {
+      id: 'webbox',
+      title: '浏览器云电脑',
+      pluginId: 'test',
+      capabilities: { sudo: false, docker: false, sleeps: false, dataDir: '/data', maxExecSeconds: 60 },
+      status: async () => ({ state: 'ready' as const }),
+      wake: async () => ({ state: 'ready' as const }),
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      desktopControl: async (action: 'takeover' | 'handback') => { controls.push(action) },
+    }
+    ;(rt.computers as any).list = () => [fakeComp]
+    ;(rt.computers as any).ready = async () => {}
+    ;(rt.computers as any).browser = async (_c: unknown, req: Record<string, any>) => {
+      calls.push(req)
+      if (req.op === 'list') return { browsers: [{ name: 'main', tabs: [{ name: tabName, url: 'https://cloud.example/', title: '云端页', handoff: handoffActive }] }] }
+      if (req.op === 'handoff') { handoffActive = true; return { url: 'https://cloud.example/', title: '云端页', handoff: true } }
+      if (req.op === 'release') {
+        if (failRelease) throw new Error('cloud unreachable')
+        const released = handoffActive
+        handoffActive = false
+        return { ok: true, released }
+      }
+      if (req.op === 'input') return { url: 'https://cloud.example/next', title: '云端页2' }
+      if (req.op === 'screenshot') {
+        if (!req.owner && handoffActive) throw new Error('主人正在接管这个页面，等交还后再继续')
+        return { image: fakePng.toString('base64'), mediaType: 'image/jpeg', url: 'https://cloud.example/', title: '云端页' }
+      }
+      if (req.op === 'close') { handoffActive = false; return { closed: true } }
+      return {}
+    }
+
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, '打开云端页面')
+    const task = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '云端浏览器' })
+    const tabName = task.id
+    const key = `cloud:webbox:main:${tabName}`
+    const reader = rt.auth.issueDeviceSession({ name: 'Watch', kind: 'watch' }, ['tasks:read'], {}, 'test').accessToken
+
+    // Preview listing uses trusted owner context and does not change control.
+    expect((await call('/v1/browsers')).status).toBe(200)
+    expect(calls.find(c => c.op === 'list')).toMatchObject({ op: 'list', owner: true })
+    expect(handoffActive).toBe(false)
+    expect((await callAs(reader, `/v1/browsers/screenshot?key=${encodeURIComponent(key)}`)).status).toBe(200)
+    expect(calls.at(-1)).toMatchObject({ op: 'screenshot', owner: false })
+    expect((await call('/v1/browsers/input', json('POST', { key, action: { type: 'reload' } }))).status).toBe(409)
+    expect(calls.some(c => c.op === 'input')).toBe(false)
+
+    expect((await call('/v1/browsers/handoff', json('POST', { key }))).status).toBe(200)
+    expect(handoffActive).toBe(true)
+    expect(controls).toEqual(['takeover'])
+    expect((await call('/v1/browsers/input', json('POST', { key, action: { type: 'reload' } }))).status).toBe(200)
+    expect(calls.find(c => c.op === 'input')).toMatchObject({ op: 'input', owner: true })
+
+    expect((await callAs(reader, `/v1/browsers/screenshot?key=${encodeURIComponent(key)}`)).status).toBe(409)
+    expect((await callAs(reader, '/v1/browsers/handoff', json('POST', { key }))).status).toBe(403)
+    expect((await call('/v1/browsers/screenshot?key=' + encodeURIComponent(key))).status).toBe(200)
+    expect(calls.at(-1)).toMatchObject({ op: 'screenshot', owner: true })
+
+    const before = messageCount(cnv)
+    failRelease = true
+    expect((await call('/v1/browsers/return', json('POST', { key, note: '云端完成' }))).status).toBe(409)
+    expect(handoffActive).toBe(true)
+    expect(messageCount(cnv)).toBe(before)
+    expect((await call('/v1/browsers/input', json('POST', { key, action: { type: 'reload' } }))).status).toBe(200)
+
+    failRelease = false
+    const releaseCallsBefore = calls.filter(c => c.op === 'release').length
+    expect((await call('/v1/browsers/return', json('POST', { key, note: '云端完成' }))).status).toBe(200)
+    expect(handoffActive).toBe(false)
+    expect(messageCount(cnv)).toBe(before + 1)
+    expect(calls.filter(c => c.op === 'release')).toHaveLength(releaseCallsBefore + 1)
+    expect(controls).toEqual(['takeover', 'handback'])
+    expect((await call('/v1/browsers/return', json('POST', { key, note: '重复' }))).status).toBe(200)
+    expect(messageCount(cnv)).toBe(before + 1)
+    expect(calls.filter(c => c.op === 'release')).toHaveLength(releaseCallsBefore + 1)
+    expect((await call('/v1/browsers/close', json('POST', { key }))).status).toBe(200)
+    expect(calls.at(-1)).toMatchObject({ op: 'close', owner: true })
+  })
+
+  it('B1: desktop:root goto migrates to desktop:browser and returning the new key releases the desktop lock', async () => {
+    const fakePng = Buffer.from([137, 80, 78, 71])
+    const controls: string[] = []
+    const fakeComp = {
+      id: 'migratebox',
+      title: '迁移桌面',
+      pluginId: 'test',
+      capabilities: { sudo: false, docker: false, sleeps: false, dataDir: '/data', maxExecSeconds: 60, desktop: { display: ':1', width: 1280, height: 800 } },
+      status: async () => ({ state: 'ready' as const }),
+      wake: async () => ({ state: 'ready' as const }),
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      startDesktop: async () => {},
+      desktopControl: async (action: 'takeover' | 'handback') => { controls.push(action) },
+    }
+    ;(rt.computers as any).list = () => [fakeComp]
+    ;(rt.computers as any).ready = async () => {}
+    ;(rt.computers as any).ensureDesktop = async () => {}
+    ;(rt.computers as any).focusBrowserWindow = async () => {}
+    ;(rt.computers as any).desktopBrowserStatus = async () => ({ running: true, title: '登录页', url: 'https://example.com/login', handoff: rt.computers.hasDesktopHandoff(fakeComp as any) })
+    ;(rt.computers as any).desktopScreenshot = async () => fakePng
+    ;(rt.computers as any).desktopInput = async () => {}
+    ;(rt.computers as any).openDesktopBrowser = async () => ({ running: true, title: 'Opened', url: 'https://example.com/next' })
+
+    const rootKey = 'cloud:migratebox:desktop:root'
+    const nextKey = 'cloud:migratebox:desktop:browser'
+    expect((await call('/v1/browsers/handoff', json('POST', { key: rootKey }))).status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(true)
+    const goto = await (await call('/v1/browsers/input', json('POST', { key: rootKey, mode: 'desktop', action: { type: 'goto', url: 'example.com/next' } }))).json() as any
+    expect(goto).toMatchObject({ ok: true, key: nextKey })
+
+    // The old key is retired and cannot release the migrated handoff.
+    expect((await call('/v1/browsers/return', json('POST', { key: rootKey }))).status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(true)
+    expect(controls).toEqual(['takeover'])
+
+    expect((await call('/v1/browsers/return', json('POST', { key: nextKey }))).status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(false)
+    expect(controls).toEqual(['takeover', 'handback'])
+    const listed = await (await call('/v1/browsers')).json() as any
+    expect(listed.pages.find((p: any) => p.key === nextKey)).toMatchObject({ handoff: false })
+    expect((await call('/v1/browsers/input', json('POST', { key: nextKey, mode: 'page', action: { type: 'reload' } }))).status).toBe(409)
+  })
+
+  it('B1: non-desktop desktop:root goto migrates to main:main, syncs browserd handoff, and retires the old key', async () => {
+    const calls: Record<string, any>[] = []
+    const controls: string[] = []
+    let handoffTab: string | null = null
+    const fakeComp = {
+      id: 'migratebox2',
+      title: '迁移无桌面',
+      pluginId: 'test',
+      capabilities: { sudo: false, docker: false, sleeps: false, dataDir: '/data', maxExecSeconds: 60 },
+      status: async () => ({ state: 'ready' as const }),
+      wake: async () => ({ state: 'ready' as const }),
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      desktopControl: async (action: 'takeover' | 'handback') => { controls.push(action) },
+    }
+    ;(rt.computers as any).list = () => [fakeComp]
+    ;(rt.computers as any).ready = async () => {}
+    ;(rt.computers as any).ensureDesktop = async () => {}
+    ;(rt.computers as any).browser = async (_c: unknown, req: Record<string, any>) => {
+      calls.push(req)
+      if (req.op === 'open') return { page: { url: req.url, title: 'Opened', items: [], text: 'x' } }
+      if (req.op === 'handoff') {
+        handoffTab = `${req.browser}/${req.tab}`
+        return { url: 'https://example.com/next', title: 'Opened', handoff: true }
+      }
+      if (req.op === 'release') {
+        const was = handoffTab === `${req.browser}/${req.tab}`
+        if (was) handoffTab = null
+        return { ok: true, released: was }
+      }
+      if (req.op === 'list') {
+        return {
+          browsers: [{
+            name: 'main',
+            tabs: handoffTab ? [{ name: handoffTab.split('/')[1], url: 'https://example.com/next', title: 'Opened', handoff: true }] : [],
+          }],
+        }
+      }
+      return {}
+    }
+
+    const rootKey = 'cloud:migratebox2:desktop:root'
+    const nextKey = 'cloud:migratebox2:main:main'
+    expect((await call('/v1/browsers/handoff', json('POST', { key: rootKey }))).status).toBe(200)
+    const goto = await (await call('/v1/browsers/input', json('POST', { key: rootKey, action: { type: 'goto', url: 'example.com/next' } }))).json() as any
+    expect(goto).toMatchObject({ ok: true, key: nextKey })
+    expect(calls.some(c => c.op === 'handoff' && c.browser === 'main' && c.tab === 'main')).toBe(true)
+    expect(handoffTab).toBe('main/main')
+
+    expect((await call('/v1/browsers/return', json('POST', { key: rootKey }))).status).toBe(200)
+    expect(handoffTab).toBe('main/main')
+    expect((await call('/v1/browsers/return', json('POST', { key: nextKey }))).status).toBe(200)
+    expect(handoffTab).toBeNull()
+    expect((await call('/v1/browsers/input', json('POST', { key: nextKey, action: { type: 'reload' } }))).status).toBe(409)
+  })
+
+  it('N2: local observer screenshot/state reads discard in-flight results when handoff starts or advances, while admin previews still succeed', async () => {
+    const fakePng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, 'N2 本地')
+    const task = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: 'N2 本地' })
+    const pageId = task.id
+    const key = `local:${pageId}`
+    let shotGate: Promise<Buffer> | null = null
+    let stateGate: Promise<{ url: string; title: string; handoff: boolean }> | null = null
+    ;(rt.browser as any).hasPage = (id: string) => id === pageId
+    ;(rt.browser as any).listPages = async () => [{ id: pageId, url: 'https://local.example/', title: '本地页', handoff: rt.browser.handoffs.has(pageId) }]
+    ;(rt.browser as any).screenshot = async () => {
+      if (shotGate) { const g = shotGate; shotGate = null; return g }
+      return fakePng
+    }
+    ;(rt.browser as any).state = async (id: string) => {
+      if (stateGate) { const g = stateGate; stateGate = null; return g }
+      return { url: 'https://local.example/', title: '本地页', handoff: rt.browser.handoffs.has(id) }
+    }
+    ;(rt.browser as any).steps = () => []
+    ;(rt.browser as any).stepShot = () => Buffer.from([255, 216, 255])
+    const reader = rt.auth.issueDeviceSession({ name: 'Watch', kind: 'watch' }, ['tasks:read'], {}, 'test').accessToken
+
+    // Reader /browser/:ticket/screenshot in-flight; handoff starts before the frame returns.
+    const shot1 = deferred<Buffer>()
+    shotGate = shot1.promise
+    const pendingShot = callAs(reader, `/v1/browser/${pageId}/screenshot`)
+    await new Promise(r => setTimeout(r, 0))
+    expect((await call('/v1/browsers/handoff', json('POST', { key }))).status).toBe(200)
+    shot1.resolve(fakePng)
+    const shotRes = await pendingShot
+    expect(shotRes.status).toBe(409)
+    expect((await shotRes.text())).not.toContain('PNG')
+
+    // Reader /browsers/screenshot (local branch): enter+exit during await still discards via epoch.
+    expect((await call('/v1/browsers/return', json('POST', { key }))).status).toBe(200)
+    const shot2 = deferred<Buffer>()
+    shotGate = shot2.promise
+    const pendingShot2 = callAs(reader, `/v1/browsers/screenshot?key=${encodeURIComponent(key)}`)
+    await new Promise(r => setTimeout(r, 0))
+    expect((await call('/v1/browsers/handoff', json('POST', { key }))).status).toBe(200)
+    expect((await call('/v1/browsers/return', json('POST', { key }))).status).toBe(200)
+    shot2.resolve(fakePng)
+    expect((await pendingShot2).status).toBe(409)
+
+    // Reader /browser/:ticket/state in-flight; handoff starts before state returns.
+    const state1 = deferred<{ url: string; title: string; handoff: boolean }>()
+    stateGate = state1.promise
+    const pendingState = callAs(reader, `/v1/browser/${pageId}/state`)
+    await new Promise(r => setTimeout(r, 0))
+    expect((await call('/v1/browsers/handoff', json('POST', { key }))).status).toBe(200)
+    state1.resolve({ url: 'https://local.example/', title: '本地页', handoff: false })
+    expect((await pendingState).status).toBe(409)
+
+    // Admin previews still return 200 even when handoff starts during the await.
+    const shot3 = deferred<Buffer>()
+    shotGate = shot3.promise
+    const pendingAdmin = call(`/v1/browser/${pageId}/screenshot`)
+    await new Promise(r => setTimeout(r, 0))
+    shot3.resolve(fakePng)
+    expect((await pendingAdmin).status).toBe(200)
+    expect((await call('/v1/browsers/return', json('POST', { key }))).status).toBe(200)
+  })
+
+  it('N2: cloud desktop/browserd observer reads discard in-flight results and map handoff errors to 409, while admin previews succeed', async () => {
+    const fakePng = Buffer.from([137, 80, 78, 71])
+    let desktopShotGate: Promise<Buffer> | null = null
+    let browserShotGate: Promise<{ image: string; mediaType: string }> | null = null
+    let browserShotRejectGate: Promise<{ image: string; mediaType: string }> | null = null
+    let browserHandoff = false
+    const desktopComp = {
+      id: 'n2desk',
+      title: 'N2 桌面',
+      pluginId: 'test',
+      capabilities: { sudo: false, docker: false, sleeps: false, dataDir: '/data', maxExecSeconds: 60, desktop: { display: ':1', width: 1280, height: 800 } },
+      status: async () => ({ state: 'ready' as const }),
+      wake: async () => ({ state: 'ready' as const }),
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      startDesktop: async () => {},
+      desktopControl: async () => {},
+    }
+    const browserComp = {
+      id: 'n2web',
+      title: 'N2 云端',
+      pluginId: 'test',
+      capabilities: { sudo: false, docker: false, sleeps: false, dataDir: '/data', maxExecSeconds: 60 },
+      status: async () => ({ state: 'ready' as const }),
+      wake: async () => ({ state: 'ready' as const }),
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    }
+    ;(rt.computers as any).list = () => [desktopComp, browserComp]
+    ;(rt.computers as any).ready = async () => {}
+    ;(rt.computers as any).ensureDesktop = async () => {}
+    ;(rt.computers as any).focusBrowserWindow = async () => {}
+    ;(rt.computers as any).desktopBrowserStatus = async () => ({ running: true, title: '登录页', url: 'https://example.com/login', handoff: rt.computers.hasDesktopHandoff(desktopComp as any) })
+    ;(rt.computers as any).desktopScreenshot = async () => {
+      if (desktopShotGate) { const g = desktopShotGate; desktopShotGate = null; return g }
+      return fakePng
+    }
+    ;(rt.computers as any).desktopInput = async () => {}
+    ;(rt.computers as any).openDesktopBrowser = async () => ({ running: true, title: 'Opened', url: 'https://example.com/' })
+    ;(rt.computers as any).browser = async (_c: unknown, req: Record<string, any>) => {
+      if (req.op === 'handoff') { browserHandoff = true; return { url: 'https://cloud.example/', title: '云端页', handoff: true } }
+      if (req.op === 'release') { const was = browserHandoff; browserHandoff = false; return { ok: true, released: was } }
+      if (req.op === 'screenshot') {
+        if (browserShotRejectGate) { const g = browserShotRejectGate; browserShotRejectGate = null; return g }
+        if (browserShotGate) { const g = browserShotGate; browserShotGate = null; return g }
+        return { image: fakePng.toString('base64'), mediaType: 'image/jpeg' }
+      }
+      if (req.op === 'list') return { browsers: [] }
+      return {}
+    }
+    const reader = rt.auth.issueDeviceSession({ name: 'Watch', kind: 'watch' }, ['tasks:read'], {}, 'test').accessToken
+    const deskKey = 'cloud:n2desk:desktop:browser'
+    const webKey = 'cloud:n2web:main:t1'
+
+    // /computers/:id/desktop/screenshot stays admin-only per the unchanged RBAC baseline.
+    expect((await callAs(reader, '/v1/computers/n2desk/desktop/screenshot')).status).toBe(403)
+    // Admin preview still succeeds when handoff starts during the await.
+    const desk1 = deferred<Buffer>()
+    desktopShotGate = desk1.promise
+    const pendingDesk = call('/v1/computers/n2desk/desktop/screenshot')
+    await new Promise(r => setTimeout(r, 0))
+    expect((await call('/v1/browsers/handoff', json('POST', { key: deskKey }))).status).toBe(200)
+    desk1.resolve(fakePng)
+    expect((await pendingDesk).status).toBe(200)
+    expect((await call('/v1/browsers/screenshot?key=' + encodeURIComponent(deskKey))).status).toBe(200)
+    expect((await call('/v1/browsers/return', json('POST', { key: deskKey }))).status).toBe(200)
+
+    // Cloud desktop observer in-flight: enter+exit during await still 409 via desktop epoch.
+    const desk2 = deferred<Buffer>()
+    desktopShotGate = desk2.promise
+    const pendingDesk2 = callAs(reader, `/v1/browsers/screenshot?key=${encodeURIComponent(deskKey)}`)
+    await new Promise(r => setTimeout(r, 0))
+    expect((await call('/v1/browsers/handoff', json('POST', { key: deskKey }))).status).toBe(200)
+    expect((await call('/v1/browsers/return', json('POST', { key: deskKey }))).status).toBe(200)
+    desk2.resolve(fakePng)
+    expect((await pendingDesk2).status).toBe(409)
+
+    // Cloud browserd observer in-flight: handoff starts before screenshot resolves -> 409.
+    const web1 = deferred<{ image: string; mediaType: string }>()
+    browserShotGate = web1.promise
+    const pendingWeb = callAs(reader, `/v1/browsers/screenshot?key=${encodeURIComponent(webKey)}`)
+    await new Promise(r => setTimeout(r, 0))
+    expect((await call('/v1/browsers/handoff', json('POST', { key: webKey }))).status).toBe(200)
+    web1.resolve({ image: fakePng.toString('base64'), mediaType: 'image/jpeg' })
+    expect((await pendingWeb).status).toBe(409)
+    expect((await call('/v1/browsers/return', json('POST', { key: webKey }))).status).toBe(200)
+
+    // Cloud browserd observer in-flight: underlying handoff guard error maps to 409 for non-admin.
+    const web2 = deferred<{ image: string; mediaType: string }>()
+    browserShotRejectGate = web2.promise
+    const pendingWeb2 = callAs(reader, `/v1/browsers/screenshot?key=${encodeURIComponent(webKey)}`)
+    await new Promise(r => setTimeout(r, 0))
+    expect((await call('/v1/browsers/handoff', json('POST', { key: webKey }))).status).toBe(200)
+    web2.reject(new Error('主人正在接管这个页面，等交还后再继续'))
+    expect((await pendingWeb2).status).toBe(409)
+
+    // Admin browserd preview still succeeds during handoff.
+    expect((await call('/v1/browsers/screenshot?key=' + encodeURIComponent(webKey))).status).toBe(200)
+    expect((await call('/v1/browsers/return', json('POST', { key: webKey }))).status).toBe(200)
+  })
+})
+
+describe('P1 Gmail follow-up wiring (start_task → Worker → daemon)', () => {
+  const attr = (text: string, name: string) => new RegExp(`${name}="([^"]+)"`).exec(text)?.[1]
+  const settle = async (rounds = 10) => { for (let i = 0; i < rounds; i++) { await new Promise(r => setTimeout(r, 40)); await rt.agents.idle() } }
+
+  async function connectFakeGmail(gm: FakeGmail) {
+    const server = await gm.listen(0)
+    const port = (server.address() as AddressInfo).port
+    const base = `http://127.0.0.1:${port}`
+    const origin = base
+    await rt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: 'csecret', allowedSenders: [], apiUrl: base, authUrl: `${base}/auth`, tokenUrl: `${base}/token` } })
+    const start = await rt.sources.http('gmail', new Request(`${origin}/api/sources/gmail/http/oauth/start`), 'oauth/start', { public: false, origin })
+    const state = new URL((await start!.json() as { url: string }).url).searchParams.get('state')!
+    expect((await rt.sources.http('gmail', new Request(`${origin}/plugin/gmail/oauth/callback?code=${gm.issuedCode}&state=${state}`), 'oauth/callback', { public: true, origin }))!.status).toBe(302)
+    await rt.sources.save('gmail', { enabled: true, config: { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: base, authUrl: `${base}/auth`, tokenUrl: `${base}/token` } })
+    await new Promise(r => setTimeout(r, 30))
+    await rt.sources.pollNow('gmail')
+    return { server, base, config: { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: base, authUrl: `${base}/auth`, tokenUrl: `${base}/token` } }
+  }
+
+  it('registers through the real Worker tool, verifies the bound thread read-only, delivers one in-chat draft, expires it on a later reply and keeps metrics sanitized', async () => {
+    const gm = new FakeGmail()
+    const { server, config } = await connectFakeGmail(gm)
+    try {
+      const dueLocal = formatZonedTime(Date.now() + 24 * 3_600_000, 'Asia/Shanghai')
+      const anchor = gm.sent('Xiao Lin <xiaolin@example.com>', '询价单 #42', '请确认报价', { threadId: 't-follow', date: Date.now() - 3_600_000 })
+      const link = 'https://mail.google.com/mail/u/0/#all/t-follow'
+      let draftCalls = 0
+      let registerCalls = 0
+      const script = (o: any) => {
+        const system = systemText(o)
+        const last = lastUserText(o)
+        const lastRole = o.prompt.at(-1)?.role
+        if (system.includes('负责替主人起草')) {
+          draftCalls++
+          return { text: '您好，想确认一下询价单 #42 是否方便回复？' }
+        }
+        if (system.includes("You are the owner's personal assistant")) {
+          if (lastRole === 'tool') return { text: 'done' }
+          if (last.includes('<report')) {
+            const cnv = attr(last, 'conversation_id') ?? rt.engine.mainConversation()
+            const ticketId = attr(last, 'ticket_id')
+            const summary = /已登记[^\n]*/.exec(last)?.[0] ?? '已登记跟进'
+            return { calls: [{ name: 'reply', input: { conversation_id: cnv, ticket_id: ticketId, text: summary } }] }
+          }
+          const cnv = attr(last, 'conversation_id')
+          const trg = attr(last, 'trigger_id')
+          return { calls: [{ name: 'start_task', input: { conversation_id: cnv, trigger_ids: [trg], title: '跟进小林报价', ack: '好，我核实一下原信。', purpose: 'followup' } }] }
+        }
+        // Worker: call the registered follow-up tool on the first step, then report based on its result.
+        if (lastRole === 'tool') {
+          const content = JSON.stringify(o.prompt.at(-1).content)
+          if (content.includes('needs_clarification')) return { calls: [{ name: 'report', input: { status: 'waiting', summary: '需要确认', human_action: { question: '请确认' } } }] }
+          if (content.includes('"ok":true')) return { calls: [{ name: 'report', input: { status: 'waiting', summary: `已登记：${dueLocal}（Asia/Shanghai）` } }] }
+          return { calls: [{ name: 'report', input: { status: 'failed', summary: '登记失败' } }] }
+        }
+        registerCalls++
+        return { calls: [{ name: 'followup_register', input: { thread: link, due_local: dueLocal, timezone: 'Asia/Shanghai' } }] }
+      }
+      const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
+      const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+      const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+      hub.saveRole('router', { chain: [{ providerId: provider.id, model: 'm' }] })
+      rt.hub = hub
+      ;(rt.agents as any).hub = hub
+      rt.followups.setSettings({ enabled: true })
+
+      const cnv = rt.engine.mainConversation()
+      rt.engine.ensureThread(cnv)
+      rt.engine.receiveMessage(cnv, `明天下午三点小林还没回就写一封催信给我看，别发 ${link}`)
+      await settle()
+
+      // The real Router → start_task → Worker → followup_register chain produced one waiting agreement.
+      expect(registerCalls).toBe(1)
+      expect(draftCalls).toBe(0)
+      const followups = rt.followups.list()
+      expect(followups).toHaveLength(1)
+      const f = followups[0]!
+      const parts = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(dueLocal)!
+      const expectedDueAt = (resolveZonedTime({ year: +parts[1]!, month: +parts[2]!, day: +parts[3]!, hour: +parts[4]!, minute: +parts[5]! }, 'Asia/Shanghai') as any).at as number
+      expect(f).toMatchObject({
+        accountEmail: gm.email, threadId: 't-follow', anchorMessageId: anchor.id, anchorSentAt: anchor.date,
+        targetEmail: 'xiaolin@example.com', targetLabel: 'Xiao Lin', dueAt: expectedDueAt, timezone: 'Asia/Shanghai',
+        status: 'waiting', version: 1,
+      })
+      const ticket = rt.engine.ticket(f.ticketId)
+      expect(ticket.ended).toBeNull()
+      expect(rt.engine.stage(ticket)).toBe('idle')
+      expect(rt.engine.isFollowupTask(ticket)).toBe(true)
+      // Echo of actual local date/time and timezone reached the owner's chat; no Gmail draft/send happened.
+      const assistantTexts = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content)
+      expect(assistantTexts.join('\n')).toContain(dueLocal)
+      expect(assistantTexts.join('\n')).toContain('Asia/Shanghai')
+      expect(gm.drafts).toHaveLength(0)
+      expect(gm.requests.filter(r => r.includes('/drafts') || r.includes('/send'))).toEqual([])
+      // Restart recovery finds the waiting agreement and re-ensures its due effect.
+      expect(rt.followups.recover()).toMatchObject({ requeued: 1 })
+
+      // Due check through the real Effects queue: read-only verify → draft → second read → in-chat result card.
+      rt.followups.reschedule(f.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
+      await new Promise(r => setTimeout(r, 90))
+      await rt.effects.tick()
+      expect(draftCalls).toBe(1)
+      const delivered = rt.followups.get(f.id)!
+      expect(delivered).toMatchObject({ status: 'draft_delivered', version: 3 })
+      expect(delivered.resultMessageId).toBeTruthy()
+      expect(delivered.lastVerifiedAt).toBeGreaterThan(0)
+      const resultMessages = () => rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)
+      expect(resultMessages()).toHaveLength(1)
+      expect(resultMessages()[0]).toMatchObject({ id: delivered.resultMessageId, role: 'assistant', content: '您好，想确认一下询价单 #42 是否方便回复？', ticketId: f.ticketId })
+      expect((resultMessages()[0]!.meta as any).followup).toMatchObject({ kind: 'draft', status: 'draft_delivered', targetEmail: 'xiaolin@example.com', lastVerifiedAt: delivered.lastVerifiedAt })
+      expect(gm.drafts).toHaveLength(0)
+      expect(rt.store.db.select().from(schema.memories).all()).toEqual([])
+      // Model usage is linked through the ledger ref; metrics carry no mail/draft bodies or addresses.
+      expect(followupUsage(rt.store, f.id)).toMatchObject({ calls: 1 })
+      expect(followupUsage(rt.store, f.id).tokens).toBeGreaterThanOrEqual(15)
+      const stats = JSON.stringify(followupStats(rt.store))
+      expect(stats).not.toContain('xiaolin@example.com')
+      expect(stats).not.toContain('询价单')
+      expect(stats).not.toContain('方便回复')
+
+      // A later reply arrives as a Gmail clue: the original card expires in place, with no second message.
+      gm.receive('Xiao Lin <xiaolin@example.com>', 'Re: 询价单 #42', '收到，马上看', { threadId: 't-follow', date: Date.now() })
+      await rt.sources.pollNow('gmail')
+      for (let i = 0; i < 40 && rt.followups.get(f.id)!.status !== 'replied_expired'; i++) await new Promise(r => setTimeout(r, 25))
+      expect(rt.followups.get(f.id)).toMatchObject({ status: 'replied_expired', version: delivered.version + 1 })
+      expect(resultMessages()).toHaveLength(1)
+      expect((resultMessages()[0]!.meta as any).followup).toMatchObject({ expired: true, status: 'replied_expired' })
+      expect(gm.drafts).toHaveLength(0)
+    } finally {
+      await rt.sources.save('gmail', { enabled: false, config })
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('keeps source disabled and account changed out of "no reply" and shows them as unverifiable (activity only when quiet)', async () => {
+    const gm = new FakeGmail()
+    const { server, config } = await connectFakeGmail(gm)
+    try {
+      rt.followups.setSettings({ enabled: true })
+      const cnv = rt.engine.mainConversation()
+      rt.engine.ensureThread(cnv)
+      const trg = rt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-x')
+      const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trg.triggerId], title: '跟进' })
+      const register = (threadId: string, anchor: string, quietAnomaly = false) => rt.followups.register({
+        ticketId: ticket.id, conversationId: cnv, originTriggerId: trg.triggerId, idempotencyKey: `followup:${trg.triggerId}:${anchor}`,
+        accountEmail: gm.email, threadId, anchorMessageId: anchor, anchorSentAt: Date.now() - 3_600_000,
+        targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单', dueAt: Date.now() + 60_000,
+        timezone: 'Asia/Shanghai', quietAnomaly,
+      })
+      const f = register('t-x', 'anchor-x').followup
+      // Source disabled at due time: unverifiable, never a draft.
+      await rt.sources.save('gmail', { enabled: false, config })
+      rt.followups.reschedule(f.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
+      await new Promise(r => setTimeout(r, 90))
+      await rt.effects.tick()
+      expect(rt.followups.get(f.id)).toMatchObject({ status: 'unverifiable', outcomeReason: 'source_disabled' })
+      const resultMsgs = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)
+      expect(resultMsgs).toHaveLength(1)
+      expect((resultMsgs[0]!.meta as any).followup).toMatchObject({ kind: 'unverifiable', outcomeReason: 'source_disabled' })
+      expect(gm.drafts).toHaveLength(0)
+
+      // Account switched while the source is enabled: claim stops with account_changed, no thread read.
+      await rt.sources.save('gmail', { enabled: true, config })
+      await new Promise(r => setTimeout(r, 30))
+      await rt.sources.pollNow('gmail')
+      const trg2 = rt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-y')
+      const ticket2 = rt.engine.startTask({ conversationId: cnv, triggerIds: [trg2.triggerId], title: '跟进2' })
+      const f2 = rt.followups.register({
+        ticketId: ticket2.id, conversationId: cnv, originTriggerId: trg2.triggerId, idempotencyKey: `followup:${trg2.triggerId}`,
+        accountEmail: gm.email, threadId: 't-y', anchorMessageId: 'anchor-y', anchorSentAt: Date.now() - 3_600_000,
+        targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单', dueAt: Date.now() + 60_000,
+        timezone: 'Asia/Shanghai', quietAnomaly: true,
+      }).followup
+      // Simulate a switched bound account (state email) before the due claim.
+      rt.store.sqlite.prepare("UPDATE kv SET value = ? WHERE key = 'source:gmail:email'").run(JSON.stringify('other@example.com'))
+      const before = gm.requests.length
+      rt.followups.reschedule(f2.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
+      await new Promise(r => setTimeout(r, 90))
+      await rt.effects.tick()
+      expect(rt.followups.get(f2.id)).toMatchObject({ status: 'unverifiable', outcomeReason: 'account_changed' })
+      expect(gm.requests.slice(before).filter(r => r.includes('/threads'))).toEqual([])
+      // quietAnomaly kept the anomaly out of chat (only the activity bar would show it).
+      expect(rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)).toHaveLength(1)
+    } finally {
+      await rt.sources.save('gmail', { enabled: false, config })
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+  it('ends silently when an early Gmail clue shows the target human replied before the due time', async () => {
+    const gm = new FakeGmail()
+    const { server, config } = await connectFakeGmail(gm)
+    try {
+      rt.followups.setSettings({ enabled: true })
+      gm.sent('Xiao Lin <xiaolin@example.com>', '询价单 #42', '请确认报价', { threadId: 't-early', date: Date.now() - 3_600_000 })
+      const cnv = rt.engine.mainConversation()
+      rt.engine.ensureThread(cnv)
+      const trg = rt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-early')
+      const ticketId = 'tkt_early'; const at = Date.now()
+      rt.store.db.insert(schema.tickets).values({
+        id: ticketId, name: 'early', title: '跟进', note: null, threadId: `webchat:${cnv}`,
+        origin: { triggerIds: [trg.triggerId] }, mandate: { by: 'owner', strength: 'explicit', triggerIds: [trg.triggerId], at, purpose: 'followup' },
+        directory: '/tmp', sessionId: 'ses_early', createdAt: at, updatedAt: at,
+      }).run()
+      const f = rt.followups.register({
+        ticketId, conversationId: cnv, originTriggerId: trg.triggerId, idempotencyKey: `followup:${trg.triggerId}`,
+        accountEmail: gm.email, threadId: 't-early', anchorMessageId: 'm1', anchorSentAt: Date.now() - 3_600_000,
+        targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单 #42', dueAt: Date.now() + 3_600_000,
+        timezone: 'Asia/Shanghai',
+      }).followup
+      expect(rt.engine.stage(rt.engine.ticket(ticketId))).toBe('idle')
+      gm.receive('Xiao Lin <xiaolin@example.com>', 'Re: 询价单 #42', '收到', { threadId: 't-early', date: Date.now() })
+      await rt.sources.pollNow('gmail')
+      for (let i = 0; i < 40 && rt.followups.get(f.id)!.status !== 'replied_silent'; i++) await new Promise(r => setTimeout(r, 25))
+      expect(rt.followups.get(f.id)).toMatchObject({ status: 'replied_silent', version: 2 })
+      expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')).toEqual([])
+      expect(rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)).toEqual([])
+      expect(gm.drafts).toHaveLength(0)
+    } finally {
+      await rt.sources.save('gmail', { enabled: false, config })
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+})
+
+describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibility', () => {
+  const json = (method: string, body: unknown) => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const asDevice = (token: string, path: string, init: RequestInit = {}) => app.request(`${base}${path}`, {
+    ...init,
+    headers: { host: '127.0.0.1:7420', authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(init.headers as object) },
+  })
+  const device = (scopes: any[], name = 'device') => {
+    const token = rt.auth.issueDeviceSession({ name, kind: 'watch' }, scopes, {}, 'test').accessToken
+    // Pairing normalizes every device to include `chat`; pin the exact scope set to exercise least-privilege devices too.
+    rt.store.sqlite.prepare('UPDATE auth_devices SET scopes = ? WHERE name = ?').run(JSON.stringify(scopes), name)
+    return token
+  }
+
+  const seed = (opts: {
+    enable?: boolean
+    title?: string
+    status?: 'waiting' | 'checking' | 'draft_delivered' | 'needs_decision' | 'unverifiable'
+    anchor?: string
+    version?: number
+    outcomeReason?: string | null
+    detail?: string | null
+    result?: { content: string; meta: Record<string, unknown> } | null
+    dueAt?: number
+    quietAnomaly?: boolean
+  } = {}) => {
+    if (opts.enable !== false) rt.followups.setSettings({ enabled: true })
+    const cnv = rt.engine.mainConversation()
+    rt.engine.ensureThread(cnv)
+    const at = Date.now()
+    const threadId = `webchat:${cnv}`
+    const triggerId = newId('trg')
+    rt.store.db.insert(schema.triggers).values({ id: triggerId, threadId, source: 'webchat', actor: 'owner', human: true, text: '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-proto', at }).run()
+    const ticketId = newId('tkt')
+    rt.store.db.insert(schema.sessions).values({
+      id: `ses_${ticketId.slice(4)}`, role: 'worker', modelRole: 'worker', state: 'idle', meta: {}, createdAt: at, updatedAt: at,
+    }).run()
+    rt.store.db.insert(schema.tickets).values({
+      id: ticketId, name: 'followup', title: opts.title ?? '跟进小林报价', note: null, threadId,
+      origin: { triggerIds: [triggerId] },
+      mandate: { by: 'owner', strength: 'explicit', triggerIds: [triggerId], at, purpose: 'followup' },
+      directory: '/tmp', sessionId: `ses_${ticketId.slice(4)}`, createdAt: at, updatedAt: at,
+    }).run()
+    const dueAt = opts.dueAt ?? at + 3_600_000
+    const f = rt.followups.register({
+      ticketId, conversationId: cnv, originTriggerId: triggerId, idempotencyKey: `followup:${triggerId}`,
+      accountEmail: 'me@example.com', threadId: 't-proto', anchorMessageId: opts.anchor ?? `anchor-${triggerId}`, anchorSentAt: at - 3_600_000,
+      targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单 #42',
+      threadUrl: 'https://mail.google.com/mail/u/0/#all/t-proto', dueAt, timezone: 'Asia/Shanghai', quietAnomaly: opts.quietAnomaly,
+    }).followup
+    let resultMessageId: string | null = null
+    if (opts.result) {
+      resultMessageId = newId('msg')
+      rt.store.db.insert(schema.messages).values({
+        id: resultMessageId, conversationId: cnv, role: 'assistant', content: opts.result.content, ticketId, createdAt: at,
+        meta: {
+          followup: {
+            id: f.id, version: opts.version ?? 2, kind: 'draft', status: 'draft_delivered',
+            targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单 #42',
+            threadUrl: 'https://mail.google.com/mail/u/0/#all/t-proto', dueAt, timezone: 'Asia/Shanghai',
+            lastVerifiedAt: at, outcomeReason: opts.outcomeReason ?? null, detail: opts.detail ?? null,
+            ...opts.result.meta,
+          },
+        },
+      }).run()
+    }
+    if (opts.status || opts.version || opts.outcomeReason !== undefined || opts.detail !== undefined || resultMessageId) {
+      rt.store.db.update(schema.followups).set({
+        ...(opts.status ? { status: opts.status } : {}),
+        ...(opts.version ? { version: opts.version } : {}),
+        ...(opts.outcomeReason !== undefined ? { outcomeReason: opts.outcomeReason } : {}),
+        ...(opts.detail !== undefined ? { detail: opts.detail } : {}),
+        ...(resultMessageId ? { resultMessageId, lastVerifiedAt: at } : {}),
+      }).where(eq(schema.followups.id, f.id)).run()
+    }
+    return { cnv, triggerId, ticketId, followupId: f.id, resultMessageId, dueAt }
+  }
+
+  it('serves follow-up summaries by scope, hides draft bodies/thread links from task-read-only devices, filters search and keeps the internal bridge closed', async () => {
+    const seeded = seed({
+      status: 'draft_delivered', version: 2,
+      result: { content: '机密草稿内容：报价可以再谈', meta: { kind: 'draft', status: 'draft_delivered' } },
+    })
+    // Admin sees the summary + original-mail link, never the draft body or the bound Gmail account address.
+    const adminTickets = await (await call('/v1/tickets')).json() as any
+    const adminTicket = adminTickets.tickets.find((t: any) => t.id === seeded.ticketId)
+    expect(adminTicket.followup).toMatchObject({
+      id: seeded.followupId, version: 2, status: 'draft_delivered', targetEmail: 'xiaolin@example.com', targetLabel: '小林',
+      timezone: 'Asia/Shanghai', canReschedule: false, canCancel: true, canRedraft: false, canRestartFromFollowupSent: false,
+      threadUrl: 'https://mail.google.com/mail/u/0/#all/t-proto',
+    })
+    expect(adminTicket.followupTask).toBe(true)
+    const adminListJson = JSON.stringify(adminTickets)
+    expect(adminListJson).not.toContain('机密草稿内容')
+    expect(adminListJson).not.toContain('me@example.com')
+    const adminDetail = await (await call(`/v1/tickets/${seeded.ticketId}`)).json() as any
+    expect(adminDetail.ticket.followup).toMatchObject({ id: seeded.followupId, version: 2 })
+
+    // tasks:read only: summary visible, no threadUrl, no draft/message access, no mutations, no internal bridge, no settings.
+    const reader = device(['tasks:read'], 'reader')
+    const readerRes = await asDevice(reader, '/v1/tickets')
+    expect(readerRes.status).toBe(200)
+    const readerJson = await readerRes.json() as any
+    const readerTicket = readerJson.tickets.find((t: any) => t.id === seeded.ticketId)
+    expect(readerTicket.followup).toMatchObject({ id: seeded.followupId, version: 2, status: 'draft_delivered' })
+    expect(readerTicket.followup.threadUrl).toBeUndefined()
+    expect(JSON.stringify(readerJson)).not.toContain('机密草稿内容')
+    expect(JSON.stringify(readerJson)).not.toContain('me@example.com')
+    expect((await asDevice(reader, `/v1/messages/${seeded.resultMessageId}`)).status).toBe(403)
+    expect((await asDevice(reader, `/v1/conversations/${seeded.cnv}/messages`)).status).toBe(403)
+    const readerDetail = await asDevice(reader, `/v1/tickets/${seeded.ticketId}`)
+    expect(readerDetail.status).toBe(200)
+    const readerDetailJson = JSON.stringify(await readerDetail.json())
+    expect(readerDetailJson).not.toContain('mail.google.com')
+    expect(readerDetailJson).not.toContain('机密草稿内容')
+    const readerSearch = await asDevice(reader, `/v1/search?q=${encodeURIComponent('机密草稿内容')}`)
+    expect(readerSearch.status).toBe(200)
+    expect((await readerSearch.json() as any).messages).toEqual([])
+    expect((await asDevice(reader, `/v1/tickets/${seeded.ticketId}/followup/cancel`, json('POST', { version: 2 }))).status).toBe(403)
+    expect((await asDevice(reader, '/v1/followups/settings')).status).toBe(403)
+    expect((await asDevice(reader, '/v1/sources/gmail/http/followup/read', json('POST', { op: 'account' }))).status).toBe(403)
+
+    // chat + tasks:read: sees the original-mail link, the message meta and search hits; still cannot mutate without tasks:write.
+    const chatter = device(['chat', 'tasks:read'], 'phone')
+    const chatTicket = (await (await asDevice(chatter, '/v1/tickets')).json() as any).tickets.find((t: any) => t.id === seeded.ticketId)
+    expect(chatTicket.followup.threadUrl).toBe('https://mail.google.com/mail/u/0/#all/t-proto')
+    const chatMsg = await asDevice(chatter, `/v1/messages/${seeded.resultMessageId}`)
+    expect(chatMsg.status).toBe(200)
+    expect((await chatMsg.json() as any).message.meta.followup).toMatchObject({ kind: 'draft', status: 'draft_delivered' })
+    const chatSearch = await (await asDevice(chatter, `/v1/search?q=${encodeURIComponent('机密草稿内容')}`)).json() as any
+    expect(chatSearch.messages.map((m: any) => m.id)).toContain(seeded.resultMessageId)
+    expect((await asDevice(chatter, `/v1/tickets/${seeded.ticketId}/followup/cancel`, json('POST', { version: 2 }))).status).toBe(403)
+
+    // approvals-only device: no task list, no message, no search, no follow-up details in the reconnect snapshot.
+    const approver = device(['approvals'], 'approver')
+    expect((await asDevice(approver, '/v1/tickets')).status).toBe(403)
+    expect((await asDevice(approver, `/v1/messages/${seeded.resultMessageId}`)).status).toBe(403)
+    expect((await asDevice(approver, '/v1/search?q=机密')).status).toBe(403)
+    expect((await asDevice(approver, '/v1/followups/settings')).status).toBe(403)
+    expect((await asDevice(approver, '/v1/state')).status).toBe(403)
+    // A lightweight chat + approvals device (the usual paired client) reconnects to /v1/state without any follow-up details.
+    const light = device(['chat', 'approvals'], 'light')
+    const stateRes = await asDevice(light, '/v1/state')
+    expect(stateRes.status).toBe(200)
+    const stateJson = JSON.stringify(await stateRes.json())
+    expect(stateJson).not.toContain('机密草稿内容')
+    expect(stateJson).not.toContain('xiaolin@example.com')
+    expect(stateJson).not.toContain('mail.google.com')
+    expect(stateJson).not.toContain(seeded.followupId)
+
+    // The public plugin route never exposes the internal read-only bridge.
+    const publicBridge = await app.request(`${base}/plugin/gmail/followup/read`, { method: 'POST', headers: { host: '127.0.0.1:7420', 'content-type': 'application/json' }, body: '{"op":"account"}' })
+    expect(publicBridge.status).toBe(404)
+    // A plain chat device cannot reach the internal bridge through the authenticated source route either.
+    expect((await asDevice(chatter, '/v1/sources/gmail/http/followup/read', json('POST', { op: 'account' }))).status).toBe(403)
+
+    // /v1/inbox stays person/* only: a waiting follow-up is not an approval item; a real pending approval on it stays visible.
+    const waiting = seed({ title: '等小林回复', enable: false })
+    expect((await (await call('/v1/inbox')).json() as any).items.map((t: any) => t.id)).not.toContain(waiting.ticketId)
+    rt.store.db.insert(schema.approvals).values({
+      id: newId('apv'), ticketId: waiting.ticketId, sessionId: `ses_${waiting.ticketId.slice(4)}`, tool: 'shell',
+      input: { command: 'echo hi' }, risk: 'external', reason: '需要同意', status: 'pending', createdAt: Date.now(), decidedAt: null,
+    }).run()
+    const inbox = await (await call('/v1/inbox')).json() as any
+    const inboxItem = inbox.items.find((t: any) => t.id === waiting.ticketId)
+    expect(inboxItem.stage).toBe('person/approve')
+    expect(inboxItem.followup).toMatchObject({ status: 'waiting' })
+  })
+
+  it('filters follow-up message and ticket events on reconnect by device scopes', async () => {
+    const seeded = seed({
+      status: 'draft_delivered', version: 2,
+      result: { content: '草稿X', meta: { kind: 'draft', status: 'draft_delivered' } },
+    })
+    const snap = await (await call('/v1/state')).json() as any
+    const baseCursor = snap.cursor
+    rt.bus.emit({ type: 'message.created', conversationId: seeded.cnv, messageId: seeded.resultMessageId! })
+    rt.bus.emit({ type: 'message.updated', conversationId: seeded.cnv, messageId: seeded.resultMessageId! })
+    rt.bus.emit({ type: 'ticket.updated', ticketId: seeded.ticketId })
+    const collect = async (token: string) => {
+      const ctrl = new AbortController()
+      const res = await app.request(`${base}/v1/events`, {
+        signal: ctrl.signal,
+        headers: { host: '127.0.0.1:7420', authorization: `Bearer ${token}`, 'last-event-id': baseCursor },
+      })
+      expect(res.status).toBe(200)
+      const frames: any[] = []
+      const reader = res.body!.getReader()
+      const decoder = new TextDecoder()
+      let buf = ''
+      const timer = setTimeout(() => ctrl.abort(), 2_000)
+      try {
+        while (!frames.some(f => f.event === 'ready')) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, '\n')
+          let cut: number
+          while ((cut = buf.indexOf('\n\n')) >= 0) {
+            const block = buf.slice(0, cut)
+            buf = buf.slice(cut + 2)
+            let event = 'message'
+            const data: string[] = []
+            for (const line of block.split('\n')) {
+              if (line.startsWith('event:')) event = line.slice(6).trim()
+              else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
+            }
+            let parsed: any
+            try { parsed = JSON.parse(data.join('\n')) } catch { parsed = undefined }
+            frames.push({ event, data: parsed })
+          }
+        }
+      } finally {
+        clearTimeout(timer)
+        ctrl.abort()
+        await reader.cancel().catch(() => {})
+      }
+      return frames.slice(0, -1)
+    }
+    expect((await collect(device(['approvals'], 'approver'))).map(f => f.data?.type)).toEqual([])
+    expect((await collect(device(['tasks:read'], 'reader'))).map(f => f.data?.type)).toEqual(['ticket.updated'])
+    expect((await collect(device(['chat', 'tasks:read'], 'phone'))).map(f => f.data?.type)).toEqual(['message.created', 'message.updated', 'ticket.updated'])
+    expect(eventAllowedForScopes({ type: 'message.created', conversationId: 'c', messageId: 'm' }, ['tasks:read'])).toBe(false)
+    expect(eventAllowedForScopes({ type: 'message.created', conversationId: 'c', messageId: 'm' }, ['chat'])).toBe(true)
+  })
+
+  it('lets only admin toggle the default-off trial, and disabling or halting invalidates active versions while keeping history', async () => {
+    const initial = await (await call('/v1/followups/settings')).json() as any
+    expect(initial.settings).toMatchObject({ enabled: false, halted: false })
+    const reader = device(['tasks:read'], 'reader')
+    expect((await asDevice(reader, '/v1/followups/settings')).status).toBe(403)
+    expect((await asDevice(reader, '/v1/followups/settings', json('PUT', { enabled: true }))).status).toBe(403)
+
+    const enabled = await (await call('/v1/followups/settings', json('PUT', { enabled: true }))).json() as any
+    expect(enabled.settings).toMatchObject({ enabled: true, halted: false })
+    const seeded = seed({ enable: false })
+    expect(rt.followups.get(seeded.followupId)).toMatchObject({ status: 'waiting', version: 1 })
+    expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')).toHaveLength(1)
+
+    const off = await (await call('/v1/followups/settings', json('PUT', { enabled: false }))).json() as any
+    expect(off.settings).toMatchObject({ enabled: false })
+    expect(rt.followups.get(seeded.followupId)).toMatchObject({ status: 'waiting', version: 2 })
+    expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')).toEqual([])
+    expect(rt.followups.list()).toHaveLength(1)
+    expect(rt.followups.recover()).toMatchObject({ requeued: 0, skipped: 1 })
+
+    // Re-enable: the owner can reschedule manually from history; the halt switch then bumps again and cancels the queue.
+    await call('/v1/followups/settings', json('PUT', { enabled: true }))
+    const resumed = await call(`/v1/tickets/${seeded.ticketId}/followup/reschedule`, json('POST', { version: 2, dueAt: Date.now() + 7_200_000 }))
+    expect(resumed.status).toBe(200)
+    expect((await resumed.json() as any).followup).toMatchObject({ version: 3, status: 'waiting' })
+    const halted = await (await call('/v1/followups/settings', json('PUT', { halted: true }))).json() as any
+    expect(halted.settings).toMatchObject({ enabled: true, halted: true })
+    expect(rt.followups.get(seeded.followupId)).toMatchObject({ status: 'waiting', version: 4 })
+    expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')).toEqual([])
+    const stats = JSON.stringify(halted.stats)
+    expect(stats).not.toContain('xiaolin@example.com')
+    expect(stats).not.toContain('me@example.com')
+    expect(stats).not.toContain('询价单')
+    expect(halted.stats.events.registered).toBe(1)
+  })
+
+  it('enforces version-fenced 409 conflicts on reschedule/cancel/redraft/restart and resolves owner-local times', async () => {
+    // draft_failed -> redraft needs chat + tasks:write, then handled ends the agreement (no longer in the summary).
+    const failed = seed({
+      status: 'draft_delivered', version: 2, outcomeReason: 'draft_failed', detail: '模型超时',
+      result: { content: '已核实对方尚未回复，但草稿生成失败。', meta: { kind: 'draft_failed', status: 'draft_delivered', draftFailed: true } },
+    })
+    const writer = device(['tasks:read', 'tasks:write'], 'writer')
+    expect((await asDevice(writer, `/v1/tickets/${failed.ticketId}/followup/redraft`, json('POST', { version: 2 }))).status).toBe(403)
+    expect((await call(`/v1/tickets/${failed.ticketId}/followup/redraft`, json('POST', { version: 1 }))).status).toBe(409)
+    const redrafted = await call(`/v1/tickets/${failed.ticketId}/followup/redraft`, json('POST', { version: 2 }))
+    expect(redrafted.status).toBe(200)
+    expect((await redrafted.json() as any).followup).toMatchObject({ status: 'waiting', version: 3 })
+    expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due' && e.key === failed.followupId)).toHaveLength(1)
+    expect((await call(`/v1/tickets/${failed.ticketId}/followup/handled`, json('POST', { version: 2 }))).status).toBe(409)
+    const handled = await call(`/v1/tickets/${failed.ticketId}/followup/handled`, json('POST', { version: 3 }))
+    expect(handled.status).toBe(200)
+    expect((await handled.json() as any).followup).toMatchObject({ status: 'handled', version: 4 })
+    const afterHandled = (await (await call('/v1/tickets')).json() as any).tickets.find((t: any) => t.id === failed.ticketId)
+    expect(afterHandled.followup).toBeUndefined()
+    expect(afterHandled.followupTask).toBe(true)
+    expect((await call(`/v1/tickets/${failed.ticketId}/followup/cancel`, json('POST', { version: 4 }))).status).toBe(409)
+
+    // Reschedule with owner-local time + timezone; stale version 409; DST ambiguity 400; cancel stale 409.
+    const pending = seed({ enable: false, title: '改期测试' })
+    const local = '2026-12-30 15:00'
+    const resched = await call(`/v1/tickets/${pending.ticketId}/followup/reschedule`, json('POST', { version: 1, dueLocal: local, timezone: 'Asia/Shanghai' }))
+    expect(resched.status).toBe(200)
+    const reschedBody = await resched.json() as any
+    expect(reschedBody.followup).toMatchObject({ status: 'waiting', version: 2, timezone: 'Asia/Shanghai' })
+    expect(reschedBody.followup.dueAt).toBe((resolveZonedTime({ year: 2026, month: 12, day: 30, hour: 15, minute: 0 }, 'Asia/Shanghai') as any).at)
+    expect((await call(`/v1/tickets/${pending.ticketId}/followup/reschedule`, json('POST', { version: 1, dueAt: Date.now() + 60_000 }))).status).toBe(409)
+    expect((await call(`/v1/tickets/${pending.ticketId}/followup/reschedule`, json('POST', { version: 2, dueLocal: '2026-11-01 01:30', timezone: 'America/New_York' }))).status).toBe(400)
+    expect((await call(`/v1/tickets/${pending.ticketId}/followup/cancel`, json('POST', { version: 1 }))).status).toBe(409)
+    const cancelled = await call(`/v1/tickets/${pending.ticketId}/followup/cancel`, json('POST', { version: 2 }))
+    expect(cancelled.status).toBe(200)
+    expect((await cancelled.json() as any).followup).toMatchObject({ status: 'cancelled', version: 3 })
+    expect((await call('/v1/tickets/tkt_missing/followup/cancel', json('POST', { version: 1 }))).status).toBe(404)
+    expect((await call('/v1/tickets/cnv_missing/followup/cancel', json('POST', { version: 1 }))).status).toBe(404)
+
+    // owner_resent -> restart from the resent anchor stored on the result message meta; missing meta -> 409.
+    const resent = seed({
+      enable: false, title: '补发测试', status: 'needs_decision', version: 2, outcomeReason: 'owner_resent', detail: '主人已在原线程补发邮件',
+      result: {
+        content: '主人已在原线程补发邮件',
+        meta: { kind: 'needs_decision', status: 'needs_decision', outcomeReason: 'owner_resent', resentAnchorMessageId: 'anchor-2', resentAnchorSentAt: Date.now() - 1_000 },
+      },
+    })
+    expect((await call(`/v1/tickets/${resent.ticketId}/followup/restart`, json('POST', { version: 1, dueAt: Date.now() + 7_200_000 }))).status).toBe(409)
+    const restarted = await call(`/v1/tickets/${resent.ticketId}/followup/restart`, json('POST', { version: 2, dueAt: Date.now() + 7_200_000 }))
+    expect(restarted.status).toBe(200)
+    expect((await restarted.json() as any).followup).toMatchObject({ status: 'waiting', version: 3 })
+    expect(rt.followups.get(resent.followupId)).toMatchObject({ anchorMessageId: 'anchor-2', status: 'waiting', version: 3 })
+    expect(rt.store.db.select().from(schema.effects).all().find(e => e.kind === 'followup.due' && e.key === resent.followupId)?.payload).toMatchObject({ version: 3 })
+    const noAnchor = seed({ enable: false, title: '无补发', status: 'needs_decision', version: 2, outcomeReason: 'owner_resent', result: { content: '补发', meta: { kind: 'needs_decision', status: 'needs_decision', outcomeReason: 'owner_resent' } } })
+    expect((await call(`/v1/tickets/${noAnchor.ticketId}/followup/restart`, json('POST', { version: 2, dueAt: Date.now() + 7_200_000 }))).status).toBe(409)
+  })
+
+  it('continues a clarification answer into a successful registration through Router attach and the restricted Worker', async () => {
+    const gm = new FakeGmail()
+    const server = await gm.listen(0)
+    const port = (server.address() as AddressInfo).port
+    const gmBase = `http://127.0.0.1:${port}`
+    try {
+      await rt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: 'csecret', allowedSenders: [], apiUrl: gmBase, authUrl: `${gmBase}/auth`, tokenUrl: `${gmBase}/token` } })
+      const start = await rt.sources.http('gmail', new Request(`${gmBase}/api/sources/gmail/http/oauth/start`), 'oauth/start', { public: false, origin: gmBase })
+      const state = new URL((await start!.json() as { url: string }).url).searchParams.get('state')!
+      expect((await rt.sources.http('gmail', new Request(`${gmBase}/plugin/gmail/oauth/callback?code=${gm.issuedCode}&state=${state}`), 'oauth/callback', { public: true, origin: gmBase }))!.status).toBe(302)
+      const config = { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: gmBase, authUrl: `${gmBase}/auth`, tokenUrl: `${gmBase}/token` }
+      await rt.sources.save('gmail', { enabled: true, config })
+      await new Promise(r => setTimeout(r, 30))
+      await rt.sources.pollNow('gmail')
+
+      const link = 'https://mail.google.com/mail/u/0/#all/t-clarify'
+      const dueLocal = formatZonedTime(Date.now() + 24 * 3_600_000, 'Asia/Shanghai')
+      gm.sent('Xiao Lin <xiaolin@example.com>', '询价单 #42', '第一次报价', { threadId: 't-clarify', date: Date.now() - 7_200_000, id: 'anchor-a' })
+      gm.sent('Xiao Lin <xiaolin@example.com>', '询价单 #42', '第二次报价', { threadId: 't-clarify', date: Date.now() - 3_600_000, id: 'anchor-b' })
+      const attr = (text: string, name: string) => new RegExp(`${name}="([^"]+)"`).exec(text)?.[1]
+      let followupTicketId = ''
+      let registerCalls = 0
+      let clarificationQuestions = 0
+      const script = (o: any) => {
+        const system = systemText(o)
+        const last = lastUserText(o)
+        const lastRole = o.prompt.at(-1)?.role
+        if (system.includes('负责替主人起草')) return { text: '您好，想确认一下询价单 #42 是否方便回复？' }
+        if (system.includes("You are the owner's personal assistant")) {
+          if (lastRole === 'tool') return { text: 'done' }
+          if (last.includes('<report')) {
+            const cnv = attr(last, 'conversation_id') ?? rt.engine.mainConversation()
+            const ticketId = attr(last, 'ticket_id')
+            if (ticketId) followupTicketId = ticketId
+            if (last.includes('human_action')) {
+              clarificationQuestions++
+              return { calls: [{ name: 'reply', input: { conversation_id: cnv, ticket_id: ticketId, text: '原线程里有两封已发邮件，请告诉我要跟进哪一封（发时间、主题或 message ID）。' } }] }
+            }
+            const summary = /已登记[^\n]*/.exec(last)?.[0] ?? '已登记跟进'
+            return { calls: [{ name: 'reply', input: { conversation_id: cnv, ticket_id: ticketId, text: summary } }] }
+          }
+          if (last.includes('anchor-b') || last.includes('第二封')) {
+            const cnv = attr(last, 'conversation_id') ?? rt.engine.mainConversation()
+            const trg = attr(last, 'trigger_id')
+            return { calls: [{ name: 'attach', input: { ticket_id: followupTicketId, trigger_id: trg } }] }
+          }
+          const cnv = attr(last, 'conversation_id')
+          const trg = attr(last, 'trigger_id')
+          return { calls: [{ name: 'start_task', input: { conversation_id: cnv, trigger_ids: [trg], title: '跟进小林报价', ack: '好，我核实一下原信。', purpose: 'followup' } }] }
+        }
+        // Restricted Worker: ask for clarification first, then register the anchor the owner confirmed.
+        if (lastRole === 'tool') {
+          const content = JSON.stringify(o.prompt.at(-1).content)
+          if (content.includes('needs_clarification')) return { calls: [{ name: 'report', input: { status: 'waiting', summary: '需要确认要跟进哪一封原信', human_action: { question: '原线程里有两封已发邮件，请告诉我要跟进哪一封（发时间、主题或 message ID）。' } } }] }
+          if (content.includes('"ok":true')) return { calls: [{ name: 'report', input: { status: 'waiting', summary: `已登记：${dueLocal}（Asia/Shanghai）` } }] }
+          return { calls: [{ name: 'report', input: { status: 'failed', summary: '登记失败' } }] }
+        }
+        registerCalls++
+        if (last.includes('anchor-b')) {
+          return { calls: [{ name: 'followup_register', input: { thread: link, anchor_message_id: 'anchor-b', target_email: 'xiaolin@example.com', due_local: dueLocal, timezone: 'Asia/Shanghai' } }] }
+        }
+        return { calls: [{ name: 'followup_register', input: { thread: link, due_local: dueLocal, timezone: 'Asia/Shanghai' } }] }
+      }
+      const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
+      const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+      const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+      hub.saveRole('router', { chain: [{ providerId: provider.id, model: 'm' }] })
+      rt.hub = hub
+      ;(rt.agents as any).hub = hub
+      rt.followups.setSettings({ enabled: true })
+
+      const cnv = rt.engine.mainConversation()
+      rt.engine.ensureThread(cnv)
+      const settle = async (rounds = 14) => { for (let i = 0; i < rounds; i++) { await new Promise(r => setTimeout(r, 40)); await rt.agents.idle() } }
+      rt.engine.receiveMessage(cnv, `明天下午三点小林还没回就写一封催信给我看，别发 ${link}`)
+      await settle()
+      expect(clarificationQuestions).toBe(1)
+      expect(rt.followups.list()).toHaveLength(0)
+      const afterQuestion = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content).join('\n')
+      expect(afterQuestion).toContain('两封已发邮件')
+
+      // The owner answers the clarification in the same conversation; the Router attaches it to the same follow-up task.
+      rt.engine.receiveMessage(cnv, '跟进第二封，message id anchor-b，收件人 xiaolin@example.com')
+      await settle()
+      expect(registerCalls).toBe(2)
+      const list = rt.followups.list()
+      expect(list).toHaveLength(1)
+      expect(list[0]).toMatchObject({ anchorMessageId: 'anchor-b', targetEmail: 'xiaolin@example.com', status: 'waiting' })
+      const ticket = rt.engine.ticket(list[0]!.ticketId)
+      expect(ticket.ended).toBeNull()
+      expect(rt.engine.stage(ticket)).toBe('idle')
+      const finalTexts = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content).join('\n')
+      expect(finalTexts).toContain(dueLocal)
+      expect(finalTexts).toContain('Asia/Shanghai')
+      expect(gm.drafts).toHaveLength(0)
+      expect(gm.requests.filter(r => r.includes('/drafts') || r.includes('/send'))).toEqual([])
+    } finally {
+      await rt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: gmBase, authUrl: `${gmBase}/auth`, tokenUrl: `${gmBase}/token` } })
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('restarts an owner-resent quiet anomaly from the stored row anchor without a result card, and prefers the row anchor over card meta', async () => {
+    const quiet = seed({ title: '安静补发', quietAnomaly: true })
+    const at = Date.now()
+    rt.store.db.update(schema.followups).set({
+      status: 'needs_decision', version: 2, outcomeReason: 'owner_resent', detail: '主人已在原线程补发邮件',
+      resentAnchorMessageId: 'anchor-resent', resentAnchorSentAt: at - 1_000,
+    }).where(eq(schema.followups.id, quiet.followupId)).run()
+    expect(quiet.resultMessageId).toBeNull()
+    expect(rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === quiet.cnv && (m.meta as any).followup)).toEqual([])
+    const restarted = await call(`/v1/tickets/${quiet.ticketId}/followup/restart`, json('POST', { version: 2, dueAt: at + 7_200_000 }))
+    expect(restarted.status).toBe(200)
+    expect((await restarted.json() as any).followup).toMatchObject({ status: 'waiting', version: 3 })
+    expect(rt.followups.get(quiet.followupId)).toMatchObject({
+      anchorMessageId: 'anchor-resent', anchorSentAt: at - 1_000, status: 'waiting', version: 3,
+      resentAnchorMessageId: null, resentAnchorSentAt: null,
+    })
+
+    // With a result card, the stored row anchor wins over stale card metadata.
+    const withCard = seed({
+      title: '卡片补发', status: 'needs_decision', version: 2, outcomeReason: 'owner_resent', detail: '补发',
+      result: { content: '补发', meta: { kind: 'needs_decision', status: 'needs_decision', outcomeReason: 'owner_resent', resentAnchorMessageId: 'stale-card-anchor', resentAnchorSentAt: at - 5_000 } },
+    })
+    rt.store.db.update(schema.followups).set({ resentAnchorMessageId: 'row-anchor', resentAnchorSentAt: at - 1_000 }).where(eq(schema.followups.id, withCard.followupId)).run()
+    const r2 = await call(`/v1/tickets/${withCard.ticketId}/followup/restart`, json('POST', { version: 2, dueAt: at + 7_200_000 }))
+    expect(r2.status).toBe(200)
+    expect(rt.followups.get(withCard.followupId)).toMatchObject({ anchorMessageId: 'row-anchor', anchorSentAt: at - 1_000 })
+    // The original card reflects the rescheduled waiting state.
+    const msg = rt.store.db.select().from(schema.messages).where(eq(schema.messages.id, withCard.resultMessageId!)).get()!
+    expect((msg.meta as any).followup).toMatchObject({ status: 'waiting', version: 3, dueAt: at + 7_200_000, outcomeReason: null, detail: null })
+  })
+
+  it('syncs the original result card meta and emits message.updated on handled, cancel and stopTask', async () => {
+    const handled = seed({ title: '已处理卡片', status: 'draft_delivered', version: 2, result: { content: '草稿正文', meta: { kind: 'draft', status: 'draft_delivered' } } })
+    const events: any[] = []
+    const off = rt.bus.on(e => events.push(e))
+    const res = await call(`/v1/tickets/${handled.ticketId}/followup/handled`, json('POST', { version: 2 }))
+    expect(res.status).toBe(200)
+    expect((await res.json() as any).followup).toMatchObject({ status: 'handled', version: 3 })
+    const msg1 = rt.store.db.select().from(schema.messages).where(eq(schema.messages.id, handled.resultMessageId!)).get()!
+    expect((msg1.meta as any).followup).toMatchObject({ status: 'handled', version: 3 })
+    expect(events).toContainEqual({ type: 'message.updated', conversationId: handled.cnv, messageId: handled.resultMessageId })
+    expect(events).toContainEqual({ type: 'ticket.updated', ticketId: handled.ticketId })
+
+    const cancelled = seed({
+      title: '取消卡片', enable: false, status: 'needs_decision', version: 2, outcomeReason: 'auto_reply', detail: '自动回执',
+      result: { content: '自动回执', meta: { kind: 'needs_decision', status: 'needs_decision', outcomeReason: 'auto_reply', detail: '自动回执' } },
+    })
+    events.length = 0
+    const cRes = await call(`/v1/tickets/${cancelled.ticketId}/followup/cancel`, json('POST', { version: 2 }))
+    expect(cRes.status).toBe(200)
+    const msg2 = rt.store.db.select().from(schema.messages).where(eq(schema.messages.id, cancelled.resultMessageId!)).get()!
+    expect((msg2.meta as any).followup).toMatchObject({ status: 'cancelled', version: 3, outcomeReason: 'cancelled' })
+    expect(events).toContainEqual({ type: 'message.updated', conversationId: cancelled.cnv, messageId: cancelled.resultMessageId })
+
+    const stopped = seed({
+      title: '停止联动', enable: false, status: 'needs_decision', version: 2, outcomeReason: 'auto_reply', detail: '自动回执',
+      result: { content: '自动回执', meta: { kind: 'needs_decision', status: 'needs_decision', outcomeReason: 'auto_reply', detail: '自动回执' } },
+    })
+    events.length = 0
+    const stopRes = await call(`/v1/tickets/${stopped.ticketId}/stop`, json('POST', {}))
+    expect(stopRes.status).toBe(200)
+    expect(rt.followups.get(stopped.followupId)).toMatchObject({ status: 'cancelled', version: 3, outcomeReason: 'ticket_ended' })
+    const msg3 = rt.store.db.select().from(schema.messages).where(eq(schema.messages.id, stopped.resultMessageId!)).get()!
+    expect((msg3.meta as any).followup).toMatchObject({ status: 'cancelled', version: 3, outcomeReason: 'ticket_ended' })
+    expect(events).toContainEqual({ type: 'message.updated', conversationId: stopped.cnv, messageId: stopped.resultMessageId })
+    off()
+  })
+
+  it('creates a fresh agreement after a terminal one when the owner attaches a new message to the same ticket', async () => {
+    const seeded = seed({ title: '终态后重委托' })
+    const cancel = await call(`/v1/tickets/${seeded.ticketId}/followup/cancel`, json('POST', { version: 1 }))
+    expect(cancel.status).toBe(200)
+    expect(rt.followups.list({ ticketId: seeded.ticketId })[0]).toMatchObject({ status: 'cancelled' })
+    const trg = rt.engine.receiveMessage(seeded.cnv, '再帮我跟进一次小林 https://mail.google.com/mail/u/0/#all/t-proto')
+    rt.agents.discardPending('ses_router')
+    rt.agents.cancel('ses_router')
+    await rt.agents.idle()
+    rt.engine.attach({ ticketId: seeded.ticketId, triggerId: trg.triggerId })
+    const trigger = rt.store.db.select().from(schema.triggers).where(eq(schema.triggers.id, trg.triggerId)).get()!
+    expect(trigger.disposition).toMatchObject({ attachedTo: seeded.ticketId })
+    const again = rt.followups.register({
+      ticketId: seeded.ticketId, conversationId: seeded.cnv, originTriggerId: trg.triggerId, idempotencyKey: `followup:${trg.triggerId}`,
+      accountEmail: 'me@example.com', threadId: 't-proto', anchorMessageId: 'anchor-second', anchorSentAt: Date.now() - 1_000,
+      targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单 #42', threadUrl: 'https://mail.google.com/mail/u/0/#all/t-proto',
+      dueAt: Date.now() + 7_200_000, timezone: 'Asia/Shanghai',
+    })
+    expect(again).toMatchObject({ created: true, reason: 'created' })
+    expect(rt.followups.list({ ticketId: seeded.ticketId })).toHaveLength(2)
+    expect(rt.followups.activeForTicket(seeded.ticketId)).toMatchObject({ id: again.followup.id, originTriggerId: trg.triggerId, status: 'waiting' })
+  })
+})
+
+describe('P2 AC-09/AC-10 attention digest, mute and background pause', () => {
+  const json = (method: string, body: unknown) => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const asDevice = (token: string, path: string, init: RequestInit = {}) => app.request(`${base}${path}`, {
+    ...init,
+    headers: { host: '127.0.0.1:7420', authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(init.headers as object) },
+  })
+  const device = (scopes: any[], name = 'device') => {
+    const token = rt.auth.issueDeviceSession({ name, kind: 'watch' }, scopes, {}, 'test').accessToken
+    rt.store.sqlite.prepare('UPDATE auth_devices SET scopes = ? WHERE name = ?').run(JSON.stringify(scopes), name)
+    return token
+  }
+  const hm = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  const quietNow = async () => {
+    const from = hm(new Date(Date.now() - 60_000))
+    const to = hm(new Date(Date.now() + 5 * 60_000))
+    const res = await call('/v1/settings/notifications', json('PUT', { quiet: { on: true, from, to } }))
+    expect(res.status).toBe(200)
+  }
+  const seedFollowup = (opts: { anchor?: string; thread?: string; title?: string } = {}) => {
+    rt.followups.setSettings({ enabled: true })
+    const cnv = rt.engine.mainConversation()
+    rt.engine.ensureThread(cnv)
+    const at = Date.now()
+    const threadId = `webchat:${cnv}`
+    const triggerId = newId('trg')
+    rt.store.db.insert(schema.triggers).values({ id: triggerId, threadId, source: 'webchat', actor: 'owner', human: true, text: '跟进小林 https://mail.google.com/mail/u/0/#all/t-p2', at }).run()
+    const ticketId = newId('tkt')
+    rt.store.db.insert(schema.sessions).values({ id: `ses_${ticketId.slice(4)}`, role: 'worker', modelRole: 'worker', state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.tickets).values({
+      id: ticketId, name: 'followup', title: opts.title ?? '跟进小林报价', note: null, threadId,
+      origin: { triggerIds: [triggerId] }, mandate: { by: 'owner', strength: 'explicit', triggerIds: [triggerId], at, purpose: 'followup' },
+      directory: '/tmp', sessionId: `ses_${ticketId.slice(4)}`, createdAt: at, updatedAt: at,
+    }).run()
+    const f = rt.followups.register({
+      ticketId, conversationId: cnv, originTriggerId: triggerId, idempotencyKey: `followup:${triggerId}`,
+      accountEmail: 'me@example.com', threadId: opts.thread ?? 't-p2', anchorMessageId: opts.anchor ?? 'anchor-p2', anchorSentAt: at - 60_000,
+      targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单 #42', threadUrl: 'https://mail.google.com/mail/u/0/#all/t-p2',
+      dueAt: at + 3_600_000, timezone: 'Asia/Shanghai',
+    }).followup
+    return { cnv, triggerId, ticketId, followupId: f.id }
+  }
+
+  it('AC-09: merges same-flight drops, filters the latest valid fact at the in-site digest, and never re-pushes', async () => {
+    await quietNow()
+    const notices: any[] = []
+    const off = rt.bus.on(e => { if (e.type === 'notice') notices.push(e) })
+    const t1 = Date.now()
+    rt.feed.post({ title: '去京都机票降价', text: '东航 MU529', icon: 'plane', card: { value: 1880, was: 2100, unit: '¥' }, matterKey: 'flight:MU529:11-28', source: 'travel', checkedAt: t1, eventAt: t1, eventSeq: 1 })
+    const t2 = Date.now() + 10
+    rt.feed.post({ title: '去京都机票降价', text: '东航 MU529', icon: 'plane', card: { value: 1799, was: 1880, unit: '¥' }, matterKey: 'flight:MU529:11-28', source: 'travel', checkedAt: t2, eventAt: t2, eventSeq: 2 })
+    expect(notices.filter(n => n.kind === 'price')).toHaveLength(0)
+    // Quiet hours ended at morning: the in-site summary entry consumes pending references.
+    expect((await call('/v1/settings/notifications', json('PUT', { quiet: { on: false, from: '23:00', to: '08:00' } }))).status).toBe(200)
+    const pending = await (await call('/v1/digest')).json() as any
+    expect(pending.count).toBe(1)
+    expect(pending.matters[0]).toMatchObject({ title: '去京都机票降价', card: { value: 1799 }, checkedAt: t2, version: 2 })
+    const consumed = await (await call('/v1/digest/consume', json('POST', {}))).json() as any
+    expect(consumed.delivered).toHaveLength(1)
+    expect(consumed.delivered[0].card.value).toBe(1799)
+    expect(notices.filter(n => n.kind === 'price')).toHaveLength(1)
+    expect(notices.find(n => n.kind === 'price').body).toContain('¥1799')
+    expect(notices.find(n => n.kind === 'price').body).toContain('核实于')
+    expect(notices.find(n => n.kind === 'price').body).not.toContain('1880')
+    expect((await (await call('/v1/digest')).json() as any).count).toBe(0)
+    expect((await (await call('/v1/digest/consume', json('POST', {}))).json() as any).delivered).toEqual([])
+
+    // Latest fact no longer qualifies (price rose back above budget): no old price, no empty digest.
+    const t3 = Date.now() + 20
+    rt.feed.post({ title: '去京都机票涨回预算外', text: '现在 ¥2200', icon: 'plane', card: { value: 2200, was: 1799, unit: '¥' }, matterKey: 'flight:MU529:11-28', source: 'travel', checkedAt: t3, eventAt: t3, eventSeq: 3, qualify: false })
+    expect((await (await call('/v1/digest')).json() as any).count).toBe(0)
+    expect((await (await call('/v1/digest/consume', json('POST', {}))).json() as any).delivered).toEqual([])
+    expect(notices.filter(n => n.kind === 'price')).toHaveLength(1)
+    off()
+  })
+
+  it('AC-10: mute stops ordinary reminders while feed updates and approvals continue; impact previews scope and agreements', async () => {
+    const seeded = seedFollowup({ title: '静音影响范围' })
+    const before = await (await call('/v1/settings/notifications')).json() as any
+    expect(before.settings.muted).toBe(false)
+    expect(before.impact).toMatchObject({ muted: false, ordinaryReminders: true, checksContinue: true, siteResultsContinue: true, approvalsUnaffected: true })
+    expect(before.impact.agreements.followups.map((f: any) => f.id)).toContain(seeded.followupId)
+    expect(before.impact.agreements.followups[0]).toMatchObject({ paused: false, threadUrl: expect.stringContaining('mail.google.com') })
+
+    const muted = await call('/v1/settings/notifications', json('PUT', { muted: true }))
+    expect(muted.status).toBe(200)
+    expect((await muted.json() as any).settings.muted).toBe(true)
+    const attention = await (await call('/v1/attention')).json() as any
+    expect(attention.muted).toBe(true)
+    expect(attention.muteImpact.agreements.followups.map((f: any) => f.id)).toContain(seeded.followupId)
+
+    const notices: any[] = []
+    const off = rt.bus.on(e => { if (e.type === 'notice') notices.push(e) })
+    const t = Date.now()
+    const item = rt.feed.post({ title: '静音时的变化', card: { value: 1234, unit: '¥' }, matterKey: 'm:app-muted', source: 'travel', checkedAt: t, eventAt: t })
+    expect(notices.filter(n => n.kind === 'price' || n.kind === 'feed')).toHaveLength(0)
+    // In-site result is still updated and readable.
+    const feed = await (await call('/v1/feed')).json() as any
+    expect(feed.items.map((i: any) => i.id)).toContain(item.id)
+    // Muted: the change stays pending for the in-site summary (no system popup), and manual summary consumes it with a clear reason.
+    expect((await (await call('/v1/digest')).json() as any).count).toBe(1)
+    const mutedConsume = await (await call('/v1/digest/consume', json('POST', {}))).json() as any
+    expect(mutedConsume).toMatchObject({ bannerSuppressed: true, reason: 'muted' })
+    expect(mutedConsume.delivered).toHaveLength(1)
+    expect(notices.filter(n => n.kind === 'price' || n.kind === 'feed')).toHaveLength(0)
+    // Approval notice still goes out even when muted.
+    const approval = rt.reviewer.pending // touch reviewer path via a pending approval row + bus event
+    void approval
+    rt.store.db.insert(schema.approvals).values({ id: newId('apv'), ticketId: seeded.ticketId, sessionId: 'ses_x', tool: 'shell', input: { command: 'rm -rf build' }, risk: 'destructive', reason: '需要确认清理', status: 'pending', createdAt: Date.now() }).run()
+    rt.bus.emit({ type: 'approval.updated', approvalId: 'apv_x', ticketId: seeded.ticketId })
+    expect(notices.filter(n => n.kind === 'approval')).toHaveLength(1)
+    off()
+    await call('/v1/settings/notifications', json('PUT', { muted: false }))
+  })
+
+  it('AC-10: previews impact, pauses scoped background work, isolates single-item pauses, persists and resumes safely', async () => {
+    const f1 = seedFollowup({ title: '暂停跟进一', anchor: 'anchor-1', thread: 't-1' })
+    const f2 = seedFollowup({ title: '暂停跟进二', anchor: 'anchor-2', thread: 't-2' })
+    // Preview before pausing shows scope, involved agreements and unaffected scope.
+    const preview = await (await call('/v1/attention/preview', json('POST', { scopes: [{ kind: 'source', targetId: 'gmail' }] }))).json() as any
+    expect(preview.pause.scopes).toEqual([{ kind: 'source', targetId: 'gmail', scopeKey: 'source:gmail' }])
+    expect(preview.pause.sources).toMatchObject([{ id: 'gmail' }])
+    expect(preview.pause.followups.map((f: any) => f.id).sort()).toEqual([f1.followupId, f2.followupId].sort())
+    expect(preview.pause.unaffected).toMatchObject({ manualWork: true, approvals: true })
+    expect(preview.pause.unaffected.otherSources.map((s: any) => s.id)).not.toContain('gmail')
+
+    // Single-item pause does not affect other work sharing the same source.
+    const single = await call('/v1/pauses', json('POST', { scopes: [{ kind: 'followup', targetId: f1.followupId }] }))
+    expect(single.status).toBe(200)
+    const singleBody = await single.json() as any
+    expect(singleBody.overview.pauses.map((p: any) => p.scopeKey)).toEqual([`followup:${f1.followupId}`])
+    expect(rt.pauseRegistry.isFollowupPaused(rt.followups.get(f1.followupId)!)).toBe(true)
+    expect(rt.pauseRegistry.isFollowupPaused(rt.followups.get(f2.followupId)!)).toBe(false)
+    const effectsAfterSingle = rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')
+    expect(effectsAfterSingle.map(e => e.key)).toEqual([f2.followupId])
+    // Tickets surface the paused flag on the agreement summary.
+    const tickets = (await (await call('/v1/tickets')).json() as any).tickets
+    expect(tickets.find((t: any) => t.id === f1.ticketId).followup).toMatchObject({ paused: true })
+    expect(tickets.find((t: any) => t.id === f2.ticketId).followup).toMatchObject({ paused: false })
+
+    // Source-level pause cancels queued work for all its follow-ups and aborts in-flight checks.
+    const sourcePause = await call('/v1/pauses', json('POST', { scopes: [{ kind: 'source', targetId: 'gmail' }] }))
+    expect(sourcePause.status).toBe(200)
+    expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')).toEqual([])
+    expect(rt.followups.recover()).toMatchObject({ requeued: 0 })
+    // Pause persists across a fresh registry on the same store (restart keeps pause).
+    const restarted = new (await import('@nuonuo/core')).PauseRegistry(rt.store)
+    expect(restarted.isSourcePaused('gmail')).toBe(true)
+    expect(restarted.isFollowupPaused(rt.followups.get(f2.followupId)!)).toBe(true)
+
+    // Resume: while source gmail is disabled/unauthorized, it reports unverifiable and stays stopped without scheduling.
+    await rt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: 'csecret', allowedSenders: [] } })
+    const resumed = await call('/v1/pauses/resume', json('POST', {}))
+    expect(resumed.status).toBe(200)
+    const resumedBody = await resumed.json() as any
+    expect(resumedBody.results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ scopeKey: 'source:gmail', status: 'unverifiable' }),
+      expect.objectContaining({ id: f1.followupId, status: 'unverifiable' }),
+      expect.objectContaining({ id: f2.followupId, status: 'unverifiable' }),
+    ]))
+    expect(rt.pauseRegistry.active()).toEqual([])
+    expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')).toEqual([])
+    expect(rt.followups.get(f1.followupId)).toMatchObject({ status: 'unverifiable', outcomeReason: 'source_disabled' })
+    expect(rt.followups.get(f2.followupId)).toMatchObject({ status: 'unverifiable', outcomeReason: 'source_disabled' })
+    expect(resumedBody.overview.pauses).toEqual([])
+  })
+
+  it('AC-10: resume of a valid paused agreement checks current state once and rebuilds the future schedule without batch backfill', async () => {
+    const seeded = seedFollowup({ title: '恢复只查现状' })
+    // Keep the source checks deterministic without connecting a real Gmail source.
+    ;(rt.followups as any).options.sourceEnabled = () => true
+    ;(rt.followups as any).options.accountMatches = () => true
+    const f = rt.followups.get(seeded.followupId)!
+    // Simulate a pause that started while the agreement was due: queued effect removed and due time passed.
+    const dueAt = Date.now() - 60_000
+    rt.store.db.update(schema.followups).set({ dueAt, status: 'checking', claimedAt: Date.now() - 30_000 }).where(eq(schema.followups.id, f.id)).run()
+    rt.store.db.delete(schema.effects).run()
+    await call('/v1/pauses', json('POST', { scopes: [{ kind: 'followup', targetId: f.id }] }))
+    expect(rt.followups.get(f.id)).toMatchObject({ status: 'waiting' })
+    expect(rt.pauseRegistry.isFollowupPaused(rt.followups.get(f.id)!)).toBe(true)
+    const res = await call('/v1/pauses/resume', json('POST', { scopes: [{ kind: 'followup', targetId: f.id }] }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    expect(body.results).toEqual(expect.arrayContaining([expect.objectContaining({ id: f.id, status: 'rescheduled' })]))
+    const queued = rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due' && e.key === f.id)
+    expect(queued).toHaveLength(1)
+    expect(queued[0]!.dueAt).toBeLessThanOrEqual(Date.now())
+    expect(rt.pauseRegistry.isFollowupPaused(rt.followups.get(f.id)!)).toBe(false)
+  })
+
+  it('AC-10: pause cancels proactive screening effects, and RBAC/scope filters attention and control endpoints', async () => {
+    const trgId = newId('trg')
+    rt.store.db.insert(schema.threads).values({ id: 'gmail:thread-p2', source: 'gmail', ref: 'gmail:thread-p2', meta: { title: '邮件' }, createdAt: Date.now() }).run()
+    rt.store.db.insert(schema.triggers).values({ id: trgId, threadId: 'gmail:thread-p2', source: 'gmail', actor: 'x@example.com', human: true, text: '一封邮件', at: Date.now() }).run()
+    rt.store.db.insert(schema.effects).values({ kind: 'proactive.screen', key: trgId, payload: { triggerId: trgId }, dueAt: Date.now(), attempts: 0, createdAt: Date.now() }).run()
+    await call('/v1/pauses', json('POST', { scopes: [{ kind: 'proactive', targetId: '*' }] }))
+    expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'proactive.screen')).toEqual([])
+    expect(await rt.screener.screen(trgId)).toBeUndefined()
+    await call('/v1/pauses/resume', json('POST', {}))
+
+    const reader = device(['tasks:read'], 'p2-reader')
+    expect(((await (await asDevice(reader, '/v1/hello')).json()) as any).features).toContain('attention')
+    expect(((await (await call('/v1/hello')).json()) as any).features).toContain('attention')
+    expect((await asDevice(reader, '/v1/attention')).status).toBe(200)
+    expect((await asDevice(reader, '/v1/digest')).status).toBe(200)
+    expect((await asDevice(reader, '/v1/attention/preview', json('POST', { scopes: [{ kind: 'source', targetId: 'gmail' }] }))).status).toBe(200)
+    expect((await asDevice(reader, '/v1/pauses', json('POST', { scopes: [{ kind: 'source', targetId: 'gmail' }] }))).status).toBe(403)
+    expect((await asDevice(reader, '/v1/digest/consume', json('POST', {}))).status).toBe(403)
+    expect((await asDevice(reader, '/v1/settings/notifications', json('PUT', { muted: true }))).status).toBe(403)
+    // Devices without tasks:read (approvals-only or chat-only) cannot read attention or digest.
+    const approver = device(['approvals'], 'p2-approver')
+    expect(((await (await asDevice(approver, '/v1/hello')).json()) as any).features).not.toContain('attention')
+    expect((await asDevice(approver, '/v1/attention')).status).toBe(403)
+    expect((await asDevice(approver, '/v1/digest')).status).toBe(403)
+    expect((await asDevice(approver, '/v1/pauses', json('POST', { scopes: [{ kind: 'source', targetId: 'gmail' }] }))).status).toBe(403)
+    const chatter = device(['chat'], 'p2-chat')
+    expect((await asDevice(chatter, '/v1/attention')).status).toBe(403)
+    // tasks:read device sees no threadUrl in agreement views; chat/admin does.
+    const seeded = seedFollowup({ title: '权限过滤' })
+    const readerAttention = await (await asDevice(reader, '/v1/attention')).json() as any
+    const fView = readerAttention.agreements.followups.find((x: any) => x.id === seeded.followupId)
+    expect(fView).toBeTruthy()
+    expect(fView.threadUrl).toBeUndefined()
+    const adminAttention = await (await call('/v1/attention')).json() as any
+    expect(adminAttention.agreements.followups.find((x: any) => x.id === seeded.followupId).threadUrl).toContain('mail.google.com')
+  })
+
+  it('B1/N1: opening 动态 (POST /feed/seen) keeps pending matters, and manual summary consumes them during quiet hours with banner suppressed', async () => {
+    await quietNow()
+    const notices: any[] = []
+    const off = rt.bus.on(e => { if (e.type === 'notice') notices.push(e) })
+    const t = Date.now()
+    rt.feed.post({ title: '打开动态后仍待汇总', card: { value: 1799, unit: '¥' }, matterKey: 'flight:SEEN-APP', checkedAt: t, eventAt: t })
+    expect((await call('/v1/feed/seen', json('POST', {}))).status).toBe(200)
+    expect((await (await call('/v1/digest')).json() as any).count).toBe(1)
+    const res = await (await call('/v1/digest/consume', json('POST', {}))).json() as any
+    expect(res.delivered).toHaveLength(1)
+    expect(res.delivered[0].card.value).toBe(1799)
+    expect(res).toMatchObject({ bannerSuppressed: true, reason: 'quiet' })
+    expect(notices.filter(n => n.kind === 'price')).toHaveLength(0)
+    expect((await (await call('/v1/digest')).json() as any).count).toBe(0)
+    expect((await (await call('/v1/digest/consume', json('POST', {}))).json() as any).delivered).toEqual([])
+    off()
+  })
+
+  it('B2: blocked-source resume preserves delivered result cards verbatim (draft body, meta, status, version)', async () => {
+    const seeded = seedFollowup({ title: '保留已交付草稿' })
+    const f = rt.followups.get(seeded.followupId)!
+    const cardId = newId('msg')
+    const at = Date.now()
+    const meta = { id: f.id, version: 2, kind: 'draft', status: 'draft_delivered', targetEmail: f.targetEmail, targetLabel: f.targetLabel, subject: f.subject, threadUrl: f.threadUrl, dueAt: f.dueAt, timezone: f.timezone, lastVerifiedAt: at, outcomeReason: null, detail: null }
+    rt.store.db.insert(schema.messages).values({ id: cardId, conversationId: seeded.cnv, role: 'assistant', content: '这是要保留的催信草稿正文', ticketId: seeded.ticketId, meta: { followup: meta }, createdAt: at }).run()
+    rt.store.db.update(schema.followups).set({ status: 'draft_delivered', version: 2, resultMessageId: cardId, lastVerifiedAt: at, outcomeReason: null, detail: null }).where(eq(schema.followups.id, f.id)).run()
+    // Second delivered card in needs_decision status must be preserved too.
+    const seeded2 = seedFollowup({ title: '保留待决卡片', anchor: 'anchor-nd', thread: 't-nd' })
+    const f2 = rt.followups.get(seeded2.followupId)!
+    const card2Id = newId('msg')
+    const meta2 = { id: f2.id, version: 3, kind: 'needs_decision', status: 'needs_decision', targetEmail: f2.targetEmail, targetLabel: f2.targetLabel, subject: f2.subject, threadUrl: f2.threadUrl, dueAt: f2.dueAt, timezone: f2.timezone, lastVerifiedAt: at, outcomeReason: 'auto_reply', detail: '收到自动回执' }
+    rt.store.db.insert(schema.messages).values({ id: card2Id, conversationId: seeded2.cnv, role: 'assistant', content: '收到自动回执，不是对方的本人回复', ticketId: seeded2.ticketId, meta: { followup: meta2 }, createdAt: at }).run()
+    rt.store.db.update(schema.followups).set({ status: 'needs_decision', version: 3, resultMessageId: card2Id, lastVerifiedAt: at, outcomeReason: 'auto_reply', detail: '收到自动回执' }).where(eq(schema.followups.id, f2.id)).run()
+    await rt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: 'csecret', allowedSenders: [] } })
+    expect((await call('/v1/pauses', json('POST', { scopes: [{ kind: 'source', targetId: 'gmail' }] }))).status).toBe(200)
+    const res = await call('/v1/pauses/resume', json('POST', {}))
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    expect(body.results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: f.id, status: 'preserved' }),
+      expect.objectContaining({ id: f2.id, status: 'preserved' }),
+    ]))
+    expect(rt.followups.get(f.id)).toMatchObject({ status: 'draft_delivered', version: 2, resultMessageId: cardId })
+    const msg = rt.store.db.select().from(schema.messages).where(eq(schema.messages.id, cardId)).get()!
+    expect(msg.content).toBe('这是要保留的催信草稿正文')
+    expect((msg.meta as any).followup).toMatchObject({ kind: 'draft', status: 'draft_delivered', version: 2 })
+    expect(rt.followups.get(f2.id)).toMatchObject({ status: 'needs_decision', version: 3, resultMessageId: card2Id })
+    const msg2 = rt.store.db.select().from(schema.messages).where(eq(schema.messages.id, card2Id)).get()!
+    expect(msg2.content).toBe('收到自动回执，不是对方的本人回复')
+    expect((msg2.meta as any).followup).toMatchObject({ kind: 'needs_decision', status: 'needs_decision', version: 3, outcomeReason: 'auto_reply', detail: '收到自动回执' })
+  })
+
+  it('B4: task pause aborts in-flight work, blocks wakes/reports/model calls and task feed notifications, then resumes once on current state', async () => {
+    const calls: string[] = []
+    const model = new MockLanguageModelV4({
+      doStream: async o => { calls.push(systemText(o)); return streamOf({ text: 'ok' }) },
+      doGenerate: async o => { calls.push(systemText(o)); return generateOf({ text: 'ok' }) },
+    })
+    const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+    const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+    hub.saveRole('router', { chain: [{ providerId: provider.id, model: 'm' }] })
+    hub.saveRole('worker', { chain: [{ providerId: provider.id, model: 'm' }] })
+    rt.hub = hub
+    ;(rt.agents as any).hub = hub
+    const cnv = rt.engine.mainConversation()
+    rt.engine.ensureThread(cnv)
+    const at = Date.now()
+    const ticketId = newId('tkt')
+    const sessionId = `ses_${ticketId.slice(4)}`
+    rt.store.db.insert(schema.sessions).values({ id: sessionId, role: 'worker', modelRole: 'worker', ticketId, state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.tickets).values({ id: ticketId, name: 'paused-task', title: '被暂停的任务', note: null, threadId: `webchat:${cnv}`, origin: { triggerIds: [] }, mandate: { by: 'owner', strength: 'explicit', triggerIds: [], at }, directory: '/tmp', sessionId, createdAt: at, updatedAt: at }).run()
+    const notices: any[] = []
+    const off = rt.bus.on(e => { if (e.type === 'notice') notices.push(e) })
+    // Pause the task: ticket stays open (not ended), worker never wakes or calls the model.
+    expect((await call('/v1/pauses', json('POST', { scopes: [{ kind: 'task', targetId: ticketId }] }))).status).toBe(200)
+    expect(rt.engine.ticket(ticketId).ended).toBeNull()
+    expect(rt.pauseRegistry.isTicketPaused(ticketId)).toBe(true)
+    rt.agents.push(sessionId, { type: 'assignment', ticketId, reason: 'start' }, { human: true })
+    await new Promise(r => setTimeout(r, 80))
+    await rt.agents.idle()
+    expect(calls).toHaveLength(0)
+    // Late report is dropped (no report row, no latestReport, no Router wake, ticket still open).
+    rt.engine.report(ticketId, { status: 'ready', summary: '迟到结果' })
+    expect(rt.store.db.select().from(schema.reports).where(eq(schema.reports.ticketId, ticketId)).all()).toEqual([])
+    expect(rt.engine.ticket(ticketId)).toMatchObject({ latestReport: null, ended: null })
+    // Feed change from the paused task never notifies nor enters the digest.
+    const t = Date.now()
+    rt.feed.post({ title: '暂停任务的动态', card: { value: 1, unit: '¥' }, matterKey: 'task:paused', ticketId, checkedAt: t, eventAt: t })
+    expect(notices.filter(n => n.kind === 'price' || n.kind === 'feed')).toHaveLength(0)
+    expect(rt.notices.pendingDigest()).toEqual([])
+    // Resume: one current-state assignment wakes the worker; the ticket remains open.
+    const res = await call('/v1/pauses/resume', json('POST', { scopes: [{ kind: 'task', targetId: ticketId }] }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    expect(body.results).toEqual(expect.arrayContaining([expect.objectContaining({ id: ticketId, status: 'resumed' })]))
+    for (let i = 0; i < 60 && calls.length === 0; i++) await new Promise(r => setTimeout(r, 20))
+    await rt.agents.idle()
+    expect(calls.length).toBeGreaterThanOrEqual(1)
+    expect(rt.engine.ticket(ticketId).ended).toBeNull()
+    expect(rt.pauseRegistry.isTicketPaused(ticketId)).toBe(false)
+    off()
+  })
+
+  it('B5: POST /v1/pauses/resume rejects an explicit empty scopes array (400) and only omitting scopes resumes all', async () => {
+    expect((await call('/v1/pauses', json('POST', { scopes: [{ kind: 'source', targetId: 'gmail' }] }))).status).toBe(200)
+    const empty = await call('/v1/pauses/resume', json('POST', { scopes: [] }))
+    expect(empty.status).toBe(400)
+    await expect(rt.pauses.resume({ scopes: [] })).rejects.toThrow(/请指定要恢复的范围/)
+    expect(rt.pauseRegistry.isSourcePaused('gmail')).toBe(true)
+    const all = await call('/v1/pauses/resume', json('POST', {}))
+    expect(all.status).toBe(200)
+    expect(rt.pauseRegistry.isSourcePaused('gmail')).toBe(false)
+  })
+
+  it('B4/N5: paused real source suppresses feed notifications from a ticket whose real thread source is paused', async () => {
+    const at = Date.now()
+    const trgId = newId('trg')
+    const ticketId = newId('tkt')
+    rt.store.db.insert(schema.threads).values({ id: 'gmail:thread-src', source: 'gmail', ref: 'gmail:thread-src', meta: { title: '邮件线程' }, createdAt: at }).run()
+    rt.store.db.insert(schema.triggers).values({ id: trgId, threadId: 'gmail:thread-src', source: 'gmail', actor: 'boss@work.com', human: true, text: '请关注这个', at }).run()
+    rt.store.db.insert(schema.sessions).values({ id: `ses_${ticketId.slice(4)}`, role: 'worker', modelRole: 'worker', ticketId, state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.tickets).values({ id: ticketId, name: 'gmail-task', title: '邮件任务', note: null, threadId: 'gmail:thread-src', origin: { triggerIds: [trgId] }, mandate: { by: 'owner', strength: 'explicit', triggerIds: [trgId], at }, directory: '/tmp', sessionId: `ses_${ticketId.slice(4)}`, createdAt: at, updatedAt: at }).run()
+    expect((await call('/v1/pauses', json('POST', { scopes: [{ kind: 'source', targetId: 'gmail' }] }))).status).toBe(200)
+    const notices: any[] = []
+    const off = rt.bus.on(e => { if (e.type === 'notice') notices.push(e) })
+    // Feed item carries the generic 'feed' source; the real source comes from the ticket's thread (gmail).
+    rt.feed.post({ title: '来自暂停来源的动态', card: { value: 88, unit: '¥' }, source: 'feed', matterKey: 'src:gmail:paused', ticketId, checkedAt: at, eventAt: at })
+    expect(notices.filter(n => n.kind === 'price' || n.kind === 'feed')).toHaveLength(0)
+    expect(rt.notices.pendingDigest()).toEqual([])
+    off()
+    await call('/v1/pauses/resume', json('POST', {}))
+  })
+
+  it('N4: a late proactive screening error after pause writes nothing (no proactiveDecision)', async () => {
+    saveProactiveSettings(rt.store, { mode: 'auto' }, 'owner')
+    const model = new MockLanguageModelV4({
+      doStream: async () => streamOf({ text: 'not json' }),
+      doGenerate: async () => {
+        rt.pauseRegistry.pause([{ kind: 'source', targetId: 'gmail' }])
+        return generateOf({ text: 'not json' })
+      },
+    })
+    const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+    const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+    hub.saveRole('router', { chain: [{ providerId: provider.id, model: 'm' }] })
+    rt.hub = hub
+    ;(rt.agents as any).hub = hub
+    ;(rt.screener as any).hub = hub
+    const trgId = newId('trg')
+    const at = Date.now()
+    rt.store.db.insert(schema.threads).values({ id: 'gmail:thread-n4', source: 'gmail', ref: 'gmail:thread-n4', meta: { title: '邮件' }, createdAt: at }).run()
+    rt.store.db.insert(schema.triggers).values({ id: trgId, threadId: 'gmail:thread-n4', source: 'gmail', actor: 'someone@example.com', human: true, text: '一封需要筛查的邮件', disposition: { ignored: 'not_addressed', screening: true }, at }).run()
+    rt.store.atomic(() => rt.effects.enqueue('proactive.screen', trgId, { triggerId: trgId }))
+    await rt.effects.tick()
+    expect(rt.pauseRegistry.isSourcePaused('gmail')).toBe(true)
+    const trg = rt.store.db.select().from(schema.triggers).where(eq(schema.triggers.id, trgId)).get()!
+    expect((trg.disposition as any).proactive).toBeUndefined()
+    rt.pauseRegistry.resume()
+  })
+})
+
+describe('P3 AC-11a/AC-11b decision grouping, approval facts and OBS-2 desktop lock', () => {
+  const json = (method: string, body: unknown) => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const asDevice = (token: string, path: string, init: RequestInit = {}) => app.request(`${base}${path}`, {
+    ...init,
+    headers: { host: '127.0.0.1:7420', authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(init.headers as object) },
+  })
+  const device = (scopes: any[], name = 'device') => {
+    const token = rt.auth.issueDeviceSession({ name, kind: 'watch' }, scopes, {}, 'test').accessToken
+    rt.store.sqlite.prepare('UPDATE auth_devices SET scopes = ? WHERE name = ?').run(JSON.stringify(scopes), name)
+    return token
+  }
+  const seedTicket = (opts: { cnv: string; title: string; attention?: Record<string, unknown> | null }) => {
+    rt.engine.ensureThread(opts.cnv)
+    const at = Date.now()
+    const threadId = `webchat:${opts.cnv}`
+    const id = newId('tkt')
+    rt.store.db.insert(schema.sessions).values({ id: `ses_${id.slice(4)}`, role: 'worker', modelRole: 'worker', ticketId: id, state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.tickets).values({
+      id, name: 'q', title: opts.title, note: null, threadId, origin: { triggerIds: [] },
+      mandate: { by: 'owner', strength: 'explicit', triggerIds: [], at }, directory: '/tmp', sessionId: `ses_${id.slice(4)}`,
+      attention: opts.attention ? { ...opts.attention, at } : null, createdAt: at, updatedAt: at,
+    }).run()
+    rt.store.db.insert(schema.subscriptions).values({ ticketId: id, threadId, kind: 'own', createdAt: at }).run()
+    return id
+  }
+
+  it('AC-11a: groups questions, answers one by option without swallowing others/handoff/approval, and supports 稍后处理', async () => {
+    const cnv = rt.engine.mainConversation()
+    const q1 = seedTicket({ cnv, title: '格式', attention: { question: '选格式？', options: ['A', 'B'], recommended: 'B', reason: 'B 更清晰' } })
+    const q2 = seedTicket({ cnv, title: '颜色', attention: { question: '选颜色？', options: ['红', '蓝'], recommended: '不存在', reason: '旧建议' } })
+    const handoff = seedTicket({ cnv, title: '接管', attention: { question: '请登录', kind: 'handoff' } })
+    const apvTicket = seedTicket({ cnv, title: '审批', attention: null })
+    const apvId = newId('apv')
+    rt.store.db.insert(schema.approvals).values({ id: apvId, ticketId: apvTicket, sessionId: `ses_${apvTicket.slice(4)}`, tool: 'shell', input: { command: 'git push' }, risk: 'external', reason: '推送', status: 'pending', createdAt: Date.now() }).run()
+
+    const list = await (await call('/v1/tickets')).json() as any
+    const view1 = list.tickets.find((t: any) => t.id === q1)
+    expect(view1.attention).toMatchObject({ question: '选格式？', options: ['A', 'B'], recommended: 'B', reason: 'B 更清晰' })
+    expect(view1.attentionDeferredAt).toBeNull()
+    // Invalid legacy recommendation is degraded on read.
+    const view2 = list.tickets.find((t: any) => t.id === q2)
+    expect(view2.attention.recommended).toBeUndefined()
+    expect(view2.attention.reason).toBeUndefined()
+
+    // Low-privilege read-only device cannot answer or defer.
+    const reader = device(['tasks:read'], 'p3-reader')
+    expect((await asDevice(reader, `/v1/tickets/${q1}/answer`, json('POST', { option: 'A' }))).status).toBe(403)
+    expect((await asDevice(reader, `/v1/tickets/${q2}/attention/defer`, json('POST', {}))).status).toBe(403)
+
+    // 稍后处理 keeps the question and ticket; handoff cannot be deferred.
+    const deferred = await call(`/v1/tickets/${q2}/attention/defer`, json('POST', {}))
+    expect(deferred.status).toBe(200)
+    const deferredBody = await deferred.json() as any
+    expect(deferredBody.ticket).toMatchObject({ id: q2, attention: { question: '选颜色？' } })
+    expect(deferredBody.ticket.attentionDeferredAt).toBeGreaterThan(0)
+    expect((await call(`/v1/tickets/${handoff}/attention/defer`, json('POST', {}))).status).toBe(409)
+
+    // Invalid option is rejected; valid option only clears its own ticket.
+    expect((await call(`/v1/tickets/${q1}/answer`, json('POST', { option: '不存在' }))).status).toBe(400)
+    const answered = await call(`/v1/tickets/${q1}/answer`, json('POST', { option: 'B' }))
+    expect(answered.status).toBe(200)
+    const after = await (await call('/v1/tickets')).json() as any
+    expect(after.tickets.find((t: any) => t.id === q1).attention).toBeNull()
+    expect(after.tickets.find((t: any) => t.id === q2).attention).toMatchObject({ question: '选颜色？' })
+    expect(after.tickets.find((t: any) => t.id === handoff).attention).toMatchObject({ kind: 'handoff' })
+    expect(rt.reviewer.get(apvId)?.status).toBe('pending')
+    // Chat 「同意」 does not decide the approval either.
+    const cnv2 = rt.engine.mainConversation()
+    await call(`/v1/conversations/${cnv2}/messages`, json('POST', { content: '同意', replyTo: apvTicket }))
+    expect(rt.reviewer.get(apvId)?.status).toBe('pending')
+  })
+
+  it('AC-11b: approval view exposes deterministic facts, payment forces once, and tampered attachment expires via HTTP', async () => {
+    const cnv = rt.engine.mainConversation()
+    const ticketId = seedTicket({ cnv, title: '外发' })
+    const ticket = rt.engine.ticket(ticketId)
+    kvSet(rt.store, 'settings:review', { mode: 'ask' })
+    const { writeFileSync } = await import('node:fs')
+    const dir = mkdtempSync(join(tmpdir(), 'p3-attach-'))
+    const file = join(dir, 'quote.pdf')
+    writeFileSync(file, 'quote-v1')
+    const d = await rt.reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"a@b.c"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c', body: '报价', attachments: [file], amount: 199 } })
+    const apvId = (d as { approvalId: string }).approvalId
+    const approvals = await (await call('/v1/approvals')).json() as any
+    const view = approvals.approvals.find((a: any) => a.id === apvId)
+    expect(view.details).toMatchObject({ object: 'mail.send', action: '调用外部工具', amount: '199' })
+    expect(view.details.rows.map((r: any) => r.label)).toEqual(expect.arrayContaining(['对象', '动作', '内容', '附件', '金额']))
+    expect(view.input._binding).toBeUndefined()
+    expect(view.input._details).toBeUndefined()
+    expect(view.standing).toBe(false)
+
+    // Old clients that ignore `details` can still list and decide; decide approves, then tamper the attachment.
+    rt.reviewer.enqueueApproval = () => {}
+    const decided = await call(`/v1/approvals/${apvId}`, json('POST', { approve: true, scope: 'always' }))
+    expect(decided.status).toBe(200)
+    writeFileSync(file, 'quote-tampered')
+    await rt.reviewer.executeApproved(apvId)
+    expect(rt.reviewer.get(apvId)?.status).toBe('expired')
+
+    // Payment approval via HTTP with scope=always never creates grants.
+    const pay = await rt.reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'shop.checkout {"amount":50}', { server: 'shop', tool: 'checkout', args: { amount: 50, currency: 'USD' } })
+    const payId = (pay as { approvalId: string }).approvalId
+    const payView = (await (await call('/v1/approvals')).json() as any).approvals.find((a: any) => a.id === payId)
+    expect(payView.details.amount).toBe('$50')
+    expect(payView.standing).toBe(false)
+    const payDecided = await call(`/v1/approvals/${payId}`, json('POST', { approve: true, scope: 'always' }))
+    expect(payDecided.status).toBe(200)
+    expect(rt.store.db.select().from(schema.grants).all()).toEqual([])
+    expect(rt.store.db.select().from(schema.standingGrants).all()).toEqual([])
+
+    // Argument modified after escalation via API decide → 409 expired.
+    const d2 = await rt.reviewer.gateTool(ticket, ticket.sessionId, 'mcp', 'mail.send {"to":"a@b.c"}', { server: 'mail', tool: 'send', args: { to: 'a@b.c' } })
+    const id2 = (d2 as { approvalId: string }).approvalId
+    const row = rt.reviewer.get(id2)!
+    rt.store.db.update(schema.approvals).set({ input: { ...row.input, args: { to: 'other@x.c' } } }).where(eq(schema.approvals.id, id2)).run()
+    const tampered = await call(`/v1/approvals/${id2}`, json('POST', { approve: true }))
+    expect(tampered.status).toBe(409)
+    expect(rt.reviewer.get(id2)?.status).toBe('expired')
+  })
+
+  it('AC-11a: follow-up vacation recommendation is exposed in the summary and accepted by a normal reschedule', async () => {
+    rt.followups.setSettings({ enabled: true })
+    const cnv = rt.engine.mainConversation()
+    rt.engine.ensureThread(cnv)
+    const at = Date.now()
+    const threadId = `webchat:${cnv}`
+    const triggerId = newId('trg')
+    rt.store.db.insert(schema.triggers).values({ id: triggerId, threadId, source: 'webchat', actor: 'owner', human: true, text: '跟进小林 https://mail.google.com/mail/u/0/#all/t-vac', at }).run()
+    const ticketId = newId('tkt')
+    rt.store.db.insert(schema.sessions).values({ id: `ses_${ticketId.slice(4)}`, role: 'worker', modelRole: 'worker', state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.tickets).values({
+      id: ticketId, name: 'followup', title: '跟进休假', note: null, threadId, origin: { triggerIds: [triggerId] },
+      mandate: { by: 'owner', strength: 'explicit', triggerIds: [triggerId], at, purpose: 'followup' }, directory: '/tmp', sessionId: `ses_${ticketId.slice(4)}`, createdAt: at, updatedAt: at,
+    }).run()
+    const f = rt.followups.register({
+      ticketId, conversationId: cnv, originTriggerId: triggerId, idempotencyKey: `followup:${triggerId}`,
+      accountEmail: 'me@example.com', threadId: 't-vac', anchorMessageId: 'anchor-vac', anchorSentAt: at - 60_000,
+      targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单 #42', threadUrl: 'https://mail.google.com/mail/u/0/#all/t-vac',
+      dueAt: at + 3_600_000, timezone: 'Asia/Shanghai',
+    }).followup
+    const recAt = Date.now() + 2 * 3_600_000
+    const recReason = '休假回执写明返岗日期，建议返岗次日再跟进。'
+    rt.store.db.update(schema.followups).set({ status: 'needs_decision', version: 2, outcomeReason: 'vacation', detail: '休假回执', recommendedDueAt: recAt, recommendedReason: recReason }).where(eq(schema.followups.id, f.id)).run()
+    const listed = await (await call('/v1/tickets')).json() as any
+    const view = listed.tickets.find((t: any) => t.id === ticketId)
+    expect(view.followup).toMatchObject({ status: 'needs_decision', outcomeReason: 'vacation', recommendedDueAt: recAt, recommendedReason: recReason, canReschedule: true })
+    // One-click accept = reschedule to the recommended time; recommendation clears after.
+    const accepted = await call(`/v1/tickets/${ticketId}/followup/reschedule`, json('POST', { version: 2, dueAt: recAt, timezone: 'Asia/Shanghai' }))
+    expect(accepted.status).toBe(200)
+    const body = await accepted.json() as any
+    expect(body.followup).toMatchObject({ status: 'waiting', dueAt: recAt })
+    expect(body.followup.recommendedDueAt).toBeUndefined()
+  })
+
+  it('OBS-2: coexisting desktop:root and desktop:browser keys release the whole desktop lock on return', async () => {
+    const fakePng = Buffer.from([137, 80, 78, 71])
+    const controls: string[] = []
+    const desktopInputs: unknown[] = []
+    const fakeComp = {
+      id: 'obsbox', title: 'OBS 桌面', pluginId: 'test',
+      capabilities: { sudo: false, docker: false, sleeps: false, dataDir: '/data', maxExecSeconds: 60, desktop: { display: ':1', width: 1280, height: 800 } },
+      status: async () => ({ state: 'ready' as const }),
+      wake: async () => ({ state: 'ready' as const }),
+      exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      startDesktop: async () => {},
+      desktopControl: async (action: 'takeover' | 'handback') => { controls.push(action) },
+    }
+    ;(rt.computers as any).list = () => [fakeComp]
+    ;(rt.computers as any).ready = async () => {}
+    ;(rt.computers as any).ensureDesktop = async () => {}
+    ;(rt.computers as any).focusBrowserWindow = async () => {}
+    ;(rt.computers as any).desktopBrowserStatus = async () => ({ running: true, title: '登录页', url: 'https://example.com', handoff: rt.computers.hasDesktopHandoff(fakeComp as any) })
+    ;(rt.computers as any).desktopScreenshot = async () => fakePng
+    ;(rt.computers as any).desktopInput = async (_c: unknown, a: unknown) => { desktopInputs.push(a) }
+    ;(rt.computers as any).openDesktopBrowser = async () => ({ running: true, title: 'Opened', url: 'https://example.com/next' })
+
+    const rootKey = 'cloud:obsbox:desktop:root'
+    const browserKey = 'cloud:obsbox:desktop:browser'
+    expect((await call('/v1/browsers/handoff', json('POST', { key: rootKey }))).status).toBe(200)
+    expect((await call('/v1/browsers/handoff', json('POST', { key: browserKey }))).status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(true)
+    // Returning either active key releases the whole desktop lock (no dual-key residue).
+    expect((await call('/v1/browsers/return', json('POST', { key: rootKey }))).status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(false)
+    expect(controls).toEqual(['takeover', 'takeover', 'handback'])
+    // Model desktop input works again after the whole-desktop release.
+    expect((await call('/v1/browsers/input', json('POST', { key: browserKey, mode: 'page', action: { type: 'reload' } }))).status).toBe(409)
+    expect(controls).toEqual(['takeover', 'takeover', 'handback'])
+    // A fresh handoff on the migrated browser key then goto migrates all desktop keys to one.
+    expect((await call('/v1/browsers/handoff', json('POST', { key: rootKey }))).status).toBe(200)
+    expect((await call('/v1/browsers/handoff', json('POST', { key: browserKey }))).status).toBe(200)
+    const goto = await call('/v1/browsers/input', json('POST', { key: rootKey, mode: 'desktop', action: { type: 'goto', url: 'https://example.com/new' } }))
+    expect(goto.status).toBe(200)
+    expect(((await goto.json()) as any).key).toBe(browserKey)
+    // The retired root key is a no-op; returning the active browser key releases everything.
+    expect((await call('/v1/browsers/return', json('POST', { key: rootKey }))).status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(true)
+    expect((await call('/v1/browsers/return', json('POST', { key: browserKey }))).status).toBe(200)
+    expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(false)
+    void desktopInputs
   })
 })

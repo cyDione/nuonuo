@@ -6,7 +6,7 @@ import { ChannelApprovals } from './channel-approvals'
 
 function harness(opts: { approvalsIn?: boolean; source?: string } = {}) {
   const bus = new Bus()
-  const approvals = new Map<string, { id: string; ticketId: string; status: string; reason: string; input: Record<string, unknown> }>()
+  const approvals = new Map<string, { id: string; ticketId: string; status: string; reason: string; tool: string; input: Record<string, unknown> }>()
   const decided: [string, boolean, string | undefined][] = []
   const reviewer = {
     pending: () => [...approvals.values()].filter(a => a.status === 'pending'),
@@ -22,8 +22,11 @@ function harness(opts: { approvalsIn?: boolean; source?: string } = {}) {
   const sources = { approvalsIn: () => opts.approvalsIn ?? true, send: (m: OutgoingMessage & { source: string }) => { sent.push(m) } } as unknown as SourceRegistry
   const bridge = new ChannelApprovals(bus, engine, reviewer, sources)
   bridge.register()
-  const ask = (id: string, ticketId: string) => {
-    approvals.set(id, { id, ticketId, status: 'pending', reason: '要删除文件', input: { command: 'rm -rf build' } })
+  const ask = (id: string, ticketId: string, input: Record<string, unknown> = {
+    command: 'rm -rf build',
+    _details: { object: '本机命令', action: '运行命令', content: 'rm -rf build', attachments: [], amount: null, rows: [{ label: '对象', value: '本机命令' }, { label: '动作', value: '运行命令' }, { label: '内容', value: 'rm -rf build' }], truncated: false },
+  }) => {
+    approvals.set(id, { id, ticketId, status: 'pending', reason: '要删除文件', tool: String(input._details ? (input.tool ?? 'shell') : 'shell'), input })
     bus.emit({ type: 'approval.updated', approvalId: id })
   }
   return { ask, sent, decided, sources }
@@ -46,5 +49,27 @@ describe('approvals in chat channels', () => {
     const h = harness({ approvalsIn: false })
     h.ask('apv_1', 'tkt_tg')
     expect(h.sent).toEqual([])
+  })
+
+  it('guides back to an authorized client when arguments or attachments cannot be fully verified in chat', () => {
+    const h = harness()
+    // Structured tool with attachments: no one-click payload, only guidance text; channel answers are refused.
+    h.ask('apv_attach', 'tkt_tg', {
+      command: 'mail.send {"to":"a@b.c"}',
+      _details: { object: 'mail.send', action: '调用外部工具', content: '{"to":"a@b.c"}', attachments: [{ path: '/tmp/a.pdf', name: 'a.pdf', exists: true, size: 10, sha256: 'x' }], amount: null, rows: [], truncated: false },
+    })
+    const sent = h.sent.at(-1)!
+    expect(sent.approval).toBeUndefined()
+    expect(sent.text).toContain('请在糯糯客户端核对具体参数后确认')
+    expect(() => h.sources.onApprovalAnswer!('telegram', 'apv_attach', true, 'Telegram @owner')).toThrow('请在糯糯客户端确认')
+    expect(h.decided).toEqual([])
+
+    // Long/truncated shell content also stays client-only.
+    h.ask('apv_long', 'tkt_tg', {
+      command: 'x'.repeat(600),
+      _details: { object: '本机命令', action: '运行命令', content: 'x'.repeat(2000), attachments: [], amount: null, rows: [], truncated: true },
+    })
+    expect(h.sent.at(-1)!.approval).toBeUndefined()
+    expect(() => h.sources.onApprovalAnswer!('telegram', 'apv_long', true, 'Telegram @owner')).toThrow('请在糯糯客户端确认')
   })
 })

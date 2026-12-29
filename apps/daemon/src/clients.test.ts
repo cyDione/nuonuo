@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { MockLanguageModelV4 } from 'ai/test'
 import { generateOf, lastUserText, streamOf, systemText } from '@nuonuo/agent-runtime/src/testing'
 import { NuonuoClient, parsePairUri, parseSSE, type ClientEvent, type Message } from '@nuonuo/client'
+import { newId, schema } from '@nuonuo/db'
 import { ModelHub } from '@nuonuo/models'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createApp } from './app'
@@ -293,5 +294,53 @@ describe('unified /v1 client protocol & @nuonuo/client SDK', () => {
     expect(reply.id).toBe('m_streaming')
     expect(reply.final).toBe(true)
     expect(reply.surface?.surfaceId).toBe('srf_1')
+  })
+
+  it('drives follow-up settings and version-fenced actions through @nuonuo/client, keeping optional fields compatible', async () => {
+    const { code } = await makePairCode({ admin: true })
+    const auth = await NuonuoClient.pair(base, code, { name: 'Owner Mac', kind: 'desktop' }, { fetch: viaApp })
+    const client = new NuonuoClient({ baseUrl: base, accessToken: auth.accessToken, refreshToken: auth.refreshToken, fetch: viaApp })
+
+    expect((await client.followupSettings()).settings).toMatchObject({ enabled: false, halted: false })
+    expect((await client.updateFollowupSettings({ enabled: true })).settings).toMatchObject({ enabled: true })
+
+    const cnv = rt.engine.mainConversation()
+    rt.engine.ensureThread(cnv)
+    const at = Date.now()
+    const threadId = `webchat:${cnv}`
+    const triggerId = newId('trg')
+    rt.store.db.insert(schema.triggers).values({ id: triggerId, threadId, source: 'webchat', actor: 'owner', human: true, text: '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-sdk', at }).run()
+    const ticketId = newId('tkt')
+    rt.store.db.insert(schema.tickets).values({
+      id: ticketId, name: 'followup', title: '跟进小林报价', note: null, threadId,
+      origin: { triggerIds: [triggerId] },
+      mandate: { by: 'owner', strength: 'explicit', triggerIds: [triggerId], at, purpose: 'followup' },
+      directory: '/tmp', sessionId: `ses_${ticketId.slice(4)}`, createdAt: at, updatedAt: at,
+    }).run()
+    const registered = rt.followups.register({
+      ticketId, conversationId: cnv, originTriggerId: triggerId, idempotencyKey: `followup:${triggerId}`,
+      accountEmail: 'me@example.com', threadId: 't-sdk', anchorMessageId: 'anchor-sdk', anchorSentAt: at - 3_600_000,
+      targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单', threadUrl: 'https://mail.google.com/mail/u/0/#all/t-sdk',
+      dueAt: at + 3_600_000, timezone: 'Asia/Shanghai',
+    }).followup
+
+    const ticket = (await client.tickets()).find(t => t.id === ticketId)
+    expect(ticket?.followup).toMatchObject({
+      id: registered.id, version: 1, status: 'waiting', targetEmail: 'xiaolin@example.com',
+      threadUrl: 'https://mail.google.com/mail/u/0/#all/t-sdk',
+    })
+    expect(ticket?.followupTask).toBe(true)
+
+    const moved = await client.rescheduleFollowup(ticketId, { version: 1, dueLocal: '2026-12-30 15:00', timezone: 'Asia/Shanghai' })
+    expect(moved.followup).toMatchObject({ version: 2, status: 'waiting' })
+    await expect(client.rescheduleFollowup(ticketId, { version: 1, dueAt: Date.now() + 60_000 })).rejects.toMatchObject({ status: 409, code: 'conflict' })
+
+    const cancelled = await client.cancelFollowup(ticketId, 2)
+    expect(cancelled.followup).toMatchObject({ status: 'cancelled', version: 3 })
+    const after = (await client.tickets()).find(t => t.id === ticketId)
+    expect(after?.followup).toBeUndefined()
+    expect(after?.followupTask).toBe(true)
+    await expect(client.handleFollowup(ticketId, 3)).rejects.toMatchObject({ status: 409 })
+    expect((await client.updateFollowupSettings({ halted: true })).settings).toMatchObject({ halted: true })
   })
 })

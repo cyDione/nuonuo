@@ -3,8 +3,8 @@ import { ChannelApprovals } from './channel-approvals'
 import { pruneChats, pruneRuntime } from './data'
 import { appSink, channelSink, Notices } from './notices'
 import { AgentRuntime, BrowserManager, Bus, findBrowser, McpManager, workerEnv, type McpServerConfig } from '@nuonuo/agent-runtime'
-import { Skills, skillsExtension, accessExtension, LocalAccess, LocalApps, localAppsExtension, calendarExtension, gatedToolsExtension, shellGateExtension, ToolGate, browserExtension, combineExtensions, Distiller, Feed, feedExtension, Goals, goalsExtension, Ideas, ideasContext, isHeatedText, personaPrompt, Engine, Instructions, instructionsExtension, mcpExtension, Memory, memoryExtension, proactiveExtension, proactiveTool, registerAgents, Reviewer, sandboxApplies, sandboxCommand, sandboxExtension, expandHome, Screener, StructuredCallError, Watchdog } from '@nuonuo/core'
-import { Effects, kvGet, kvSet, openStore, type Store } from '@nuonuo/db'
+import { Skills, skillsExtension, accessExtension, LocalAccess, LocalApps, localAppsExtension, calendarExtension, gatedToolsExtension, shellGateExtension, ToolGate, browserExtension, combineExtensions, Distiller, Feed, feedExtension, Goals, goalsExtension, Ideas, ideasContext, isHeatedText, personaPrompt, Engine, Instructions, instructionsExtension, mcpExtension, Memory, memoryExtension, proactiveExtension, proactiveTool, registerAgents, Reviewer, sandboxApplies, sandboxCommand, sandboxExtension, expandHome, PauseRegistry, Screener, StructuredCallError, Watchdog, Followups, createFollowupRunner, followupExtension, FOLLOWUP_DRAFT_SYSTEM, buildFollowupDraftPrompt, type Followup, type FollowupDrafter, type FollowupFailureKind, type FollowupGmailReader, type FollowupThreadSnapshot } from '@nuonuo/core'
+import { Effects, kvGet, kvSet, openStore, schema, type Store } from '@nuonuo/db'
 import { BUILT_IN_PLUGINS, hadHeatedTurn, MOOD_PLUGIN_ID, recordMoodStop } from '@nuonuo/plugins'
 import { computerExtension, Computers, githubKind, PluginManager, Routines, routinesKind, runApproved, SourceRegistry } from '@nuonuo/sources'
 import { AuthService } from './auth-service'
@@ -12,10 +12,12 @@ import { PasskeyService } from './passkey'
 import { DECISION_KINDS, EnvAwareSecrets, ModelError, ModelHub, openSecretStore, type SecretStore } from '@nuonuo/models'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, sep } from 'node:path'
-import type { ToolSet } from 'ai'
+import { generateText, type ToolSet } from 'ai'
+import { eq } from 'drizzle-orm'
 import type { DaemonConfig } from './config'
 import { settingsExtension } from './settings-tools'
 import { Uploads } from './uploads'
+import { PauseService } from './pauses'
 
 export interface Runtime {
   config: DaemonConfig
@@ -50,6 +52,12 @@ export interface Runtime {
   plugins: PluginManager
   computers: Computers
   mcp: McpManager
+  /** Durable Gmail follow-up agreements (P1). */
+  followups: Followups
+  /** P2 persisted background pause scopes + preview/resume orchestration. */
+  pauses: PauseService
+  /** P2 pause registry (scoped checks for sources, routines, follow-ups and tasks). */
+  pauseRegistry: PauseRegistry
   /** Unified v1 authentication & rotating session service. */
   auth: AuthService
   /** WebAuthn / Passkey service. */
@@ -92,9 +100,11 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     hub.refreshCatalogs()
     const effects = new Effects(store)
     const bus = new Bus()
-    const agents = new AgentRuntime(store, hub, bus)
+    const pauseRegistry = new PauseRegistry(store, () => Date.now())
+    const agents = new AgentRuntime(store, hub, bus, { isTicketPaused: ticketId => pauseRegistry.isTicketPaused(ticketId) })
     const sources = new SourceRegistry(store, effects, secrets)
-    const routines = new Routines(store)
+    sources.setPauseCheck(id => pauseRegistry.isSourcePaused(id))
+    const routines = new Routines(store, { isPaused: r => pauseRegistry.isRoutinePaused(r) })
     sources.register(githubKind())
     sources.register(routinesKind(routines))
     const plugins = new PluginManager(join(config.home, 'plugins'), sources, store)
@@ -103,10 +113,15 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     // Plugins' servers join the owner's; a name the owner already uses stays the owner's.
     const mcp = new McpManager(() => { const own = ownMcp(); const names = new Set(own.map(s => s.name)); return [...own, ...plugins.mcpServers().filter(s => !names.has(s.name))] }, agents.blobs)
     plugins.onChange = () => { void mcp.sync() }
-    const engine = new Engine(store, agents, bus, { home: config.home, sources, screen: triggerId => effects.enqueue('proactive.screen', triggerId, { triggerId }) })
-    const screener = new Screener(store, hub, engine)
+    const engine = new Engine(store, agents, bus, { home: config.home, sources, isTicketPaused: ticketId => pauseRegistry.isTicketPaused(ticketId), screen: triggerId => effects.enqueue('proactive.screen', triggerId, { triggerId }) })
+    const screener = new Screener(store, hub, engine, { isPaused: source => pauseRegistry.isSourcePaused(source) || pauseRegistry.isProactivePaused(source) })
     effects.handle<{ triggerId: string }>('proactive.screen', async ({ triggerId }) => {
+      const triggerSource = store.db.select({ source: schema.triggers.source }).from(schema.triggers).where(eq(schema.triggers.id, triggerId)).get()?.source
+      const screeningPaused = () => Boolean(triggerSource && (pauseRegistry.isSourcePaused(triggerSource) || pauseRegistry.isProactivePaused(triggerSource))) || (!triggerSource && pauseRegistry.isProactivePaused('*'))
+      if (screeningPaused()) return
       try { await screener.screen(triggerId) } catch (error) {
+        // Pause that began while the filter ran: drop the late error without writing or starting work.
+        if (screeningPaused()) return
         // Without a usable filter model, or with a reply that cannot be read, a retry would not help (and would be billed
         // again); record it so the activity log says why. Failed calls (network, provider errors) are retried.
         if (error instanceof ModelError) { engine.proactiveDecision(triggerId, { act: false, reason: `没有可用的过滤模型：${error.message}` }, 'off'); return }
@@ -122,6 +137,11 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     agents.options.maxWorkers = engine.execution().maxWorkers
     const reviewer = new Reviewer(store, hub, engine, agents, bus)
     reviewer.envFor = ticket => workerEnv({ NUONUO_TICKET: ticket.id, NUONUO_DIR: ticket.directory })
+    // AC-11b: approvals bind the bound target account/source config; switching accounts expires old approvals.
+    reviewer.accountFingerprint = () => {
+      const rows = store.sqlite.prepare("SELECT key, value FROM kv WHERE key LIKE 'source:%' ORDER BY key").all() as { key: string; value: string }[]
+      return rows.map(r => `${r.key}=${r.value}`).join('\n')
+    }
     const access = new LocalAccess(store)
     const skills = new Skills(store, Date.now, () => bus.emit({ type: 'skills.updated' }))
     plugins.useSkills(skills)
@@ -184,6 +204,8 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     })
     const browser = new BrowserManager(join(config.home, 'browser-profile'))
     const watchdog = new Watchdog(store, agents, engine, {
+      isPaused: ticketId => pauseRegistry.isTicketPaused(ticketId),
+      isFollowupPaused: f => pauseRegistry.isFollowupPaused(f),
       systemProblems: () => [
         ...effects.health().filter(h => h.failing > 0).map(h => `后台队列 ${h.kind} 连续失败：${h.lastError ?? ''}`),
         ...sources.list().filter(s => s.enabled && s.health.status === 'error').map(s => `来源 ${s.title} 出错：${s.health.detail ?? ''}`),
@@ -202,8 +224,93 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     const localApps = new LocalApps(access, reviewer)
     const computers = new Computers(() => plugins.computers())
     reviewer.registerExecutor('computer', input => runApproved(computers, input))
+    // Gmail follow-ups (P1-S2): read-only bridge into the Gmail source, rule-first verification, restricted Worker tool.
+    const gmailSourceEnabled = () => sources.settings('gmail').enabled
+    const gmailBridge = async (body: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, any>> => {
+      try {
+        if (signal?.aborted) return { status: 'network', detail: '已暂停', retryable: false }
+        const res = await sources.http('gmail', new Request('http://nuonuo.local/followup/read', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), ...(signal ? { signal } : {}),
+        }), 'followup/read', { public: false, origin: 'http://nuonuo.local' })
+        if (!res) return { status: 'source_disabled', detail: 'Gmail 来源不可用' }
+        if (!res.ok) return { status: 'network', detail: `Gmail 读取失败（${res.status}）`, retryable: true }
+        return await res.json() as Record<string, any>
+      } catch (error) {
+        return { status: 'network', detail: error instanceof Error ? error.message : String(error), retryable: true }
+      }
+    }
+    const gmailReadThread = async (accountEmail: string, threadId: string, opts?: { includeBodies?: boolean; signal?: AbortSignal }): Promise<FollowupThreadSnapshot> => {
+      const checkedAt = Date.now()
+      if (!gmailSourceEnabled()) return { status: 'source_disabled', checkedAt, messages: [], detail: 'Gmail 来源已停用' }
+      if (opts?.signal?.aborted) return { status: 'network', checkedAt, messages: [], detail: '已暂停', retryable: false }
+      const res = await gmailBridge({ op: 'thread', accountEmail, threadId, includeBodies: opts?.includeBodies === true }, opts?.signal)
+      if (opts?.signal?.aborted) return { status: 'network', checkedAt, messages: [], detail: '已暂停', retryable: false }
+      const status = ['ok', 'thread_missing', 'auth_revoked', 'account_changed', 'source_disabled', 'network'].includes(String(res.status))
+        ? res.status as FollowupThreadSnapshot['status'] : 'network'
+      return {
+        status, checkedAt: Number(res.checkedAt) || checkedAt,
+        messages: Array.isArray(res.messages) ? res.messages : [],
+        ...(typeof res.account === 'string' ? { account: res.account } : {}),
+        ...(typeof res.detail === 'string' ? { detail: res.detail } : {}),
+        ...(res.retryable === true ? { retryable: true } : {}),
+      }
+    }
+    const gmailFollowupReader: FollowupGmailReader = {
+      async account() {
+        if (!gmailSourceEnabled()) return { ok: false, failure: 'source_disabled', detail: 'Gmail 来源已停用' }
+        const res = await gmailBridge({ op: 'account' })
+        if (res.status === 'ok' && typeof res.account === 'string') return { ok: true, accountEmail: res.account }
+        const failure: FollowupFailureKind = res.status === 'auth_revoked' ? 'auth_revoked'
+          : res.status === 'account_changed' ? 'account_changed' : res.status === 'source_disabled' ? 'source_disabled' : 'network'
+        return { ok: false, failure, ...(typeof res.detail === 'string' ? { detail: res.detail } : {}) }
+      },
+      readThread: gmailReadThread,
+      read: (followup, readOpts) => gmailReadThread(followup.accountEmail, followup.threadId, { includeBodies: true, ...(readOpts?.signal ? { signal: readOpts.signal } : {}) }),
+    }
+    const followupDrafter: FollowupDrafter = {
+      async draft({ followup, excerpts }, opts) {
+        if (opts?.signal?.aborted || pauseRegistry.isFollowupPaused(followup)) throw new Error('已暂停')
+        const model = agents.hub.model('worker', { ref: followup.id })
+        const { text } = await generateText({ model, system: FOLLOWUP_DRAFT_SYSTEM, prompt: buildFollowupDraftPrompt(followup, excerpts), maxRetries: 0, maxOutputTokens: 1_200, ...(opts?.signal ? { abortSignal: opts.signal } : {}) })
+        return { text }
+      },
+    }
+    const followups = new Followups(store, effects, {
+      bus,
+      isPaused: f => pauseRegistry.isFollowupPaused(f),
+      runner: createFollowupRunner({ reader: gmailFollowupReader, drafter: followupDrafter, isPaused: f => pauseRegistry.isFollowupPaused(f) }),
+      reader: gmailFollowupReader,
+      sourceEnabled: gmailSourceEnabled,
+      accountMatches: email => {
+        const current = kvGet<string>(store, 'source:gmail:email')
+        return !current || current.trim().toLowerCase() === email.trim().toLowerCase()
+      },
+    })
+    // Incoming Gmail clues (stored trigger events, including ignored/unaddressed mail) only re-verify bound threads.
+    bus.on(event => {
+      if (event.type !== 'trigger.stored' || event.source !== 'gmail') return
+      if (pauseRegistry.isSourcePaused('gmail')) return
+      const thread = String(event.threadId ?? '')
+      if (!thread.startsWith('gmail:')) return
+      const threadId = thread.slice('gmail:'.length)
+      void followups.reverifyOnClue(threadId).catch(error => console.warn('[followup] clue', error))
+    })
+    const notices = new Notices(store, bus, {
+      feed, ideas, reviewer,
+      ticketConversation: id => { try { return engine.conversationOfTicket(id) } catch { return null } },
+      ticketSource: id => { try { return engine.replySource(undefined, id) } catch { return null } },
+      pauses: {
+        isSourcePaused: source => pauseRegistry.isSourcePaused(source),
+        isFollowupPaused: id => { const f = followups.get(id); return f ? pauseRegistry.isFollowupPaused(f) : false },
+        isTicketPaused: ticketId => pauseRegistry.isTicketPaused(ticketId),
+      },
+      sinks: [appSink(bus), channelSink(sources)],
+    })
+    notices.register()
+    const pauses = new PauseService({ store, bus, registry: pauseRegistry, followups, routines, sources, agents, engine })
     registerAgents(store, agents, engine, combineExtensions(
       gatedToolsExtension(combineExtensions(sources.agentExtensions(), plugins.agentExtensions()), gate, engine, agents),
+      followupExtension({ followups, reader: gmailFollowupReader, store, sourceEnabled: gmailSourceEnabled, bus }),
       memoryExtension(memory, engine, {
         heated: triggerId => {
           const trg = store.sqlite.prepare('SELECT at, text FROM triggers WHERE id = ?').get(triggerId) as { at: number; text: string } | undefined
@@ -211,7 +318,7 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
         },
       }),
       { routerPrompt: () => personaPrompt(store) },
-      settingsExtension({ store, hub: () => agents.hub, bus, engine, access, reviewer, skills, instructions, ideas, plugins, sources, mcp }),
+      settingsExtension({ store, hub: () => agents.hub, bus, engine, access, reviewer, skills, instructions, ideas, plugins, sources, mcp, notices, pauses }),
       instructionsExtension(instructions),
       goalsExtension(goals),
       feedExtension(feed),
@@ -246,26 +353,23 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
         }
       } catch { /* deleted */ }
     })
-    const notices = new Notices(store, bus, {
-      feed, ideas, reviewer,
-      ticketConversation: id => { try { return engine.conversationOfTicket(id) } catch { return null } },
-      ticketSource: id => { try { return engine.replySource(undefined, id) } catch { return null } },
-      sinks: [appSink(bus), channelSink(sources)],
-    })
-    notices.register()
     new ChannelApprovals(bus, engine, reviewer, sources).register()
     let watchdogTimer: NodeJS.Timeout | undefined
     let memoryTimer: NodeJS.Timeout | undefined
     let ideasTimer: NodeJS.Timeout | undefined
+    let digestTimer: NodeJS.Timeout | undefined
     const auth = new AuthService(store)
     const passkeys = new PasskeyService(auth)
     const browserPath = await findBrowser()
     return {
       ...(browserPath ? { browserPath } : {}),
-      config, store, secrets, access, uploadsDir, skills, ...(note ? { secretsNote: note } : {}), hub, effects, bus, agents, engine, sources, routines, reviewer, memory, distiller, instructions, goals, feed, ideas, notices, screener, watchdog, browser, plugins, computers, mcp, auth, passkeys, startedAt: Date.now(),
+      config, store, secrets, access, uploadsDir, skills, ...(note ? { secretsNote: note } : {}), hub, effects, bus, agents, engine, sources, routines, reviewer, memory, distiller, instructions, goals, feed, ideas, notices, screener, watchdog, browser, plugins, computers, mcp, followups, pauses, pauseRegistry, auth, passkeys, startedAt: Date.now(),
       startAgents() {
         engine.mainConversation()
-        pluginsReady = plugins.loadEnabled().finally(() => sources.startAll())
+        pluginsReady = plugins.loadEnabled().finally(() => {
+          sources.startAll()
+          try { followups.recover() } catch (e) { console.error('[followup] recover', e) }
+        })
         const interruptedSessions = reviewer.recover()
         agents.recover(
           session => engine.recoveryNote(session.id, session.role),
@@ -273,6 +377,7 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
             if (interruptedSessions.has(sid)) return false
             const s = agents.session(sid)
             if (!s?.ticketId) return true
+            if (pauseRegistry.isTicketPaused(s.ticketId)) return false
             try { return !engine.ticket(s.ticketId).ended } catch { return false }
           },
         )
@@ -299,11 +404,15 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
         }
         ideasTimer = setInterval(think, 15 * 60_000)
         setTimeout(think, 30_000).unref?.()
+        // P2 AC-09: consume deferred ordinary changes at the next allowed morning moment (quiet hours ended).
+        digestTimer = setInterval(() => { try { notices.consumeDigest('morning') } catch (e) { console.error('[digest]', e) } }, 60_000)
+        digestTimer.unref?.()
       },
       async close() {
         clearInterval(watchdogTimer)
         clearInterval(memoryTimer)
         clearInterval(ideasTimer)
+        clearInterval(digestTimer)
         await mcp.close()
         await plugins.close()
         await browser.close()

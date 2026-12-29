@@ -36,7 +36,8 @@ export type ClientEvent =
   | { type: 'ideas.updated' }
   | { type: 'settings.updated'; keys: string[] }
   | { type: 'prefs.updated'; patch: Record<string, unknown> }
-  | { type: 'notice'; id: string; kind: string; title: string; body: string; hash: string; silent: boolean; chime: boolean }
+  | { type: 'pause.updated' }
+  | { type: 'notice'; id: string; kind: string; title: string; body: string; hash: string; silent: boolean; chime: boolean; category?: string; checkedAt?: number }
 
 /** Reads a possibly unfinished JSON object's string field, e.g. `"text":"hel` → `hel`. */
 export function partialString(json: string, field: string): string | undefined {
@@ -78,7 +79,9 @@ export class EventMapper {
       case 'ideas.updated': return [{ type: 'ideas.updated' }]
       case 'settings.updated': return [{ type: 'settings.updated', keys: Array.isArray(e.keys) ? e.keys.map(String) : [] }]
       case 'prefs.updated': return [{ type: 'prefs.updated', patch: e.patch && typeof e.patch === 'object' ? (e.patch as Record<string, unknown>) : {} }]
-      case 'notice': return [{ type: 'notice', id: e.id, kind: e.kind, title: e.title, body: e.body, hash: e.hash, silent: e.silent, chime: e.chime }]
+      case 'pause.updated': return [{ type: 'pause.updated' }]
+      case 'notice': return [{ type: 'notice', id: e.id, kind: e.kind, title: e.title, body: e.body, hash: e.hash, silent: e.silent, chime: e.chime,
+        ...(typeof e.category === 'string' ? { category: e.category } : {}), ...(typeof e.checkedAt === 'number' ? { checkedAt: e.checkedAt } : {}) }]
       case 'approval.updated': return [{ type: 'ticket.updated', ticketId: e.ticketId }]
       // A subagent's state and text belong to its parent's work; the web shows only the helper itself.
       case 'session.state': return e.role === 'subagent' ? [] : [{ type: 'session.state', role: e.role, sessionId: e.sessionId, ticketId: e.ticketId, state: e.state }]

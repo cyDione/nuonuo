@@ -58,6 +58,15 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
   // Approvals surface
   if (v1SubPath === '/approvals' || v1SubPath.startsWith('/approvals/')) return 'approvals'
 
+  // P2 attention controls: overview/preview are read-only; pause/resume/digest consume follow task-change permission.
+  if (v1SubPath === '/attention' || v1SubPath === '/attention/preview') return 'tasks:read'
+  if (v1SubPath === '/pauses' || v1SubPath === '/pauses/resume') return isRead ? 'tasks:read' : 'tasks:write'
+  if (v1SubPath === '/digest') return isRead ? 'tasks:read' : 'tasks:write'
+  if (v1SubPath === '/digest/consume') return 'tasks:write'
+
+  // Gmail follow-up trial switch / kill switch: owner-admin only.
+  if (v1SubPath === '/followups' || v1SubPath.startsWith('/followups/')) return 'admin'
+
   // Tasks / workspace / memory / goals / feed / ideas / skills surface
   if (
     v1SubPath === '/tickets' ||
@@ -121,6 +130,7 @@ export function eventAllowedForScopes(event: ClientEvent, scopes: readonly Scope
     case 'skills.updated':
     case 'feed.updated':
     case 'ideas.updated':
+    case 'pause.updated':
       return has('tasks:read')
     case 'settings.updated':
       return false

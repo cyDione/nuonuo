@@ -17,7 +17,7 @@ import { Conversations, type Message } from './conversations'
 import { EventHub, type SseOutgoingFrame } from './events'
 import { buildTicketTimeline, extractRouterActionRuns } from './activity-runs'
 import { dispositionText, reportsOf, ticketView, transcript } from './views'
-import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, pendingGroupOf, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice } from '@nuonuo/core'
+import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, pendingGroupOf, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice, followupSummary, followupStats, resolveZonedTime, canGrant, type Followup } from '@nuonuo/core'
 import { kvGet, kvSet, newId, schema } from '@nuonuo/db'
 import { findBrowser } from '@nuonuo/agent-runtime'
 import { BRIDGE_JS, ComputerError, fireRoutine, WINDOW_HEADERS, type BrowserInfo } from '@nuonuo/sources'
@@ -158,7 +158,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     }
   }
 
-  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
+  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'attention', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
 
   api.get('/hello', c => {
     const p = persona(rt.store)
@@ -175,7 +175,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
         f === 'chat.stop' ? hasScope(scopes, 'chat')
         : f === 'notices' ? hasScope(scopes, 'notices')
         : f === 'approvals' ? hasScope(scopes, 'approvals')
-        : f === 'tasks' || f === 'tickets.timeline' ? hasScope(scopes, 'tasks:read')
+        : f === 'tasks' || f === 'tickets.timeline' || f === 'attention' ? hasScope(scopes, 'tasks:read')
         : f === 'settings' ? hasScope(scopes, 'admin')
         : f === 'speech' || f === 'transcribe' ? Boolean(rt.hub.resolve(f))
         : true),
@@ -332,6 +332,59 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     cache?.set(id, found)
     return found
   }
+  /** Only devices that may read the original conversation get the original-mail link; the summary never carries bodies. */
+  const canReadConversation = (c: Context<AuthEnv>) => hasScope(c.get('principal').scopes, 'chat')
+  const followupSummaryFor = (ticketId: string, includeThreadUrl: boolean) => {
+    const f = rt.followups.activeForTicket(ticketId)
+    return f ? { ...followupSummary(f, { includeThreadUrl }), paused: rt.pauseRegistry.isFollowupPaused(f) } : undefined
+  }
+  const requireFollowup = (ticketId: string): Followup => {
+    if (!taskOf(ticketId)) throw new HttpError(404, 'missing', `没有任务 ${ticketId}`)
+    // Terminal agreements still answer with a version/state conflict (409) instead of looking missing.
+    const f = rt.followups.activeForTicket(ticketId) ?? rt.followups.list({ ticketId }).at(-1)
+    if (!f) throw new HttpError(404, 'missing', '这个任务没有跟进记录')
+    return f
+  }
+  /** Ticket view for a caller: follow-up tasks hide mail-derived report/attention text from devices without `chat`. */
+  const ticketViewFor = (
+    c: Context<AuthEnv>,
+    t: ReturnType<typeof rt.engine.ticket>,
+    approvals: { id: string; tool: string; input: Record<string, unknown>; reason: string; risk: string; createdAt: number }[] = [],
+  ) => {
+    const canChat = canReadConversation(c)
+    const hideFollowupDetail = t.mandate.purpose === 'followup' && !canChat
+    return ticketView(rt.engine, hideFollowupDetail ? { ...t, latestReport: null, attention: null } : t, approvals, rt.agents, followupSummaryFor(t.id, canChat))
+  }
+  const followupResponse = (c: Context<AuthEnv>, f: Followup) => {
+    const includeThreadUrl = canReadConversation(c)
+    const ticket = rt.engine.ticket(f.ticketId)
+    return {
+      followup: { ...followupSummary(f, { includeThreadUrl }), paused: rt.pauseRegistry.isFollowupPaused(f) },
+      ticket: ticketViewFor(c, ticket, rt.reviewer.pending(ticket.id)),
+    }
+  }
+  const resolveFollowupDue = (input: { dueAt?: number | undefined; dueLocal?: string | undefined; timezone?: string | undefined }, fallbackTimezone: string) => {
+    const timezone = input.timezone?.trim() || fallbackTimezone
+    if (input.dueAt !== undefined) {
+      if (!Number.isFinite(input.dueAt)) throw new HttpError(400, 'invalid', '检查时间无效')
+      return { dueAt: Math.trunc(input.dueAt), timezone }
+    }
+    if (!input.dueLocal) throw new HttpError(400, 'invalid', '缺少检查时间')
+    const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(input.dueLocal.trim())
+    if (!m) throw new HttpError(400, 'invalid', '检查时间格式应为 YYYY-MM-DD HH:mm')
+    const resolved = resolveZonedTime({ year: Number(m[1]), month: Number(m[2]), day: Number(m[3]), hour: Number(m[4]), minute: Number(m[5]) }, timezone)
+    if (!resolved.ok) {
+      throw new HttpError(400, 'invalid', resolved.reason === 'ambiguous' ? '当地时间因夏令时回拨有两个可能，请改用具体时刻' : resolved.reason === 'nonexistent' ? '当地时间因夏令时切换不存在' : '时区无效')
+    }
+    return { dueAt: resolved.at, timezone }
+  }
+  const FollowupVersionBody = z.object({ version: z.number().int().min(1) }).strict()
+  const FollowupDueBody = z.object({
+    version: z.number().int().min(1),
+    dueAt: z.number().int().optional(),
+    dueLocal: z.string().min(1).max(32).optional(),
+    timezone: z.string().min(1).max(80).optional(),
+  }).strict()
   const enrichMessage = (m: Message, ticketCache?: Map<string, ReturnType<typeof rt.engine.ticket> | undefined>) => {
     const meta = (m.meta ?? {}) as {
       attachments?: { id: string; name: string; mime?: string; size: number }[]
@@ -379,18 +432,23 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       const cnv = rt.engine.conversationOfThread(t.threadId) ?? null
       conversationId = cnv && (isAdmin || conversations.get(cnv)?.source !== 'watchdog') ? cnv : null
     } catch { /* gone */ }
-    const input = a.input as { command?: string; summary?: string; card?: unknown; standing?: boolean }
+    const input = a.input as { command?: string; summary?: string; card?: unknown; standing?: boolean; _details?: unknown; _binding?: unknown }
     const card = (a as { card?: unknown }).card ?? input.card
-    const standing = (a as { standing?: boolean }).standing ?? input.standing
+    // AC-11b: the real facts come deterministically from review.ts, never from the model's card text.
+    const details = input._details ?? null
+    const { _binding: _omitBinding, _details: _omitDetails, ...safeInput } = input
+    void _omitBinding; void _omitDetails
     return {
       ...a,
+      input: safeInput,
       taskId: a.ticketId,
       task,
       conversationId,
       command: String(input.command ?? input.summary ?? a.tool),
       action: String(input.summary ?? input.command ?? a.tool).slice(0, 500),
+      ...(details ? { details } : {}),
       ...(card !== undefined ? { card } : {}),
-      ...(typeof standing === 'boolean' ? { standing } : {}),
+      standing: canGrant(a),
     }
   }
   const eventHub = new EventHub(rt.bus, {
@@ -705,7 +763,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       if (bucket) bucket.push(a)
       else pendingByTicket.set(a.ticketId, [a])
     }
-    const ticketViews = list.map(t => ticketView(rt.engine, t, pendingByTicket.get(t.id) ?? [], rt.agents))
+    const ticketViews = list.map(t => ticketViewFor(c, t, pendingByTicket.get(t.id) ?? []))
     const { runs: actions } = extractRouterActionRuns(rt.engine, rt.agents, {
       ...(conversationId ? { conversationId } : {}),
       limit: 50,
@@ -730,11 +788,15 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       return c.json(found)
     }
     const ticket = rt.engine.ticket(id)
-    const view = ticketView(rt.engine, ticket, rt.reviewer.pending(ticket.id), rt.agents)
-    const reports = reportsOf(rt.store, ticket.id)
-    const items = transcript(rt.agents, ticket.sessionId)
+    const canChat = canReadConversation(c)
+    const view = ticketViewFor(c, ticket, rt.reviewer.pending(ticket.id))
+    // Restricted follow-up tasks only expose the summary to task-read-only devices; the worker transcript and reports
+    // (which carry the original mail link/subject) need the original conversation (`chat`) permission.
+    const hideFollowupDetail = ticket.mandate.purpose === 'followup' && !canChat
+    const reports = hideFollowupDetail ? [] : reportsOf(rt.store, ticket.id)
+    const items = hideFollowupDetail ? [] : transcript(rt.agents, ticket.sessionId)
     const running = rt.agents.isRunning(ticket.sessionId)
-    const timeline = buildTicketTimeline(items, { ticket: view, reports, running })
+    const timeline = hideFollowupDetail ? {} : buildTicketTimeline(items, { ticket: view, reports, running })
     return c.json({
       ticket: view,
       reports,
@@ -759,10 +821,84 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     if (!id.startsWith('act_')) rt.engine.retry(id)
     return c.json({ ok: true })
   })
+  // AC-11a: answer one question without swallowing other tickets' questions, handoffs or approvals.
+  api.post('/tickets/:id/answer', async c => {
+    const id = c.req.param('id')
+    if (id.startsWith('act_')) throw new HttpError(404, 'missing', `没有任务 ${id}`)
+    const input = await body(c, z.object({ text: z.string().trim().max(10_000).optional(), option: z.string().trim().max(200).optional() }).strict())
+    const res = guard(() => rt.engine.answerAttention(id, input))
+    rt.bus.emit({ type: 'ticket.updated', ticketId: id })
+    return c.json({ ok: true, ...res })
+  })
+  // AC-11a 稍后处理: hides the chat interruption while keeping the ticket, its version and state in the activity list.
+  api.post('/tickets/:id/attention/defer', c => {
+    const id = c.req.param('id')
+    if (id.startsWith('act_')) throw new HttpError(404, 'missing', `没有任务 ${id}`)
+    guard(() => rt.engine.deferAttention(id))
+    rt.bus.emit({ type: 'ticket.updated', ticketId: id })
+    return c.json({ ok: true, ticket: ticketViewFor(c, rt.engine.ticket(id), rt.reviewer.pending(id)) })
+  })
+  // Gmail follow-ups (P1-S3): version-fenced owner actions. All require tasks:write (v1-rbac); redraft also needs chat.
+  api.post('/tickets/:id/followup/reschedule', async c => {
+    const f = requireFollowup(c.req.param('id'))
+    const input = await body(c, FollowupDueBody)
+    const due = resolveFollowupDue(input, f.timezone)
+    const updated = rt.followups.reschedule(f.id, { expectedVersion: input.version, dueAt: due.dueAt, timezone: due.timezone })
+    rt.bus.emit({ type: 'ticket.updated', ticketId: updated.ticketId })
+    return c.json(followupResponse(c, updated))
+  })
+  api.post('/tickets/:id/followup/cancel', async c => {
+    const f = requireFollowup(c.req.param('id'))
+    const { version } = await body(c, FollowupVersionBody)
+    const updated = rt.followups.cancel(f.id, version)
+    rt.bus.emit({ type: 'ticket.updated', ticketId: updated.ticketId })
+    return c.json(followupResponse(c, updated))
+  })
+  api.post('/tickets/:id/followup/handled', async c => {
+    const f = requireFollowup(c.req.param('id'))
+    const { version } = await body(c, FollowupVersionBody)
+    const updated = rt.followups.markHandled(f.id, version)
+    rt.bus.emit({ type: 'ticket.updated', ticketId: updated.ticketId })
+    return c.json(followupResponse(c, updated))
+  })
+  api.post('/tickets/:id/followup/redraft', async c => {
+    if (!hasScope(c.get('principal').scopes, 'chat')) throw new HttpError(403, 'forbidden', '当前设备没有「chat」权限')
+    const f = requireFollowup(c.req.param('id'))
+    const { version } = await body(c, FollowupVersionBody)
+    const updated = rt.followups.redraft(f.id, version)
+    rt.bus.emit({ type: 'ticket.updated', ticketId: updated.ticketId })
+    return c.json(followupResponse(c, updated))
+  })
+  api.post('/tickets/:id/followup/restart', async c => {
+    const f = requireFollowup(c.req.param('id'))
+    const input = await body(c, FollowupDueBody)
+    const resultMessage = f.resultMessageId ? conversations.message(f.resultMessageId) : undefined
+    const meta = ((resultMessage?.meta ?? {}) as { followup?: { resentAnchorMessageId?: string; resentAnchorSentAt?: number } }).followup
+    // The follow-up row stores the resent anchor even for quiet anomalies (no result card); fall back to card meta.
+    const anchorMessageId = f.resentAnchorMessageId ?? meta?.resentAnchorMessageId
+    const anchorSentAt = f.resentAnchorSentAt ?? meta?.resentAnchorSentAt
+    if (!anchorMessageId || !Number.isFinite(anchorSentAt)) {
+      throw new HttpError(409, 'conflict', '没有可用的补发原信，请先重新核实')
+    }
+    const due = resolveFollowupDue(input, f.timezone)
+    const updated = rt.followups.restartFromAnchor(f.id, {
+      expectedVersion: input.version, anchorMessageId, anchorSentAt: anchorSentAt!, dueAt: due.dueAt, timezone: due.timezone,
+    })
+    rt.bus.emit({ type: 'ticket.updated', ticketId: updated.ticketId })
+    return c.json(followupResponse(c, updated))
+  })
+  // Trial switch / kill switch (admin only via default-deny RBAC); metrics are category counts, never mail or draft text.
+  api.get('/followups/settings', c => c.json({ settings: rt.followups.settings(), stats: followupStats(rt.store) }))
+  api.put('/followups/settings', async c => {
+    const input = await body(c, z.object({ enabled: z.boolean().optional(), halted: z.boolean().optional() }).strict())
+    const settings = rt.followups.setSettings(input)
+    rt.bus.emit({ type: 'settings.updated', keys: ['followups', 'tickets'] })
+    return c.json({ settings, stats: followupStats(rt.store) })
+  })
   api.get('/inbox', c => {
     const items = rt.engine.tickets({ open: true })
       .filter(t => rt.engine.stage(t).startsWith('person/'))
-      .map(t => ticketView(rt.engine, t, [], rt.agents))
+      .map(t => ticketViewFor(c, t))
     return c.json({ items })
   })
   api.get('/router', c => c.json({ state: rt.agents.session(ROUTER_SESSION)?.state ?? 'idle', transcript: transcript(rt.agents, ROUTER_SESSION).slice(-200) }))
@@ -773,7 +909,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     '.webp': 'image/webp', '.svg': 'image/svg+xml; charset=utf-8', '.pdf': 'application/pdf' }
   const textual = (ext: string) => /^\.(md|txt|json|csv|log|ya?ml|toml|ini|py|js|ts|tsx|jsx|sh|go|rs|java|c|cpp|h|rb|php|sql|html|css|xml|svg)$/.test(ext)
   // ⌘K: conversations, what was made and what it remembers.
-  api.get('/search', c => c.json(search(rt.store, c.req.query('q') ?? '', { includeWatchdog: isAdminOf(c) })))
+  api.get('/search', c => c.json(search(rt.store, c.req.query('q') ?? '', { includeWatchdog: isAdminOf(c), includeMessages: canReadConversation(c) })))
   api.get('/artifacts', c => {
     const titles = new Map<string, { title: string; conversationId: string | null }>()
     const items = rt.engine.artifacts({ limit: 300 }).map(a => {
@@ -1094,14 +1230,54 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.post('/memories/consolidate', c => c.json(rt.memory.consolidate()))
 
   // 通知: which changes notify, how, and the quiet hours. 试一下 sends a sample whatever the settings.
-  api.get('/settings/notifications', c => c.json({ settings: notifySettings(rt.store), defaults: DEFAULT_NOTIFY }))
+  api.get('/settings/notifications', c => c.json({ settings: notifySettings(rt.store), defaults: DEFAULT_NOTIFY, impact: rt.pauses.muteImpact({ includeThreadUrl: canReadConversation(c) }) }))
   api.put('/settings/notifications', async c => {
     const patch = await body(c, NotifySettingsSchema.partial())
     const settings = guard(() => saveNotifySettings(rt.store, patch))
-    rt.bus.emit({ type: 'settings.updated', keys: ['notify'] })
+    if (patch.muted === true) rt.notices.suppressPending('muted')
+    rt.bus.emit({ type: 'settings.updated', keys: ['notify', 'attention'] })
+    rt.bus.emit({ type: 'pause.updated' })
     return c.json({ settings })
   })
   api.post('/notifications/test', c => c.json({ notice: rt.notices.test() }))
+
+  // P2 attention controls (AC-09/AC-10): mute vs background pause, impact preview, digest summary entry.
+  const PauseKindBody = z.enum(['source', 'followup', 'routine', 'proactive', 'task'])
+  const PauseScopeBody = z.object({ kind: PauseKindBody, targetId: z.string().max(120).optional(), reason: z.string().max(200).optional() }).strict()
+  api.get('/attention', c => c.json(rt.pauses.overview({ includeThreadUrl: canReadConversation(c) })))
+  api.post('/attention/preview', async c => {
+    const input = await body(c, z.object({ scopes: z.array(PauseScopeBody).max(20).optional(), mute: z.boolean().optional() }).strict())
+    const scopes = (input.scopes ?? []).map(sc => ({ kind: sc.kind, targetId: sc.targetId?.trim() || (sc.kind === 'proactive' ? '*' : ''), ...(sc.reason ? { reason: sc.reason } : {}) }))
+    return c.json({
+      ...(input.mute !== undefined ? { mute: rt.pauses.muteImpact({ includeThreadUrl: canReadConversation(c) }) } : {}),
+      pause: rt.pauses.impact(scopes, { includeThreadUrl: canReadConversation(c) }),
+    })
+  })
+  api.post('/pauses', async c => {
+    const input = await body(c, z.object({ scopes: z.array(PauseScopeBody).min(1).max(20) }).strict())
+    const result = await rt.pauses.pause({ scopes: input.scopes })
+    return c.json({ ...result, overview: rt.pauses.overview({ includeThreadUrl: canReadConversation(c) }) })
+  })
+  api.post('/pauses/resume', async c => {
+    const input = await body(c, z.object({ scopes: z.array(PauseScopeBody).min(1).max(20).optional() }).strict())
+    const result = await rt.pauses.resume(input.scopes !== undefined ? { scopes: input.scopes } : {})
+    return c.json({ ...result, overview: rt.pauses.overview({ includeThreadUrl: canReadConversation(c) }) })
+  })
+  api.get('/digest', c => {
+    const matters = rt.notices.pendingDigest().map(m => ({
+      id: m.id, matterKey: m.matterKey, source: m.source, title: m.title, text: m.text, card: m.card, kind: m.kind,
+      checkedAt: m.checkedAt, version: m.version, status: m.status,
+    }))
+    return c.json({ matters, count: matters.length })
+  })
+  api.post('/digest/consume', c => {
+    const result = rt.notices.consumeDigestResult('manual')
+    return c.json({
+      delivered: result.delivered.map(m => ({ id: m.id, title: m.title, text: m.text, card: m.card, kind: m.kind, checkedAt: m.checkedAt, version: m.version })),
+      bannerSuppressed: result.bannerSuppressed,
+      ...(result.reason ? { reason: result.reason } : {}),
+    })
+  })
 
   // 客户端偏好镜像 (外观、主题色、界面语言、字号、减少动效、语音输入与回复朗读)
   api.get('/settings/client-prefs', c => c.json({ prefs: clientPrefs(rt.store) }))
@@ -1141,20 +1317,77 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.get('/watchdog', c => c.json({ conversationId: rt.watchdog.conversation(), state: rt.agents.session(WATCHDOG_SESSION)?.state ?? 'idle' }))
   api.post('/watchdog/run', c => c.json({ findings: rt.watchdog.tick() }))
 
+  // Server-side trusted handoff tracking: only trusted owner contexts may drive a handed-off target,
+  // and preview reads never grant or release control.
+  const handoffKeys = new Set<string>()
+  const handoffEpochs = new Map<string, number>()
+  const bumpHandoffEpoch = (key: string) => {
+    handoffEpochs.set(key, (handoffEpochs.get(key) ?? 0) + 1)
+    if (key.startsWith('cloud:')) {
+      const id = key.split(':')[1]
+      if (id) handoffEpochs.set(`cloud:${id}:desktop`, (handoffEpochs.get(`cloud:${id}:desktop`) ?? 0) + 1)
+    }
+  }
+  const handoffEpochOf = (key: string) => handoffEpochs.get(key) ?? 0
+  const addHandoffKey = (key: string) => {
+    if (handoffKeys.has(key)) return
+    handoffKeys.add(key)
+    bumpHandoffEpoch(key)
+  }
+  const removeHandoffKey = (key: string) => {
+    if (!handoffKeys.delete(key)) return
+    bumpHandoffEpoch(key)
+  }
+  const handoffKeysFor = (prefix: string) => [...handoffKeys].filter(k => k.startsWith(prefix))
+  const clearHandoffKeys = (prefix: string) => {
+    for (const k of [...handoffKeys]) if (k.startsWith(prefix)) removeHandoffKey(k)
+  }
+  const computerDesktopHandedOff = (comp: { id: string; capabilities: { desktop?: unknown } }) =>
+    Boolean(comp.capabilities.desktop) && (
+      handoffKeysFor(`cloud:${comp.id}:`).length > 0 ||
+      rt.computers.hasDesktopHandoff(comp as unknown as Parameters<typeof rt.computers.hasDesktopHandoff>[0])
+    )
+  const localHandedOff = (id: string) => rt.browser.handoffs.has(id) || handoffKeys.has(`local:${id}`)
+  const desktopEpochKey = (comp: { id: string }) => `cloud:${comp.id}:desktop`
+  const observerConflict = () => new HttpError(409, 'conflict', '主人正在接管这个页面，暂时无法查看')
+  const requireObserverAllowed = (c: Context<AuthEnv>, handedOff: boolean) => {
+    if (handedOff && !isAdminOf(c)) throw observerConflict()
+  }
+  const assertObserverUnchanged = (c: Context<AuthEnv>, beforeEpoch: number, epochKey: string, handedOff: () => boolean) => {
+    if (isAdminOf(c)) return
+    if (handedOff() || handoffEpochOf(epochKey) !== beforeEpoch) throw observerConflict()
+  }
+
   // Read-only task browser inspection (used by watch.tsx)
   api.get('/browser/:ticket/screenshot', async c => {
     const ticket = rt.engine.ticket(c.req.param('ticket'))
     if (!rt.browser.hasPage(ticket.id)) throw new HttpError(404, 'missing', '没有打开的页面')
-    const png = await rt.browser.screenshot(ticket.id)
+    const epochKey = `local:${ticket.id}`
+    const beforeEpoch = handoffEpochOf(epochKey)
+    requireObserverAllowed(c, localHandedOff(ticket.id))
+    let png: Buffer
+    try {
+      png = await rt.browser.screenshot(ticket.id)
+    } catch (error) {
+      assertObserverUnchanged(c, beforeEpoch, epochKey, () => localHandedOff(ticket.id))
+      throw error
+    }
+    assertObserverUnchanged(c, beforeEpoch, epochKey, () => localHandedOff(ticket.id))
     return c.body(new Uint8Array(png), 200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
   })
   // 看它的浏览器 (read-only, from 活动): where its tab is, and each step it took with a picture.
   api.get('/browser/:ticket/state', async c => {
     const ticket = rt.engine.ticket(c.req.param('ticket'))
-    return c.json({ state: await rt.browser.state(ticket.id), steps: rt.browser.steps(ticket.id) })
+    const epochKey = `local:${ticket.id}`
+    const beforeEpoch = handoffEpochOf(epochKey)
+    requireObserverAllowed(c, localHandedOff(ticket.id))
+    const state = await rt.browser.state(ticket.id)
+    assertObserverUnchanged(c, beforeEpoch, epochKey, () => localHandedOff(ticket.id))
+    return c.json({ state, steps: rt.browser.steps(ticket.id) })
   })
   api.get('/browser/:ticket/steps/:n', c => {
     const ticket = rt.engine.ticket(c.req.param('ticket'))
+    requireObserverAllowed(c, localHandedOff(ticket.id))
     const shot = rt.browser.stepShot(ticket.id, Number(c.req.param('n')))
     if (!shot) throw new HttpError(404, 'missing', '没有这一步的截图')
     return c.body(new Uint8Array(shot), 200, { 'content-type': 'image/jpeg', 'cache-control': 'private, max-age=86400' })
@@ -1241,6 +1474,9 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     const computer = rt.computers.get(c.req.param('id'))
     if (!computer.capabilities.desktop) throw new HttpError(400, 'invalid', `${computer.title} 没有图形桌面`)
     const input = await body(c, z.object({ viewOnly: z.boolean().optional() }).optional().default({}))
+    if (!input.viewOnly && !computerDesktopHandedOff(computer)) {
+      throw new HttpError(409, 'conflict', '当前桌面未处于接管状态')
+    }
     await rt.computers.ready(computer)
     await rt.computers.ensureDesktop(computer)
     if (computer.desktopUrl) {
@@ -1251,7 +1487,18 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   })
   api.get('/computers/:id/desktop/screenshot', async c => {
     const computer = rt.computers.get(c.req.param('id'))
-    const buf = await rt.computers.desktopScreenshot(computer)
+    const admin = isAdminOf(c)
+    const epochKey = desktopEpochKey(computer)
+    const beforeEpoch = handoffEpochOf(epochKey)
+    requireObserverAllowed(c, computerDesktopHandedOff(computer))
+    let buf: Buffer
+    try {
+      buf = await rt.computers.desktopScreenshot(computer, { owner: admin })
+    } catch (error) {
+      assertObserverUnchanged(c, beforeEpoch, epochKey, () => computerDesktopHandedOff(computer))
+      throw error
+    }
+    assertObserverUnchanged(c, beforeEpoch, epochKey, () => computerDesktopHandedOff(computer))
     return c.body(new Uint8Array(buf), 200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
   })
   api.get('/computers/:id/browsers', async c => {
@@ -1259,20 +1506,25 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     const st = await computer.status()
     if (st.state !== 'ready') return c.json({ browsers: [], asleep: true })
     if (computer.capabilities.desktop) {
-      const ds = await rt.computers.desktopBrowserStatus(computer)
+      const ds = await rt.computers.desktopBrowserStatus(computer, { owner: true })
       const browsers: BrowserInfo[] = ds.running
         ? [{ name: 'desktop', idleSeconds: 0, tabs: [{ name: 'browser', title: ds.title || 'Chromium Web Browser', url: ds.url, handoff: ds.handoff }] }]
         : []
       return c.json({ browsers, asleep: false })
     }
-    return c.json({ ...(await rt.computers.browser(computer, { op: 'list' })), asleep: false })
+    return c.json({ ...(await rt.computers.browser(computer, { op: 'list', owner: true })), asleep: false })
   })
   api.post('/computers/:id/browsers/:name/close', async c => {
     const computer = rt.computers.get(c.req.param('id'))
     if (computer.capabilities.desktop) {
-      return c.json({ closed: await rt.computers.closeDesktopBrowser(computer) })
+      const closed = await rt.computers.closeDesktopBrowser(computer, { owner: true })
+      if (closed) clearHandoffKeys(`cloud:${computer.id}:`)
+      return c.json({ closed })
     }
-    return c.json(await rt.computers.browser(computer, { op: 'close', browser: c.req.param('name') }))
+    const name = c.req.param('name')
+    const result = await rt.computers.browser<{ closed?: boolean }>(computer, { op: 'close', browser: name, owner: true })
+    if (result.closed !== false) clearHandoffKeys(`cloud:${computer.id}:${name}:`)
+    return c.json(result)
   })
 
   // Unified RightPane「浏览器」& cloud desktop takeover surface (Figma Section 34)
@@ -1356,6 +1608,13 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     }
   }
 
+  /** Wakes the waiting task at most once after the server-side handoff transition has been committed. */
+  const resumeTicketAfterHandoffOnce = (tabOrId: string, note?: string, allowWaitingFallback = false) => {
+    rt.store.atomic(() => {
+      rt.store.afterCommit(() => resumeTicketAfterHandoff(tabOrId, note, allowWaitingFallback))
+    })
+  }
+
   api.get('/browsers', async c => {
     const allComputers = rt.computers.all()
     const primary = rt.computers.current()
@@ -1379,7 +1638,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       computer = { id: primary.id, title: primary.title, state: st.state, hasDesktop }
       if (st.state === 'ready') {
         if (hasDesktop) {
-          const ds = await rt.computers.desktopBrowserStatus(primary).catch(() => ({ running: false, title: '', url: '', handoff: false }))
+          const ds = await rt.computers.desktopBrowserStatus(primary, { owner: true }).catch(() => ({ running: false, title: '', url: '', handoff: false }))
           if (ds.running) {
             pages.push({
               key: `cloud:${primary.id}:desktop:browser`,
@@ -1389,23 +1648,24 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
               tab: 'browser',
               title: ds.title || 'Chromium Web Browser',
               url: ds.url,
-              handoff: Boolean(ds.handoff),
+              handoff: Boolean(ds.handoff) || computerDesktopHandedOff(primary),
               hasDesktop: true,
             })
           }
         } else {
-          const listed = await rt.computers.browser<{ browsers: BrowserInfo[] }>(primary, { op: 'list' }).catch(() => ({ browsers: [] as BrowserInfo[] }))
+          const listed = await rt.computers.browser<{ browsers: BrowserInfo[] }>(primary, { op: 'list', owner: true }).catch(() => ({ browsers: [] as BrowserInfo[] }))
           for (const b of listed.browsers ?? []) {
             for (const t of b.tabs ?? []) {
+              const key = `cloud:${primary.id}:${b.name}:${t.name}`
               pages.push({
-                key: `cloud:${primary.id}:${b.name}:${t.name}`,
+                key,
                 kind: 'cloud',
                 computerId: primary.id,
                 browser: b.name,
                 tab: t.name,
                 title: t.title || '',
                 url: t.url,
-                handoff: Boolean(t.handoff),
+                handoff: Boolean(t.handoff) || handoffKeys.has(key),
                 hasDesktop,
               })
             }
@@ -1414,14 +1674,15 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       }
     }
     for (const p of await rt.browser.listPages()) {
+      const key = `local:${p.id}`
       pages.push({
-        key: `local:${p.id}`,
+        key,
         kind: 'local',
         browser: 'local',
         tab: p.id,
         title: p.title || '',
         url: p.url,
-        handoff: p.handoff,
+        handoff: p.handoff || handoffKeys.has(key),
         hasDesktop: false,
       })
     }
@@ -1484,29 +1745,64 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     if (target.kind === 'cloud') {
       const comp = rt.computers.get(target.computerId)
       if (comp.capabilities.desktop || target.browser === 'desktop') {
-        await rt.computers.closeDesktopBrowser(comp)
+        await rt.computers.closeDesktopBrowser(comp, { owner: true })
+        clearHandoffKeys(`cloud:${comp.id}:`)
       } else {
-        await rt.computers.browser(comp, { op: 'close', browser: target.browser, tab: target.tab })
+        await rt.computers.browser(comp, { op: 'close', browser: target.browser, tab: target.tab, owner: true })
+        removeHandoffKey(input.key)
       }
     } else {
       await rt.browser.closePage(target.id)
+      removeHandoffKey(input.key)
     }
     return c.json({ ok: true })
   })
 
   api.get('/browsers/screenshot', async c => {
-    const target = parsePageKey(c.req.query('key'))
+    const key = c.req.query('key')
+    const target = parsePageKey(key)
+    const admin = isAdminOf(c)
     if (target.kind === 'cloud') {
       const comp = rt.computers.get(target.computerId)
       if (comp.capabilities.desktop || target.browser === 'desktop') {
-        const png = await rt.computers.desktopScreenshot(comp)
+        const epochKey = desktopEpochKey(comp)
+        const beforeEpoch = handoffEpochOf(epochKey)
+        requireObserverAllowed(c, computerDesktopHandedOff(comp))
+        let png: Buffer
+        try {
+          png = await rt.computers.desktopScreenshot(comp, { owner: admin })
+        } catch (error) {
+          assertObserverUnchanged(c, beforeEpoch, epochKey, () => computerDesktopHandedOff(comp))
+          throw error
+        }
+        assertObserverUnchanged(c, beforeEpoch, epochKey, () => computerDesktopHandedOff(comp))
         return c.body(new Uint8Array(png), 200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
       }
-      const r = await rt.computers.browser<{ image: string; mediaType: string }>(comp, { op: 'screenshot', browser: target.browser, tab: target.tab })
+      const epochKey = key!
+      const beforeEpoch = handoffEpochOf(epochKey)
+      requireObserverAllowed(c, handoffKeys.has(epochKey))
+      let r: { image: string; mediaType: string }
+      try {
+        r = await rt.computers.browser<{ image: string; mediaType: string }>(comp, { op: 'screenshot', browser: target.browser, tab: target.tab, owner: admin })
+      } catch (error) {
+        assertObserverUnchanged(c, beforeEpoch, epochKey, () => handoffKeys.has(epochKey))
+        throw error
+      }
+      assertObserverUnchanged(c, beforeEpoch, epochKey, () => handoffKeys.has(epochKey))
       return c.body(new Uint8Array(Buffer.from(r.image, 'base64')), 200, { 'content-type': r.mediaType || 'image/jpeg', 'cache-control': 'no-store' })
     }
     if (!rt.browser.hasPage(target.id)) throw new HttpError(404, 'missing', '没有打开的页面')
-    const png = await rt.browser.screenshot(target.id)
+    const epochKey = `local:${target.id}`
+    const beforeEpoch = handoffEpochOf(epochKey)
+    requireObserverAllowed(c, localHandedOff(target.id))
+    let png: Buffer
+    try {
+      png = await rt.browser.screenshot(target.id)
+    } catch (error) {
+      assertObserverUnchanged(c, beforeEpoch, epochKey, () => localHandedOff(target.id))
+      throw error
+    }
+    assertObserverUnchanged(c, beforeEpoch, epochKey, () => localHandedOff(target.id))
     return c.body(new Uint8Array(png), 200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
   })
 
@@ -1518,30 +1814,49 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       if (comp.capabilities.desktop) {
         await rt.computers.ready(comp)
         await rt.computers.ensureDesktop(comp)
+        const already = handoffKeys.has(input.key)
         rt.computers.setDesktopHandoff(comp, true)
-        if (target.browser === 'desktop' && target.tab === 'root') {
-          await comp.desktopControl?.('takeover').catch(() => {})
-          return c.json({ ok: true, url: '', title: comp.title, hasDesktop: true, computerId: comp.id })
+        addHandoffKey(input.key)
+        try {
+          if (target.browser === 'desktop' && target.tab === 'root') {
+            if (!already) await comp.desktopControl?.('takeover')
+            return c.json({ ok: true, url: '', title: comp.title, hasDesktop: true, computerId: comp.id })
+          }
+          const ds = await rt.computers.desktopBrowserStatus(comp, { owner: true }).catch(() => ({ running: false, title: '', url: '', handoff: true }))
+          if (ds.running) {
+            await rt.computers.focusBrowserWindow(comp)
+          }
+          if (!already) await comp.desktopControl?.('takeover')
+          return c.json({ ok: true, url: ds.url, title: ds.title || 'Chromium Web Browser', hasDesktop: true, computerId: comp.id })
+        } catch (error) {
+          removeHandoffKey(input.key)
+          if (handoffKeysFor(`cloud:${comp.id}:`).length === 0) rt.computers.setDesktopHandoff(comp, false)
+          throw error instanceof HttpError ? error : new HttpError(409, 'conflict', (error as Error).message)
         }
-        const ds = await rt.computers.desktopBrowserStatus(comp).catch(() => ({ running: false, title: '', url: '', handoff: true }))
-        if (ds.running) {
-          await rt.computers.focusBrowserWindow(comp)
-        }
-        await comp.desktopControl?.('takeover').catch(() => {})
-        return c.json({ ok: true, url: ds.url, title: ds.title || 'Chromium Web Browser', hasDesktop: true, computerId: comp.id })
       }
       if (target.browser === 'desktop' && target.tab === 'root') {
         await rt.computers.ready(comp)
         await rt.computers.ensureDesktop(comp)
-        await comp.desktopControl?.('takeover').catch(() => {})
+        if (!handoffKeys.has(input.key)) {
+          await comp.desktopControl?.('takeover').catch(() => {})
+          addHandoffKey(input.key)
+        }
         return c.json({ ok: true, url: '', title: comp.title, hasDesktop: Boolean(comp.capabilities.desktop), computerId: comp.id })
       }
       const r = await rt.computers.browser<{ url: string; title: string }>(comp, { op: 'handoff', browser: target.browser, tab: target.tab })
-      await comp.desktopControl?.('takeover').catch(() => {})
+      addHandoffKey(input.key)
+      try {
+        await comp.desktopControl?.('takeover')
+      } catch (error) {
+        await rt.computers.browser(comp, { op: 'release', browser: target.browser, tab: target.tab, owner: true }).catch(() => {})
+        removeHandoffKey(input.key)
+        throw error instanceof HttpError ? error : new HttpError(409, 'conflict', (error as Error).message)
+      }
       return c.json({ ok: true, url: r.url, title: r.title, hasDesktop: Boolean(comp.capabilities.desktop), computerId: comp.id })
     }
     if (!rt.browser.hasPage(target.id)) throw new HttpError(409, 'conflict', '页面已关闭')
     rt.browser.handoffs.add(target.id)
+    addHandoffKey(input.key)
     const st = await rt.browser.state(target.id)
     return c.json({ ok: true, url: st?.url ?? '', title: st?.title ?? '', hasDesktop: false })
   })
@@ -1553,23 +1868,38 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     if (target.kind === 'cloud') {
       const comp = rt.computers.get(target.computerId)
       if (comp.capabilities.desktop) {
+        if (!computerDesktopHandedOff(comp)) throw new HttpError(409, 'conflict', '当前页面未处于接管状态')
         if (action.type === 'goto') {
           const r = await rt.computers.openDesktopBrowser(comp, action.url, { owner: true })
-          return c.json({ ok: true, url: action.url, title: r.title, key: `cloud:${comp.id}:desktop:browser` })
+          const nextKey = `cloud:${comp.id}:desktop:browser`
+          // OBS-2: whole-desktop lock migration — retire every desktop key (root/browser) and keep only the active one.
+          if (input.key !== nextKey || handoffKeysFor(`cloud:${comp.id}:`).some(k => k !== nextKey)) {
+            clearHandoffKeys(`cloud:${comp.id}:`)
+            addHandoffKey(nextKey)
+          }
+          return c.json({ ok: true, url: action.url, title: r.title, key: nextKey })
         }
         await rt.computers.desktopInput(comp, action, { owner: true })
         return c.json({ ok: true })
       }
       if (target.browser === 'desktop' && target.tab === 'root') {
+        if (!handoffKeys.has(input.key)) throw new HttpError(409, 'conflict', '当前页面未处于接管状态')
         if (action.type === 'goto') {
           const r = await rt.computers.browser<{ page: { url: string; title: string } }>(comp, {
             op: 'open', browser: 'main', tab: 'main', url: action.url, owner: true,
           })
-          return c.json({ ok: true, url: r.page.url, title: r.page.title, key: `cloud:${comp.id}:main:main` })
+          await rt.computers.browser(comp, { op: 'handoff', browser: 'main', tab: 'main' })
+          const nextKey = `cloud:${comp.id}:main:main`
+          if (input.key !== nextKey) {
+            removeHandoffKey(input.key)
+            addHandoffKey(nextKey)
+          }
+          return c.json({ ok: true, url: r.page.url, title: r.page.title, key: nextKey })
         }
         await rt.computers.desktopInput(comp, action, { owner: true })
         return c.json({ ok: true })
       }
+      if (!handoffKeys.has(input.key)) throw new HttpError(409, 'conflict', '当前页面未处于接管状态')
       if (input.mode === 'desktop' && action.type !== 'goto' && action.type !== 'reload') {
         await rt.computers.desktopInput(comp, action, { owner: true })
         return c.json({ ok: true })
@@ -1578,6 +1908,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       return c.json({ ok: true, url: r.url, title: r.title })
     }
     if (!rt.browser.hasPage(target.id)) throw new HttpError(409, 'conflict', '页面已关闭')
+    if (!rt.browser.handoffs.has(target.id)) throw new HttpError(409, 'conflict', '当前页面未处于接管状态')
     const r = await rt.browser.input(target.id, action)
     return c.json({ ok: true, url: r.url, title: r.title })
   })
@@ -1588,24 +1919,46 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     if (target.kind === 'cloud') {
       const comp = rt.computers.get(target.computerId)
       if (comp.capabilities.desktop) {
-        rt.computers.setDesktopHandoff(comp, false)
-        await comp.desktopControl?.('handback').catch(() => {})
-        if (target.tab !== 'root') {
-          resumeTicketAfterHandoff(target.tab, input.note, true)
+        // OBS-2: returning any active key on a cloud desktop releases the whole desktop lock (no dual-key residue);
+        // a stale retired key is a no-op and never releases a migrated handoff (B1).
+        const keys = handoffKeysFor(`cloud:${comp.id}:`)
+        if (!keys.includes(input.key)) return c.json({ ok: true })
+        try {
+          await comp.desktopControl?.('handback')
+        } catch (error) {
+          throw error instanceof HttpError ? error : new HttpError(409, 'conflict', (error as Error).message)
         }
+        clearHandoffKeys(`cloud:${comp.id}:`)
+        rt.computers.setDesktopHandoff(comp, false)
+        if (target.tab !== 'root') resumeTicketAfterHandoffOnce(target.tab, input.note, true)
         return c.json({ ok: true })
       }
       if (target.browser === 'desktop' && target.tab === 'root') {
-        await comp.desktopControl?.('handback').catch(() => {})
+        if (!handoffKeys.has(input.key)) return c.json({ ok: true })
+        try {
+          await comp.desktopControl?.('handback')
+        } catch (error) {
+          throw error instanceof HttpError ? error : new HttpError(409, 'conflict', (error as Error).message)
+        }
+        removeHandoffKey(input.key)
         return c.json({ ok: true })
       }
-      await rt.computers.browser(comp, { op: 'release', browser: target.browser, tab: target.tab }).catch(() => {})
+      if (!handoffKeys.has(input.key)) return c.json({ ok: true })
+      try {
+        await rt.computers.browser(comp, { op: 'release', browser: target.browser, tab: target.tab, owner: true })
+      } catch (error) {
+        throw error instanceof HttpError ? error : new HttpError(409, 'conflict', (error as Error).message)
+      }
+      removeHandoffKey(input.key)
       await comp.desktopControl?.('handback').catch(() => {})
-      resumeTicketAfterHandoff(target.tab, input.note)
+      resumeTicketAfterHandoffOnce(target.tab, input.note)
       return c.json({ ok: true })
     }
+    const had = rt.browser.handoffs.has(target.id) || handoffKeys.has(input.key)
+    if (!had) return c.json({ ok: true })
     rt.browser.handoffs.delete(target.id)
-    resumeTicketAfterHandoff(target.id, input.note)
+    removeHandoffKey(input.key)
+    resumeTicketAfterHandoffOnce(target.id, input.note)
     return c.json({ ok: true })
   })
   api.put('/settings/execution', async c => {

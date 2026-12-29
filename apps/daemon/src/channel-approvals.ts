@@ -11,9 +11,24 @@ import type { SourceRegistry } from '@nuonuo/sources'
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 const OUTCOME = { approved: '已同意', denied: '已拒绝', expired: '已失效' } as const
 
+/**
+ * AC-11b: whether a chat channel cannot fully show the real arguments/attachments for the owner to verify.
+ * Such approvals are only guided back to an authorized client (no one-click/auto-approve in the channel).
+ */
+export function approvalNeedsClient(approval: { tool: string; input: Record<string, unknown> }): boolean {
+  const details = approval.input._details as { attachments?: unknown[]; truncated?: boolean; content?: string } | undefined
+  if (!details) return true
+  if (Array.isArray(details.attachments) && details.attachments.length > 0) return true
+  if (details.truncated) return true
+  if (String(details.content ?? '').length > 500) return true
+  if (String(approval.input.command ?? '').length > 500) return true
+  // Structured tool calls (MCP / source / local app / calendar) need the client's deterministic fact rows.
+  return approval.tool !== 'shell' && approval.tool !== 'computer'
+}
+
 export class ChannelApprovals {
   /** Approvals asked in a channel: where, so their answer can be marked there. */
-  private asked = new Map<string, { source: string; threadId: string }>()
+  private asked = new Map<string, { source: string; threadId: string; guided?: boolean }>()
   private seen = new Set<string>()
 
   constructor(private bus: Bus, private engine: Engine, private reviewer: Reviewer, private sources: SourceRegistry) {
@@ -36,6 +51,7 @@ export class ChannelApprovals {
     if (approval.status !== 'pending') {
       if (!asked) return
       this.asked.delete(id)
+      if (asked.guided) return
       const state = approval.status as keyof typeof OUTCOME
       this.sources.send({ messageId: `${id}:${state}`, source: asked.source, threadId: asked.threadId, text: OUTCOME[state] ?? approval.status, approval: { id, state: state in OUTCOME ? state : 'expired' } })
       return
@@ -45,9 +61,17 @@ export class ChannelApprovals {
     const ticket = this.engine.ticket(approval.ticketId)
     const source = this.engine.replySource(undefined, ticket.id)
     if (source === 'webchat' || !ticket.threadId.startsWith(`${source}:`) || !this.sources.approvalsIn(source)) return
-    const input = approval.input as { command?: string; card?: { title?: string } }
+    const input = approval.input as { command?: string; card?: { title?: string }; _details?: { rows?: { label: string; value: string }[] } }
     const what = input.card?.title ?? approval.reason
-    const text = `需要你确认（${clip(ticket.title, 40)}）：${clip(what, 200)}\n${clip(String(input.command ?? ''), 300)}`.trim()
+    if (approvalNeedsClient(approval)) {
+      // Cannot verify real arguments/attachments here: guide back to a client, never offer an incomplete one-click approval.
+      const text = `需要你确认（${clip(ticket.title, 40)}）：${clip(what, 200)}\n这一步包含附件或较多参数，聊天里无法完整核对；请在糯糯客户端核对具体参数后确认。`
+      this.asked.set(id, { source, threadId: ticket.threadId, guided: true })
+      this.sources.send({ messageId: `${id}:guide`, source, threadId: ticket.threadId, text })
+      return
+    }
+    const facts = input._details?.rows?.slice(0, 4).map(r => `${r.label}：${r.value}`).join('\n')
+    const text = `需要你确认（${clip(ticket.title, 40)}）：${clip(what, 200)}\n${clip(facts || String(input.command ?? ''), 400)}`.trim()
     this.asked.set(id, { source, threadId: ticket.threadId })
     this.sources.send({ messageId: `${id}:ask`, source, threadId: ticket.threadId, text, approval: { id, state: 'pending' } })
   }
@@ -57,6 +81,7 @@ export class ChannelApprovals {
     if (!approval) throw new Error('没有这个确认')
     if (approval.status !== 'pending') throw new Error('这个确认已经处理过了')
     if (!this.engine.ticket(approval.ticketId).threadId.startsWith(`${source}:`)) throw new Error('这个确认不属于这里的任务')
+    if (approvalNeedsClient(approval)) throw new Error('这个确认包含附件或较多参数，聊天里无法完整核对，请在糯糯客户端确认')
     this.reviewer.decide(id, approve, `在 ${by} 回答`)
   }
 }
