@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/core/backend/engine-and-agents.md", "reason": "任务授权、唤醒、交付与恢复"}
+{"file": ".trellis/spec/core/backend/security-and-memory.md", "reason": "执行权限和外部内容信任隔离"}
+{"file": ".trellis/spec/db/backend/database-guidelines.md", "reason": "迁移、版本和持久化事件"}
+{"file": ".trellis/spec/plugins/backend/plugin-guidelines.md", "reason": "Gmail 读取边界和凭据"}
+{"file": ".trellis/spec/sources/backend/channel-and-auth.md", "reason": "来源与渠道权限分离"}
+{"file": ".trellis/spec/daemon/backend/http-sse-and-errors.md", "reason": "客户端同步和重连"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "任务与审批的设备权限"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "前端双语和协议镜像"}
+{"file": ".trellis/spec/client/sdk/client-guidelines.md", "reason": "旧 SDK 的协议兼容"}
