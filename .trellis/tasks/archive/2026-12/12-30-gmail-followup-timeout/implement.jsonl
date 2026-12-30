@@ -1,0 +1,4 @@
+{"file":".trellis/spec/daemon/backend/index.md","reason":"daemon 层开发前检查清单与验证入口"}
+{"file":".trellis/spec/daemon/backend/quality-guidelines.md","reason":"daemon 测试模式、质量门禁与 pnpm check 要求"}
+{"file":".trellis/spec/daemon/backend/http-sse-and-errors.md","reason":"daemon HTTP/SSE/错误处理与异步资源清理约束"}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"检查是否影响跨层依赖和协议边界"}

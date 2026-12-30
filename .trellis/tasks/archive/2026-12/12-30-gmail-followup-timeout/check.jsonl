@@ -1,0 +1,4 @@
+{"file":".trellis/spec/daemon/backend/index.md","reason":"复核 daemon 变更是否满足模块与验证要求"}
+{"file":".trellis/spec/daemon/backend/quality-guidelines.md","reason":"复核测试覆盖、架构护栏和完整检查结果"}
+{"file":".trellis/spec/daemon/backend/http-sse-and-errors.md","reason":"复核异步路由、SSE 和错误行为没有回归"}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"复核跨层影响与依赖方向"}
