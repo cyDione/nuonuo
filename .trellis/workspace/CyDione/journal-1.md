@@ -246,3 +246,43 @@ Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello
 ### Status
 
 [OK] **Completed**
+
+
+## Session 9: 糯糯主动跟进与提醒决策三期交付
+<!-- trellis-session: v=2 fp=54c82cf99c438110 -->
+
+**Date**: 2026-12-30
+**Task**: 糯糯主动跟进与提醒决策三期交付
+**Package**: core
+**Branch**: `main`
+
+### Summary
+
+一次性完成糯糯主动跟进与提醒决策三期（P1 指定 Gmail 单线程只读跟进、P2 同事项合并与五范围后台暂停、P3 推荐决策归组、审批实参双重重验与本机/云端接管隔离，AC-01~AC-12）：SQLite 追加迁移至 v19，默认关闭跟进试用开关，零自动发信与远端草稿写入，同步沉淀 5 份 .trellis/spec 跨层契约。
+
+### Main Changes
+
+- packages/db & packages/core & packages/agent-runtime: 新增迁移 v16~v19（followups、补发锚点与活跃唯一索引、matters/background_pauses/feed 扩展列、休假推荐列）；落地单线程只读 Followups 状态机（起草后二次查信、版本 CAS 单卡交付、唯一 4 位年份休假返岗推荐）、Matters 单调归并、PauseRegistry 五范围围栏与 isForced 手动豁免、Reviewer 确定性实参/附件 sha256 双重重验与花钱强制 once、BrowserManager 单调代数在途丢弃与崩溃保锁
+- packages/sources & packages/plugins & packages/client & apps/daemon: 补齐云端 browserd 意外关页保锁对称与云桌面整机键清理、来源恢复游标推进跳过积压及 AbortSignal 在途网络中止、Gmail followup/read 单线程只读桥接、/v1 跟进/摘要/暂停/问答延期接口、接管期旁观 tasks:read 双重代数核验 409 与 IM 渠道复杂审批客户端引导
+- apps/web & .trellis/spec: 新增活动栏等对方分区与对话跟进卡、动态待汇总与暂停影响预览、同对话问题归组推荐与 canWriteTaskScopes 延期门控去重、ApprovalFacts 实参展示、设置页 viewOnly 只读桌面预览及 active 接管关闭表单残留提醒，补齐中英双语 i18n 并更新 5 份 .trellis/spec 规范
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `5a23766` | feat(db): add follow-up, matter digest and background pause migrations (v16-v19) |
+| `a89fc2b` | feat(agent-runtime,core): add follow-up state machine, matter digest, scoped pauses, approval dual binding and browser epoch guards |
+| `2bb2b70` | feat(sources,plugins,client): add remote takeover lock symmetry, pause cursor sync, Gmail single-thread reader and /v1 SDK types |
+| `3ad9326` | feat(daemon): wire follow-up APIs, digest/pause endpoints, approval re-verification and takeover observer guards |
+| `60aa6a5` | feat(web): add follow-up cards, digest/pause panels, grouped recommendations, approval facts and takeover residue prompt |
+| `f8efbab` | docs(spec): capture follow-up state machine, scoped pauses, approval dual binding and takeover epoch contracts |
+
+### Testing
+
+- [OK] pnpm check 全绿（11 个工作区 typecheck + 69 套 / 723 passed、2 skipped Vitest 单测 + web/daemon 生产构建通过）
+- [OK] pnpm eval 零 token 离线回归全绿（15 passed | 3 skipped）
+- [OK] 真实本地 startDaemon --web + 临时 SQLite(v15->v19) + FakeGmail/模拟动态源/本机无头 Chromium/browserd.mjs/云桌面替身 + Playwright 80 项端到端断言全过（真实外部账号、真实云主机桌面流、付费在线模型、独立 Electron 宿主壳与首批 20 件试用未纳入本地验证）
+
+### Status
+
+[OK] **Completed**

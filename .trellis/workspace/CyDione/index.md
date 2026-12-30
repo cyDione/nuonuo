@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 8
-- **Last Active**: 2026-12-23
+- **Total Sessions**: 9
+- **Last Active**: 2026-12-30
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~248 | Active |
+| `journal-1.md` | ~288 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 9 | 2026-12-30 | 糯糯主动跟进与提醒决策三期交付 | `5a23766`, `a89fc2b`, `2bb2b70`, `3ad9326`, `60aa6a5`, `f8efbab` | `main` |
 | 8 | 2026-12-23 | 修复局域网反代与同源模式下 Web 会话续期失败 | `1ccd694`, `c7c9054` | `fix/web-proxy-cookie-refresh` |
 | 7 | 2026-12-23 | 记忆自动验证与纠错 v1 | `68d068b`, `cc013ad`, `5c00ddf` | `feat/memory-auto-verification` |
 | 6 | 2026-12-23 | Web 会话续期时保留聊天页面和草稿 | `1d62161` | `fix/web-session-refresh` |
