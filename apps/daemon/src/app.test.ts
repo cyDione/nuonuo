@@ -32,6 +32,15 @@ const call = (path: string, init: RequestInit = {}) => app.request(`${base}${pat
   },
 })
 
+async function waitForGmailReady(localRt: Runtime): Promise<void> {
+  for (;;) {
+    const health = localRt.sources.list().find(source => source.id === 'gmail')?.health
+    if (health?.status === 'ok') return
+    if (health?.status === 'error') throw new Error(`Fake Gmail source failed to start: ${health.detail ?? 'unknown error'}`)
+    await new Promise<void>(resolve => setTimeout(resolve, 10))
+  }
+}
+
 beforeEach(async () => {
   process.env.NUONUO_HOME = mkdtempSync(join(tmpdir(), 'sa-home-'))
   process.env.NUONUO_SECRETS = 'file'
@@ -2196,26 +2205,25 @@ describe('AC-12 browser and cloud desktop handoff isolation', () => {
 
 describe('P1 Gmail follow-up wiring (start_task → Worker → daemon)', () => {
   const attr = (text: string, name: string) => new RegExp(`${name}="([^"]+)"`).exec(text)?.[1]
-  const settle = async (rounds = 10) => { for (let i = 0; i < rounds; i++) { await new Promise(r => setTimeout(r, 40)); await rt.agents.idle() } }
 
-  async function connectFakeGmail(gm: FakeGmail) {
+  async function connectFakeGmail(gm: FakeGmail, localRt: Runtime) {
     const server = await gm.listen(0)
     const port = (server.address() as AddressInfo).port
     const base = `http://127.0.0.1:${port}`
     const origin = base
-    await rt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: 'csecret', allowedSenders: [], apiUrl: base, authUrl: `${base}/auth`, tokenUrl: `${base}/token` } })
-    const start = await rt.sources.http('gmail', new Request(`${origin}/api/sources/gmail/http/oauth/start`), 'oauth/start', { public: false, origin })
+    await localRt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: 'csecret', allowedSenders: [], apiUrl: base, authUrl: `${base}/auth`, tokenUrl: `${base}/token` } })
+    const start = await localRt.sources.http('gmail', new Request(`${origin}/api/sources/gmail/http/oauth/start`), 'oauth/start', { public: false, origin })
     const state = new URL((await start!.json() as { url: string }).url).searchParams.get('state')!
-    expect((await rt.sources.http('gmail', new Request(`${origin}/plugin/gmail/oauth/callback?code=${gm.issuedCode}&state=${state}`), 'oauth/callback', { public: true, origin }))!.status).toBe(302)
-    await rt.sources.save('gmail', { enabled: true, config: { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: base, authUrl: `${base}/auth`, tokenUrl: `${base}/token` } })
-    await new Promise(r => setTimeout(r, 30))
-    await rt.sources.pollNow('gmail')
+    expect((await localRt.sources.http('gmail', new Request(`${origin}/plugin/gmail/oauth/callback?code=${gm.issuedCode}&state=${state}`), 'oauth/callback', { public: true, origin }))!.status).toBe(302)
+    await localRt.sources.save('gmail', { enabled: true, config: { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: base, authUrl: `${base}/auth`, tokenUrl: `${base}/token` } })
+    await waitForGmailReady(localRt)
     return { server, base, config: { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: base, authUrl: `${base}/auth`, tokenUrl: `${base}/token` } }
   }
 
   it('registers through the real Worker tool, verifies the bound thread read-only, delivers one in-chat draft, expires it on a later reply and keeps metrics sanitized', async () => {
+    const localRt = rt
     const gm = new FakeGmail()
-    const { server, config } = await connectFakeGmail(gm)
+    const { server, config } = await connectFakeGmail(gm, localRt)
     try {
       const dueLocal = formatZonedTime(Date.now() + 24 * 3_600_000, 'Asia/Shanghai')
       const anchor = gm.sent('Xiao Lin <xiaolin@example.com>', '询价单 #42', '请确认报价', { threadId: 't-follow', date: Date.now() - 3_600_000 })
@@ -2233,7 +2241,7 @@ describe('P1 Gmail follow-up wiring (start_task → Worker → daemon)', () => {
         if (system.includes("You are the owner's personal assistant")) {
           if (lastRole === 'tool') return { text: 'done' }
           if (last.includes('<report')) {
-            const cnv = attr(last, 'conversation_id') ?? rt.engine.mainConversation()
+            const cnv = attr(last, 'conversation_id') ?? localRt.engine.mainConversation()
             const ticketId = attr(last, 'ticket_id')
             const summary = /已登记[^\n]*/.exec(last)?.[0] ?? '已登记跟进'
             return { calls: [{ name: 'reply', input: { conversation_id: cnv, ticket_id: ticketId, text: summary } }] }
@@ -2245,6 +2253,7 @@ describe('P1 Gmail follow-up wiring (start_task → Worker → daemon)', () => {
         // Worker: call the registered follow-up tool on the first step, then report based on its result.
         if (lastRole === 'tool') {
           const content = JSON.stringify(o.prompt.at(-1).content)
+          if (content.includes('Recorded. End your turn') || content.includes('Work ended. Finish your turn now.')) return { text: 'done' }
           if (content.includes('needs_clarification')) return { calls: [{ name: 'report', input: { status: 'waiting', summary: '需要确认', human_action: { question: '请确认' } } }] }
           if (content.includes('"ok":true')) return { calls: [{ name: 'report', input: { status: 'waiting', summary: `已登记：${dueLocal}（Asia/Shanghai）` } }] }
           return { calls: [{ name: 'report', input: { status: 'failed', summary: '登记失败' } }] }
@@ -2253,22 +2262,22 @@ describe('P1 Gmail follow-up wiring (start_task → Worker → daemon)', () => {
         return { calls: [{ name: 'followup_register', input: { thread: link, due_local: dueLocal, timezone: 'Asia/Shanghai' } }] }
       }
       const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
-      const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+      const hub = new ModelHub(localRt.store, localRt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
       const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
       hub.saveRole('router', { chain: [{ providerId: provider.id, model: 'm' }] })
-      rt.hub = hub
-      ;(rt.agents as any).hub = hub
-      rt.followups.setSettings({ enabled: true })
+      localRt.hub = hub
+      ;(localRt.agents as any).hub = hub
+      localRt.followups.setSettings({ enabled: true })
 
-      const cnv = rt.engine.mainConversation()
-      rt.engine.ensureThread(cnv)
-      rt.engine.receiveMessage(cnv, `明天下午三点小林还没回就写一封催信给我看，别发 ${link}`)
-      await settle()
+      const cnv = localRt.engine.mainConversation()
+      localRt.engine.ensureThread(cnv)
+      localRt.engine.receiveMessage(cnv, `明天下午三点小林还没回就写一封催信给我看，别发 ${link}`)
+      await localRt.agents.idle()
 
       // The real Router → start_task → Worker → followup_register chain produced one waiting agreement.
       expect(registerCalls).toBe(1)
       expect(draftCalls).toBe(0)
-      const followups = rt.followups.list()
+      const followups = localRt.followups.list()
       expect(followups).toHaveLength(1)
       const f = followups[0]!
       const parts = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(dueLocal)!
@@ -2278,66 +2287,67 @@ describe('P1 Gmail follow-up wiring (start_task → Worker → daemon)', () => {
         targetEmail: 'xiaolin@example.com', targetLabel: 'Xiao Lin', dueAt: expectedDueAt, timezone: 'Asia/Shanghai',
         status: 'waiting', version: 1,
       })
-      const ticket = rt.engine.ticket(f.ticketId)
+      const ticket = localRt.engine.ticket(f.ticketId)
       expect(ticket.ended).toBeNull()
-      expect(rt.engine.stage(ticket)).toBe('idle')
-      expect(rt.engine.isFollowupTask(ticket)).toBe(true)
+      expect(localRt.engine.stage(ticket)).toBe('idle')
+      expect(localRt.engine.isFollowupTask(ticket)).toBe(true)
       // Echo of actual local date/time and timezone reached the owner's chat; no Gmail draft/send happened.
-      const assistantTexts = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content)
+      const assistantTexts = localRt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content)
       expect(assistantTexts.join('\n')).toContain(dueLocal)
       expect(assistantTexts.join('\n')).toContain('Asia/Shanghai')
       expect(gm.drafts).toHaveLength(0)
       expect(gm.requests.filter(r => r.includes('/drafts') || r.includes('/send'))).toEqual([])
       // Restart recovery finds the waiting agreement and re-ensures its due effect.
-      expect(rt.followups.recover()).toMatchObject({ requeued: 1 })
+      expect(localRt.followups.recover()).toMatchObject({ requeued: 1 })
 
       // Due check through the real Effects queue: read-only verify → draft → second read → in-chat result card.
-      rt.followups.reschedule(f.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
+      localRt.followups.reschedule(f.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
       await new Promise(r => setTimeout(r, 90))
-      await rt.effects.tick()
+      await localRt.effects.tick()
       expect(draftCalls).toBe(1)
-      const delivered = rt.followups.get(f.id)!
+      const delivered = localRt.followups.get(f.id)!
       expect(delivered).toMatchObject({ status: 'draft_delivered', version: 3 })
       expect(delivered.resultMessageId).toBeTruthy()
       expect(delivered.lastVerifiedAt).toBeGreaterThan(0)
-      const resultMessages = () => rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)
+      const resultMessages = () => localRt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)
       expect(resultMessages()).toHaveLength(1)
       expect(resultMessages()[0]).toMatchObject({ id: delivered.resultMessageId, role: 'assistant', content: '您好，想确认一下询价单 #42 是否方便回复？', ticketId: f.ticketId })
       expect((resultMessages()[0]!.meta as any).followup).toMatchObject({ kind: 'draft', status: 'draft_delivered', targetEmail: 'xiaolin@example.com', lastVerifiedAt: delivered.lastVerifiedAt })
       expect(gm.drafts).toHaveLength(0)
-      expect(rt.store.db.select().from(schema.memories).all()).toEqual([])
+      expect(localRt.store.db.select().from(schema.memories).all()).toEqual([])
       // Model usage is linked through the ledger ref; metrics carry no mail/draft bodies or addresses.
-      expect(followupUsage(rt.store, f.id)).toMatchObject({ calls: 1 })
-      expect(followupUsage(rt.store, f.id).tokens).toBeGreaterThanOrEqual(15)
-      const stats = JSON.stringify(followupStats(rt.store))
+      expect(followupUsage(localRt.store, f.id)).toMatchObject({ calls: 1 })
+      expect(followupUsage(localRt.store, f.id).tokens).toBeGreaterThanOrEqual(15)
+      const stats = JSON.stringify(followupStats(localRt.store))
       expect(stats).not.toContain('xiaolin@example.com')
       expect(stats).not.toContain('询价单')
       expect(stats).not.toContain('方便回复')
 
       // A later reply arrives as a Gmail clue: the original card expires in place, with no second message.
       gm.receive('Xiao Lin <xiaolin@example.com>', 'Re: 询价单 #42', '收到，马上看', { threadId: 't-follow', date: Date.now() })
-      await rt.sources.pollNow('gmail')
-      for (let i = 0; i < 40 && rt.followups.get(f.id)!.status !== 'replied_expired'; i++) await new Promise(r => setTimeout(r, 25))
-      expect(rt.followups.get(f.id)).toMatchObject({ status: 'replied_expired', version: delivered.version + 1 })
+      await localRt.sources.pollNow('gmail')
+      for (let i = 0; i < 40 && localRt.followups.get(f.id)!.status !== 'replied_expired'; i++) await new Promise(r => setTimeout(r, 25))
+      expect(localRt.followups.get(f.id)).toMatchObject({ status: 'replied_expired', version: delivered.version + 1 })
       expect(resultMessages()).toHaveLength(1)
       expect((resultMessages()[0]!.meta as any).followup).toMatchObject({ expired: true, status: 'replied_expired' })
       expect(gm.drafts).toHaveLength(0)
     } finally {
-      await rt.sources.save('gmail', { enabled: false, config })
+      await localRt.sources.save('gmail', { enabled: false, config })
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
 
   it('keeps source disabled and account changed out of "no reply" and shows them as unverifiable (activity only when quiet)', async () => {
+    const localRt = rt
     const gm = new FakeGmail()
-    const { server, config } = await connectFakeGmail(gm)
+    const { server, config } = await connectFakeGmail(gm, localRt)
     try {
-      rt.followups.setSettings({ enabled: true })
-      const cnv = rt.engine.mainConversation()
-      rt.engine.ensureThread(cnv)
-      const trg = rt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-x')
-      const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trg.triggerId], title: '跟进' })
-      const register = (threadId: string, anchor: string, quietAnomaly = false) => rt.followups.register({
+      localRt.followups.setSettings({ enabled: true })
+      const cnv = localRt.engine.mainConversation()
+      localRt.engine.ensureThread(cnv)
+      const trg = localRt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-x')
+      const ticket = localRt.engine.startTask({ conversationId: cnv, triggerIds: [trg.triggerId], title: '跟进' })
+      const register = (threadId: string, anchor: string, quietAnomaly = false) => localRt.followups.register({
         ticketId: ticket.id, conversationId: cnv, originTriggerId: trg.triggerId, idempotencyKey: `followup:${trg.triggerId}:${anchor}`,
         accountEmail: gm.email, threadId, anchorMessageId: anchor, anchorSentAt: Date.now() - 3_600_000,
         targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单', dueAt: Date.now() + 60_000,
@@ -2345,74 +2355,74 @@ describe('P1 Gmail follow-up wiring (start_task → Worker → daemon)', () => {
       })
       const f = register('t-x', 'anchor-x').followup
       // Source disabled at due time: unverifiable, never a draft.
-      await rt.sources.save('gmail', { enabled: false, config })
-      rt.followups.reschedule(f.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
+      await localRt.sources.save('gmail', { enabled: false, config })
+      localRt.followups.reschedule(f.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
       await new Promise(r => setTimeout(r, 90))
-      await rt.effects.tick()
-      expect(rt.followups.get(f.id)).toMatchObject({ status: 'unverifiable', outcomeReason: 'source_disabled' })
-      const resultMsgs = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)
+      await localRt.effects.tick()
+      expect(localRt.followups.get(f.id)).toMatchObject({ status: 'unverifiable', outcomeReason: 'source_disabled' })
+      const resultMsgs = localRt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)
       expect(resultMsgs).toHaveLength(1)
       expect((resultMsgs[0]!.meta as any).followup).toMatchObject({ kind: 'unverifiable', outcomeReason: 'source_disabled' })
       expect(gm.drafts).toHaveLength(0)
 
       // Account switched while the source is enabled: claim stops with account_changed, no thread read.
-      await rt.sources.save('gmail', { enabled: true, config })
-      await new Promise(r => setTimeout(r, 30))
-      await rt.sources.pollNow('gmail')
-      const trg2 = rt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-y')
-      const ticket2 = rt.engine.startTask({ conversationId: cnv, triggerIds: [trg2.triggerId], title: '跟进2' })
-      const f2 = rt.followups.register({
+      await localRt.sources.save('gmail', { enabled: true, config })
+      await waitForGmailReady(localRt)
+      const trg2 = localRt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-y')
+      const ticket2 = localRt.engine.startTask({ conversationId: cnv, triggerIds: [trg2.triggerId], title: '跟进2' })
+      const f2 = localRt.followups.register({
         ticketId: ticket2.id, conversationId: cnv, originTriggerId: trg2.triggerId, idempotencyKey: `followup:${trg2.triggerId}`,
         accountEmail: gm.email, threadId: 't-y', anchorMessageId: 'anchor-y', anchorSentAt: Date.now() - 3_600_000,
         targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单', dueAt: Date.now() + 60_000,
         timezone: 'Asia/Shanghai', quietAnomaly: true,
       }).followup
       // Simulate a switched bound account (state email) before the due claim.
-      rt.store.sqlite.prepare("UPDATE kv SET value = ? WHERE key = 'source:gmail:email'").run(JSON.stringify('other@example.com'))
+      localRt.store.sqlite.prepare("UPDATE kv SET value = ? WHERE key = 'source:gmail:email'").run(JSON.stringify('other@example.com'))
       const before = gm.requests.length
-      rt.followups.reschedule(f2.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
+      localRt.followups.reschedule(f2.id, { expectedVersion: 1, dueAt: Date.now() + 60 })
       await new Promise(r => setTimeout(r, 90))
-      await rt.effects.tick()
-      expect(rt.followups.get(f2.id)).toMatchObject({ status: 'unverifiable', outcomeReason: 'account_changed' })
+      await localRt.effects.tick()
+      expect(localRt.followups.get(f2.id)).toMatchObject({ status: 'unverifiable', outcomeReason: 'account_changed' })
       expect(gm.requests.slice(before).filter(r => r.includes('/threads'))).toEqual([])
       // quietAnomaly kept the anomaly out of chat (only the activity bar would show it).
-      expect(rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)).toHaveLength(1)
+      expect(localRt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)).toHaveLength(1)
     } finally {
-      await rt.sources.save('gmail', { enabled: false, config })
+      await localRt.sources.save('gmail', { enabled: false, config })
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
   it('ends silently when an early Gmail clue shows the target human replied before the due time', async () => {
+    const localRt = rt
     const gm = new FakeGmail()
-    const { server, config } = await connectFakeGmail(gm)
+    const { server, config } = await connectFakeGmail(gm, localRt)
     try {
-      rt.followups.setSettings({ enabled: true })
+      localRt.followups.setSettings({ enabled: true })
       gm.sent('Xiao Lin <xiaolin@example.com>', '询价单 #42', '请确认报价', { threadId: 't-early', date: Date.now() - 3_600_000 })
-      const cnv = rt.engine.mainConversation()
-      rt.engine.ensureThread(cnv)
-      const trg = rt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-early')
+      const cnv = localRt.engine.mainConversation()
+      localRt.engine.ensureThread(cnv)
+      const trg = localRt.engine.receiveMessage(cnv, '明天下午三点小林还没回就写一封催信给我看，别发 https://mail.google.com/mail/u/0/#all/t-early')
       const ticketId = 'tkt_early'; const at = Date.now()
-      rt.store.db.insert(schema.tickets).values({
+      localRt.store.db.insert(schema.tickets).values({
         id: ticketId, name: 'early', title: '跟进', note: null, threadId: `webchat:${cnv}`,
         origin: { triggerIds: [trg.triggerId] }, mandate: { by: 'owner', strength: 'explicit', triggerIds: [trg.triggerId], at, purpose: 'followup' },
         directory: '/tmp', sessionId: 'ses_early', createdAt: at, updatedAt: at,
       }).run()
-      const f = rt.followups.register({
+      const f = localRt.followups.register({
         ticketId, conversationId: cnv, originTriggerId: trg.triggerId, idempotencyKey: `followup:${trg.triggerId}`,
         accountEmail: gm.email, threadId: 't-early', anchorMessageId: 'm1', anchorSentAt: Date.now() - 3_600_000,
         targetEmail: 'xiaolin@example.com', targetLabel: '小林', subject: '询价单 #42', dueAt: Date.now() + 3_600_000,
         timezone: 'Asia/Shanghai',
       }).followup
-      expect(rt.engine.stage(rt.engine.ticket(ticketId))).toBe('idle')
+      expect(localRt.engine.stage(localRt.engine.ticket(ticketId))).toBe('idle')
       gm.receive('Xiao Lin <xiaolin@example.com>', 'Re: 询价单 #42', '收到', { threadId: 't-early', date: Date.now() })
-      await rt.sources.pollNow('gmail')
-      for (let i = 0; i < 40 && rt.followups.get(f.id)!.status !== 'replied_silent'; i++) await new Promise(r => setTimeout(r, 25))
-      expect(rt.followups.get(f.id)).toMatchObject({ status: 'replied_silent', version: 2 })
-      expect(rt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')).toEqual([])
-      expect(rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)).toEqual([])
+      await localRt.sources.pollNow('gmail')
+      for (let i = 0; i < 40 && localRt.followups.get(f.id)!.status !== 'replied_silent'; i++) await new Promise(r => setTimeout(r, 25))
+      expect(localRt.followups.get(f.id)).toMatchObject({ status: 'replied_silent', version: 2 })
+      expect(localRt.store.db.select().from(schema.effects).all().filter(e => e.kind === 'followup.due')).toEqual([])
+      expect(localRt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && (m.meta as any).followup)).toEqual([])
       expect(gm.drafts).toHaveLength(0)
     } finally {
-      await rt.sources.save('gmail', { enabled: false, config })
+      await localRt.sources.save('gmail', { enabled: false, config })
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
@@ -2740,19 +2750,19 @@ describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibil
   })
 
   it('continues a clarification answer into a successful registration through Router attach and the restricted Worker', async () => {
+    const localRt = rt
     const gm = new FakeGmail()
     const server = await gm.listen(0)
     const port = (server.address() as AddressInfo).port
     const gmBase = `http://127.0.0.1:${port}`
     try {
-      await rt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: 'csecret', allowedSenders: [], apiUrl: gmBase, authUrl: `${gmBase}/auth`, tokenUrl: `${gmBase}/token` } })
-      const start = await rt.sources.http('gmail', new Request(`${gmBase}/api/sources/gmail/http/oauth/start`), 'oauth/start', { public: false, origin: gmBase })
+      await localRt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: 'csecret', allowedSenders: [], apiUrl: gmBase, authUrl: `${gmBase}/auth`, tokenUrl: `${gmBase}/token` } })
+      const start = await localRt.sources.http('gmail', new Request(`${gmBase}/api/sources/gmail/http/oauth/start`), 'oauth/start', { public: false, origin: gmBase })
       const state = new URL((await start!.json() as { url: string }).url).searchParams.get('state')!
-      expect((await rt.sources.http('gmail', new Request(`${gmBase}/plugin/gmail/oauth/callback?code=${gm.issuedCode}&state=${state}`), 'oauth/callback', { public: true, origin: gmBase }))!.status).toBe(302)
+      expect((await localRt.sources.http('gmail', new Request(`${gmBase}/plugin/gmail/oauth/callback?code=${gm.issuedCode}&state=${state}`), 'oauth/callback', { public: true, origin: gmBase }))!.status).toBe(302)
       const config = { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: gmBase, authUrl: `${gmBase}/auth`, tokenUrl: `${gmBase}/token` }
-      await rt.sources.save('gmail', { enabled: true, config })
-      await new Promise(r => setTimeout(r, 30))
-      await rt.sources.pollNow('gmail')
+      await localRt.sources.save('gmail', { enabled: true, config })
+      await waitForGmailReady(localRt)
 
       const link = 'https://mail.google.com/mail/u/0/#all/t-clarify'
       const dueLocal = formatZonedTime(Date.now() + 24 * 3_600_000, 'Asia/Shanghai')
@@ -2770,7 +2780,7 @@ describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibil
         if (system.includes("You are the owner's personal assistant")) {
           if (lastRole === 'tool') return { text: 'done' }
           if (last.includes('<report')) {
-            const cnv = attr(last, 'conversation_id') ?? rt.engine.mainConversation()
+            const cnv = attr(last, 'conversation_id') ?? localRt.engine.mainConversation()
             const ticketId = attr(last, 'ticket_id')
             if (ticketId) followupTicketId = ticketId
             if (last.includes('human_action')) {
@@ -2781,7 +2791,7 @@ describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibil
             return { calls: [{ name: 'reply', input: { conversation_id: cnv, ticket_id: ticketId, text: summary } }] }
           }
           if (last.includes('anchor-b') || last.includes('第二封')) {
-            const cnv = attr(last, 'conversation_id') ?? rt.engine.mainConversation()
+            const cnv = attr(last, 'conversation_id') ?? localRt.engine.mainConversation()
             const trg = attr(last, 'trigger_id')
             return { calls: [{ name: 'attach', input: { ticket_id: followupTicketId, trigger_id: trg } }] }
           }
@@ -2792,6 +2802,7 @@ describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibil
         // Restricted Worker: ask for clarification first, then register the anchor the owner confirmed.
         if (lastRole === 'tool') {
           const content = JSON.stringify(o.prompt.at(-1).content)
+          if (content.includes('Recorded. End your turn') || content.includes('Work ended. Finish your turn now.')) return { text: 'done' }
           if (content.includes('needs_clarification')) return { calls: [{ name: 'report', input: { status: 'waiting', summary: '需要确认要跟进哪一封原信', human_action: { question: '原线程里有两封已发邮件，请告诉我要跟进哪一封（发时间、主题或 message ID）。' } } }] }
           if (content.includes('"ok":true')) return { calls: [{ name: 'report', input: { status: 'waiting', summary: `已登记：${dueLocal}（Asia/Shanghai）` } }] }
           return { calls: [{ name: 'report', input: { status: 'failed', summary: '登记失败' } }] }
@@ -2803,39 +2814,39 @@ describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibil
         return { calls: [{ name: 'followup_register', input: { thread: link, due_local: dueLocal, timezone: 'Asia/Shanghai' } }] }
       }
       const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
-      const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+      const hub = new ModelHub(localRt.store, localRt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
       const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
       hub.saveRole('router', { chain: [{ providerId: provider.id, model: 'm' }] })
-      rt.hub = hub
-      ;(rt.agents as any).hub = hub
-      rt.followups.setSettings({ enabled: true })
+      localRt.hub = hub
+      ;(localRt.agents as any).hub = hub
+      localRt.followups.setSettings({ enabled: true })
 
-      const cnv = rt.engine.mainConversation()
-      rt.engine.ensureThread(cnv)
-      rt.engine.receiveMessage(cnv, `明天下午三点小林还没回就写一封催信给我看，别发 ${link}`)
-      await rt.agents.idle()
+      const cnv = localRt.engine.mainConversation()
+      localRt.engine.ensureThread(cnv)
+      localRt.engine.receiveMessage(cnv, `明天下午三点小林还没回就写一封催信给我看，别发 ${link}`)
+      await localRt.agents.idle()
       expect(clarificationQuestions).toBe(1)
-      expect(rt.followups.list()).toHaveLength(0)
-      const afterQuestion = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content).join('\n')
+      expect(localRt.followups.list()).toHaveLength(0)
+      const afterQuestion = localRt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content).join('\n')
       expect(afterQuestion).toContain('两封已发邮件')
 
       // The owner answers the clarification in the same conversation; the Router attaches it to the same follow-up task.
-      rt.engine.receiveMessage(cnv, '跟进第二封，message id anchor-b，收件人 xiaolin@example.com')
-      await rt.agents.idle()
+      localRt.engine.receiveMessage(cnv, '跟进第二封，message id anchor-b，收件人 xiaolin@example.com')
+      await localRt.agents.idle()
       expect(registerCalls).toBe(2)
-      const list = rt.followups.list()
+      const list = localRt.followups.list()
       expect(list).toHaveLength(1)
       expect(list[0]).toMatchObject({ anchorMessageId: 'anchor-b', targetEmail: 'xiaolin@example.com', status: 'waiting' })
-      const ticket = rt.engine.ticket(list[0]!.ticketId)
+      const ticket = localRt.engine.ticket(list[0]!.ticketId)
       expect(ticket.ended).toBeNull()
-      expect(rt.engine.stage(ticket)).toBe('idle')
-      const finalTexts = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content).join('\n')
+      expect(localRt.engine.stage(ticket)).toBe('idle')
+      const finalTexts = localRt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content).join('\n')
       expect(finalTexts).toContain(dueLocal)
       expect(finalTexts).toContain('Asia/Shanghai')
       expect(gm.drafts).toHaveLength(0)
       expect(gm.requests.filter(r => r.includes('/drafts') || r.includes('/send'))).toEqual([])
     } finally {
-      await rt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: gmBase, authUrl: `${gmBase}/auth`, tokenUrl: `${gmBase}/token` } })
+      await localRt.sources.save('gmail', { enabled: false, config: { clientId: 'cid', clientSecret: '••••••', allowedSenders: [], apiUrl: gmBase, authUrl: `${gmBase}/auth`, tokenUrl: `${gmBase}/token` } })
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
