@@ -2702,12 +2702,16 @@ describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibil
 
     // Reschedule with owner-local time + timezone; stale version 409; DST ambiguity 400; cancel stale 409.
     const pending = seed({ enable: false, title: '改期测试' })
-    const local = '2026-12-30 15:00'
-    const resched = await call(`/v1/tickets/${pending.ticketId}/followup/reschedule`, json('POST', { version: 1, dueLocal: local, timezone: 'Asia/Shanghai' }))
+    const timezone = 'Asia/Shanghai'
+    const local = formatZonedTime(Date.now() + 24 * 3_600_000, timezone)
+    const [date, clock] = local.split(' ')
+    const [year, month, day] = date!.split('-').map(Number) as [number, number, number]
+    const [hour, minute] = clock!.split(':').map(Number) as [number, number]
+    const resched = await call(`/v1/tickets/${pending.ticketId}/followup/reschedule`, json('POST', { version: 1, dueLocal: local, timezone }))
     expect(resched.status).toBe(200)
     const reschedBody = await resched.json() as any
-    expect(reschedBody.followup).toMatchObject({ status: 'waiting', version: 2, timezone: 'Asia/Shanghai' })
-    expect(reschedBody.followup.dueAt).toBe((resolveZonedTime({ year: 2026, month: 12, day: 30, hour: 15, minute: 0 }, 'Asia/Shanghai') as any).at)
+    expect(reschedBody.followup).toMatchObject({ status: 'waiting', version: 2, timezone })
+    expect(reschedBody.followup.dueAt).toBe((resolveZonedTime({ year, month, day, hour, minute }, timezone) as any).at)
     expect((await call(`/v1/tickets/${pending.ticketId}/followup/reschedule`, json('POST', { version: 1, dueAt: Date.now() + 60_000 }))).status).toBe(409)
     expect((await call(`/v1/tickets/${pending.ticketId}/followup/reschedule`, json('POST', { version: 2, dueLocal: '2026-11-01 01:30', timezone: 'America/New_York' }))).status).toBe(400)
     expect((await call(`/v1/tickets/${pending.ticketId}/followup/cancel`, json('POST', { version: 1 }))).status).toBe(409)
@@ -2808,9 +2812,8 @@ describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibil
 
       const cnv = rt.engine.mainConversation()
       rt.engine.ensureThread(cnv)
-      const settle = async (rounds = 14) => { for (let i = 0; i < rounds; i++) { await new Promise(r => setTimeout(r, 40)); await rt.agents.idle() } }
       rt.engine.receiveMessage(cnv, `明天下午三点小林还没回就写一封催信给我看，别发 ${link}`)
-      await settle()
+      await rt.agents.idle()
       expect(clarificationQuestions).toBe(1)
       expect(rt.followups.list()).toHaveLength(0)
       const afterQuestion = rt.store.db.select().from(schema.messages).all().filter(m => m.conversationId === cnv && m.role === 'assistant').map(m => m.content).join('\n')
@@ -2818,7 +2821,7 @@ describe('P1-S3 Gmail follow-up protocol, RBAC, settings, notices and compatibil
 
       // The owner answers the clarification in the same conversation; the Router attaches it to the same follow-up task.
       rt.engine.receiveMessage(cnv, '跟进第二封，message id anchor-b，收件人 xiaolin@example.com')
-      await settle()
+      await rt.agents.idle()
       expect(registerCalls).toBe(2)
       const list = rt.followups.list()
       expect(list).toHaveLength(1)

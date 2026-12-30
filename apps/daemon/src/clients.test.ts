@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MockLanguageModelV4 } from 'ai/test'
 import { generateOf, lastUserText, streamOf, systemText } from '@nuonuo/agent-runtime/src/testing'
+import { formatZonedTime } from '@nuonuo/core'
 import { NuonuoClient, parsePairUri, parseSSE, type ClientEvent, type Message } from '@nuonuo/client'
 import { newId, schema } from '@nuonuo/db'
 import { ModelHub } from '@nuonuo/models'
@@ -331,7 +332,9 @@ describe('unified /v1 client protocol & @nuonuo/client SDK', () => {
     })
     expect(ticket?.followupTask).toBe(true)
 
-    const moved = await client.rescheduleFollowup(ticketId, { version: 1, dueLocal: '2026-12-30 15:00', timezone: 'Asia/Shanghai' })
+    const timezone = 'Asia/Shanghai'
+    const dueLocal = formatZonedTime(Date.now() + 24 * 3_600_000, timezone)
+    const moved = await client.rescheduleFollowup(ticketId, { version: 1, dueLocal, timezone })
     expect(moved.followup).toMatchObject({ version: 2, status: 'waiting' })
     await expect(client.rescheduleFollowup(ticketId, { version: 1, dueAt: Date.now() + 60_000 })).rejects.toMatchObject({ status: 409, code: 'conflict' })
 
