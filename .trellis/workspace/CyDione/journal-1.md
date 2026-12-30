@@ -286,3 +286,39 @@ Added POST /v1/conversations/:id/stop, exposed chat.stop capability in /v1/hello
 ### Status
 
 [OK] **Completed**
+
+
+## Session 10: 修复 daemon Gmail follow-up 测试超时、跨用例串扰与固定日期回归
+<!-- trellis-session: v=2 fp=1ae1b0676e1c84b7 -->
+
+**Date**: 2026-12-30
+**Task**: 修复 daemon Gmail follow-up 测试超时、跨用例串扰与固定日期回归
+**Package**: daemon
+**Branch**: `main`
+
+### Summary
+
+完成任务 12-30-gmail-followup-timeout（AC-1~AC-9）：根治 apps/daemon/src/app.test.ts 中受限 Worker Mock 误把 report 返回的 ok:true 当作注册成功而空转 150 步导致的超时、固定 settle 轮询及 FakeGmail 跨用例可变 rt / 双轮询 AbortError 竞态，并将 app.test.ts 与 clients.test.ts 中已过期的固定改期时间改为相对当前 +24h 的 Asia/Shanghai 动态时间（提交 c77f70bbb33d55c1873e58ef50c7fb976a2fa21f、866c458cabcafe9f4f2377e8ec34212f7dd1bf16）；GitHub Actions CI #228（https://github.com/cyDione/nuonuo/actions/runs/52727828758）全绿恢复。既有 apps/web/**、.trellis/config.yaml 及其他进行中任务未纳入本轮范围并原样保留。
+
+### Main Changes
+
+- apps/daemon/src/app.test.ts (c77f70b, 866c458): 在两处跟进受限 Worker Mock 中优先识别 report 返回的 Recorded. End your turn / Work ended 正常收束回合（消除 ~150 步 / 2433 events 空转），将固定 settle 轮询改为 await localRt.agents.idle()，为四个 FakeGmail 用例绑定局部 localRt 并用 10ms 退避的 waitForGmailReady 替代 setTimeout(30)+pollNow 双轮询竞态，不放宽 5s 超时且完整保留协议/RBAC/只读桥/DST 400/版本 409 断言
+- apps/daemon/src/app.test.ts & apps/daemon/src/clients.test.ts (c77f70b): 将过期的硬编码 2026-12-30 15:00 改期时间替换为 formatZonedTime(Date.now() + 24h, 'Asia/Shanghai')，并在 app.test.ts 中反解分钟级字段精确断言 resolveZonedTime
+- 未纳入范围（原样保留）：工作区既有 apps/web/**（41 个已改/未跟踪文件）、.trellis/config.yaml 及其他未结任务（12-15-adaptive-chat-width-and-pane-collapse、12-29-web-visual-simplification），零生产代码与 CI 配置改动
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `c77f70b` | test(daemon): stabilize Gmail follow-up timing and rescheduling |
+| `866c458` | test(daemon): stop mock report loop and isolate FakeGmail lifecycle |
+
+### Testing
+
+- [OK] [OK] 隔离双核 Node 22 / CI=true / TZ=UTC 五轮目标精确回归 25/25 通过（:2216 均值 489.2ms、:2387 均值 76.4ms、:2742 均值 133.8ms）及 pnpm test apps/daemon/src/ 14 文件 172/172 通过
+- [OK] [OK] 隔离干净 worktree Node 22 / CI=true / TZ=UTC 完整 pnpm check 全绿（11 工作区 typecheck + 69 文件 / 721 测试 0 失败，full-concurrency 下 :2216 230.63ms、:2387 89.66ms、:2742 116.44ms + web/daemon 构建通过；日志 /tmp/nn-gmail227-2.SY4qcY/log/）
+- [OK] [OK] GitHub Actions CI #228（https://github.com/cyDione/nuonuo/actions/runs/52727828758，提交 866c458cabcafe9f4f2377e8ec34212f7dd1bf16）typecheck、test、build 全绿通过
+
+### Status
+
+[OK] **Completed**
