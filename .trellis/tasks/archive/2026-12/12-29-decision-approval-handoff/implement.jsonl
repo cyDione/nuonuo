@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/core/backend/security-and-memory.md", "reason": "执行权限和外部内容信任隔离"}
+{"file": ".trellis/spec/core/backend/voice-structured-surface.md", "reason": "结构化决策和交互卡片"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "任务与审批的设备权限"}
+{"file": ".trellis/spec/agent-runtime/backend/tools-and-isolation.md", "reason": "接管和工具权限隔离"}
+{"file": ".trellis/spec/sources/backend/plugin-sandbox-and-computers.md", "reason": "云端浏览器和桌面互斥"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "复用活动栏和决策卡"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "前端双语和协议镜像"}
