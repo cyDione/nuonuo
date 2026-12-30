@@ -1,0 +1,30 @@
+{
+  "id": "proactive-followup",
+  "name": "proactive-followup",
+  "title": "糯糯主动跟进与提醒决策三期交付",
+  "description": "统筹指定 Gmail 跟进、提醒合并与暂停、建议决策与接管隔离。按方案 v1 统一验收 AC-01 至 AC-12，不代发邮件。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "core",
+  "priority": "P2",
+  "creator": "CyDione",
+  "assignee": "CyDione",
+  "createdAt": "2026-12-29",
+  "completedAt": "2026-12-30",
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-29-gmail-thread-followup",
+    "12-29-attention-digest-pause",
+    "12-29-decision-approval-handoff"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

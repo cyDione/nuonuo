@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "核对分层、镜像类型和跨端集成边界"}
+{"file": ".trellis/spec/core/backend/engine-and-agents.md", "reason": "任务授权、唤醒、交付与恢复"}
+{"file": ".trellis/spec/core/backend/security-and-memory.md", "reason": "执行权限和外部内容信任隔离"}
+{"file": ".trellis/spec/client/sdk/client-guidelines.md", "reason": "旧 SDK 的协议兼容"}
+{"file": ".trellis/tasks/12-29-proactive-followup/research/decisions.md", "reason": "三期边界与交接依据"}

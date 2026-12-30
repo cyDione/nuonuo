@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "分层依赖、跨端镜像与事件兼容"}
+{"file": ".trellis/spec/core/backend/quality-guidelines.md", "reason": "核心回归与授权红线"}
+{"file": ".trellis/spec/db/backend/quality-guidelines.md", "reason": "旧库和队列重放验证"}
+{"file": ".trellis/spec/daemon/backend/quality-guidelines.md", "reason": "端点、事件和架构回归"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "前端验证及视图兼容"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "前端双语和协议镜像"}
+{"file": ".trellis/tasks/12-29-proactive-followup/research/decisions.md", "reason": "跨期验收证据与试用边界"}
