@@ -70,7 +70,8 @@ Engine / AgentRuntime → Bus (packages/agent-runtime/src/bus.ts)
 - 生成式卡片（`NuonuoSurface`，A2UI v1.0 线协议，14 种语义组件）流经：
   `packages/core/src/surface.ts`（校验/合成）→ `Engine.submitSurfaceAction()`（一次性原子冻结，重复提交返 `409`）→ `apps/daemon/src/app.ts`（`/v1/surfaces/*`）→ `packages/client/src/index.ts` & `apps/web/src/surface.tsx`。
 - **不可突破的物理隔离**：
-  - 高危审批（`/v1/approvals`，如花钱/破坏性操作/外部写入）**永远不走 `NuonuoSurface`**，固定由 `apps/web/src/tasks.tsx` 的 `ApprovalCardView` 与 `packages/core/src/review.ts` 硬编码处理。
+  - 高危审批（`/v1/approvals`，如花钱/破坏性操作/外部写入/凭据使用确认）**永远不走 `NuonuoSurface`**，固定由 `apps/web/src/tasks.tsx` 的 `ApprovalCardView` / `CredentialUseCard` 与 `packages/core/src/review.ts` 硬编码处理。
+  - 账户与凭据输入卡片（`/v1/credential-requests/:id/{submit,cancel}`，`crq_*`）**永远不走 `NuonuoSurface`、普通聊天消息或 `/v1/tickets/:id/answer`**，固定由 `apps/web/src/tasks.tsx` 的 `CredentialRequestCard` 与 `packages/core/src/credentials.ts` 硬编码处理。
   - macOS 系统权限卡片（`meta.card.type === 'mac_permission'`）**永远不走 `NuonuoSurface`**（`legacyCardToSurface` 显式返回 `undefined`），固定由 `apps/web/src/chatparts.tsx` 的 `ChatCard` 渲染。
 
 ---

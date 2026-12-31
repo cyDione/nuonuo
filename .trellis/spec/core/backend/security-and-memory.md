@@ -137,6 +137,71 @@ const effectiveScope = isSpending ? 'once' : scope
 const call: ToolCall = { toolId: `source:${name}`, display, input: { args, cwd: ticket.directory } }
 ```
 
+## Scenario: Credential Vault Ask-First Policy, Rotation Revocation, Dual-Phase Target Resolver & Host-Signed Proxy
+
+### 1. Scope / Trigger
+- Trigger: 修改 `packages/core/src/{credentials.ts,agents.ts,review.ts,memory.ts}`、Migration 20（`credentials` / `credential_requests`），或新增/调整凭据输入卡片与宿主代填工具（`credential_list`、`request_credential`、`credential_fetch`、`browser_fill_credential`）时触发。
+
+### 2. Signatures
+- `CredentialVault.create(input: CredentialCreateInput): CredentialView` / `update(id: string, patch: CredentialUpdateInput): CredentialView` / `delete(id: string): void`
+- `CredentialVault.setTargetResolver(resolver: (target: CredentialTarget) => CredentialTarget): void`
+- `CredentialVault.createRequest(input: CreateCredentialRequestInput): CredentialRequestRow` / `submitRequest(id: string, input: SubmitCredentialRequestInput): SubmitCredentialRequestResult`
+- `CredentialVault.isAlwaysAllowed(id: string, hostname?: string): boolean` / `consumeOnce(ticketId: string, credentialId: string, hosts: readonly string[], account: string | null | undefined): boolean`
+- `credentialGrantTool(id: string): string` / `credentialGrantKey(id: string, hosts: readonly string[], account: string | null | undefined): string` / `credentialsFingerprint(store: Store): string`
+- `executeCredentialFetch(credential: CredentialRow, secret: string, input: CredentialFetchInput, opts?: CredentialFetchOptions): Promise<string>`
+- `scrubSecrets(text: string, secrets: readonly string[]): string`
+
+### 3. Contracts
+- **统一默认 `ask` 与秘密零入库**：
+  - `api_key` 与 `login` 新建默认均为 `policy = 'ask'`（严禁为 `api_key` 设隐式自动放行）；秘密值仅写入 `SecretStore`（`credential:<crd_id>:secret`），SQLite 仅存元数据与 `secretHint`（`login` 或长度 `< 12` 恒为 `'••••••'`，长度 `>= 12` 的 `api_key` 为 `'••••' + last4`）。
+  - `scrubSecrets` 将秘密原值、`encodeURIComponent`、JSON 转义、表单 `+` 编码与 Basic Auth Base64 变体统一擦除为 `[REDACTED_CREDENTIAL]`，在写入 `Blobs`、抛错或回传模型前强制执行。
+- **修改绑定目标与密钥轮换撤权（`P1-1`）**：
+  - 修改 `hosts` 必须同时传入非空 `secret`；修改 `hosts`、`account` 或**轮换 `secret`（传入非空 `patch.secret` 且未显式指定 `patch.policy === 'always'`）**一律将 `policy` 回退为 `'ask'`，调用 `revokeStandingGrants` 撤销该凭据全部 `standing_grants` 并调用 `revokeTokensForCredential` 清空未消费 `once` 令牌；仅显式同时传 `secret + policy: 'always'` 才按当前精确 `hosts + account` 重建 `standing_grants`。
+  - 轮换密钥时强制 `updatedAt = secret && at <= existing.updatedAt ? existing.updatedAt + 1 : at` 严格单调递增，确保同毫秒内轮换也必然改变 `credentialsFingerprint(store)`（并入 `reviewer.accountFingerprint`），使旧待批 `Approval` 立即失配失效。
+- **`source` / `plugin` / `mcp` 目标双阶段服务端确定性校验（`P1-2`）**：
+  - 宿主通过 `vault.setTargetResolver` 接入实时注册表，在 **`createRequest`（去重与建单前）** 和 **`submitRequest`（CAS `pending -> submitted` 及 `stageSecret` 写 `SecretStore` 前）** 双重校验：
+    - `source` / `plugin` 仅放行已注册来源或已安装插件 `manifest.settings` 中 `type === 'secret'` 的字段，并以服务端配置回填 `sourceTitle` / `pluginName` / `fieldLabel` 覆盖模型自由文本；
+    - `mcp` 仅放行实时 `McpManager.config()` 中存在、`stdio -> env` / `http -> header` 匹配、字典内已存在该 `key`（`Object.hasOwn`）且 `isSecretMcpKey(slot, key)` 为真的敏感槽位。
+- **`always` 绝不绕过外部写操作、`spending` 与 `Reviewer`**：
+  - `proactive` 与 `externalOrigin(ticket)` 在代码层硬拦截全部凭据工具；`engine.isFollowupTask(ticket)` 保持 3 工具白名单（零凭据工具）；Router `request_credential` 仅限 `isOwnerDirectTurn(engine)`。
+  - `credential_fetch` 的 `POST/PUT/PATCH/DELETE` 外部写请求**必须先经过 `Reviewer.gateTool`**（`external = 'deny'` 或审核 `block` 在弹凭据卡与消费 `once` 令牌前直接拒绝），且外部写审批与命中 `spending(...)` 的凭据审批一律标记 `credentialWrite: true` 或纳入 `spending` 守卫，`canGrant()` 恒为 `false`（`standing = false`），永不创建写操作或花钱长期授权。
+  - `executeCredentialFetch` 采用 `redirect: 'manual'`，每跳 3xx 重定向强制要求 `next.origin === current.origin`（完整协议+主机+端口同源）且命中绑定 `hosts`，拒绝跨源重定向或 `https -> http` 降级携带认证头。
+
+### 4. Validation & Error Matrix
+- 修改 `hosts` 未重传非空 `secret`，或 `hosts` 含通配符 `*`/路径/非回环 `http:` → `DomainError('invalid')` → HTTP `400`。
+- `createRequest` 或 `submitRequest` 的 `source`/`plugin`/`mcp` 目标未注册、非 `secret` 字段、transport/slot 失配或建卡后服务已被删除 → `DomainError('missing')` → HTTP `404`（请求单保持 `pending`，零 `SecretStore` 写入）。
+- `submitRequest` / `cancelRequest` 目标非 `'pending'` → `DomainError('conflict')` → HTTP `409`。
+- 轮换/修改/删除凭据后对旧待批凭据审批调用 `Reviewer.decide(id, true)` → `verifyApproval` 检出 `accountHash`（含 `credentialsFingerprint`）漂移，置 `'expired'` 并抛 `DomainError('conflict')` → HTTP `409`。
+- 3xx 重定向跨主机、跨端口或 `https -> http` → 取消响应体并抛错中止，零认证头外泄。
+
+### 5. Good/Base/Bad Cases
+- Good: `policy = 'always'` 的凭据在绑定域名执行 `GET` 免问代签并自动擦除回显密钥；当 Worker 对同一域名发起 `POST` 时仍经 `Reviewer.gateTool` 弹出 `standing = false` 单次写审批；主人轮换密钥后 `policy` 自动回退 `'ask'` 且旧 `standing_grants` 与挂起审批全部失效。
+- Base: Worker 申请填写已注册来源的 `secret` 字段并伪造 `fieldLabel`，`createRequest` 用服务端真实标签覆盖；若提交前该来源已被卸载，`submitRequest` 在 CAS 前抛 `missing` 且不写 `SecretStore`。
+- Bad: 轮换 `secret` 时沿用旧 `existing.policy === 'always'` 不撤权；仅做 Zod 形状校验允许向任意 `SecretStore` 键写入；或在 `ask` 凭据发起 `POST` 时先弹凭据卡/先扣 `once` 令牌而绕过 `Reviewer.gateTool`。
+
+### 6. Tests Required
+- `packages/core/src/credentials.test.ts`：断言 `api_key`/`login` 默认 `'ask'`、修改 `hosts`/`account` 与轮换 `secret` 撤销 `standing_grants` + 清 `once` 令牌 + 使挂起 `credentialWrite` 审批过期、`setTargetResolver` 创建与提交双阶段白名单校验及标签覆盖、`always` 下 `POST/PUT` 必过 `Reviewer.gateTool` 且 `canGrant === false`、`spending` 单次确认、跨主机/跨端口重定向拦截与多编码 `scrubSecrets`。
+- `packages/db/src/effects.test.ts`：断言 Migration 20 在 v19 旧库平滑升级与重复打开幂等。
+
+### 7. Wrong vs Correct
+#### Wrong
+```ts
+// 错误 1：轮换密钥时保留旧 always 长期授权，且未单调推进同毫秒 updatedAt
+let policy = patch.policy ?? existing.policy
+// 错误 2：仅校验 target JSON 字段非空，允许模型伪造标签或写入未注册的 SecretStore 槽位
+const target = validateCredentialTarget(row.target)
+this.stageSecret(writes, targetSecretRef(target), secret)
+```
+#### Correct
+```ts
+// 正确 1：轮换密钥默认回退 ask、撤销 standing_grants 与 once 令牌，并单调推进 updatedAt 刷新指纹
+if (secretProvided && patch.policy !== 'always') policy = 'ask'
+const updatedAt = secret && at <= existing.updatedAt ? existing.updatedAt + 1 : at
+if (targetChanged || policy === 'ask') this.revokeStandingGrants(existing.id, at)
+// 正确 2：createRequest 与 submitRequest（CAS 与写密前）双重执行服务端 targetResolver 校验并回填权威标签
+const target = this.resolveTarget(validateCredentialTarget(row.target))
+```
+
 ## 2. 记忆信任隔离与分级召回（`memory.ts`, `distiller.ts`, `agents.ts`）
 
 1. **信任等级由代码而非模型决定**：

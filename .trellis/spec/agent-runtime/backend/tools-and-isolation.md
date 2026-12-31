@@ -30,6 +30,9 @@
 - **服务端可信身份与旁观读取在途门禁（`apps/daemon/src/app.ts`）**：
   - 调用方身份完全由服务端 RBAC 可信上下文 `c.get('principal')`（`isAdminOf(c)`）与服务端 `handoffKeys` / `handoffEpochs` 判定，严禁信任请求入参；只读预览查询绝不写或清接管锁；`POST /v1/browsers/input` 未处于接管态一律返回 `409 conflict`，成功交还通过 `store.afterCommit()` 唤醒原工单至多一次。
   - **接管期不向普通 `tasks:read` 放开画面读取（`N2`）**：目标处于接管期时，非 `admin` 旁观设备访问 `GET /v1/browser/:ticket/{screenshot,state,steps/:n}` 或 `GET /v1/browsers/screenshot` 一律拒绝（`409`），且异步截图/状态接口在 `await` 前后（含异常分支）双重校验 `requireObserverAllowed` 与 `assertObserverUnchanged`（比对 `handoffEpochs`），杜绝接管在途开启时向旁观者漏出跨界帧。
+- **密码框快照脱敏与宿主 `fillCredential` 二次核验（`packages/agent-runtime/src/browser.ts`）**：
+  - `SNAPSHOT_SCRIPT` 扫描 DOM 时对 `input[type="password"]`（`getAttribute('type')?.toLowerCase() === 'password'`）**严禁读取或拼接 `el.value`**，非空仅标记 `[已填写]`（空值仅回退 `aria-label` / `placeholder` / `name`），杜绝页面已填密码经 `browser_snapshot` 流入 `Blobs` 或模型上下文。
+  - `BrowserManager.fillCredential(ticketId, { allowedHosts, usernameRef?, account?, passwordRef, secret, submitRef?, restricted? })` 在每步异步 `await` 前后双重校验 `assertNoHandoff(ticketId, epoch)`，通过 `assertCredentialPageUrl(page.url(), allowedHosts, restricted)` 强制要求 `https:`（或非 `restricted` 时显式绑定的 `localhost`/`127.0.0.1`）且 `hostname` 精确命中 `allowedHosts`；定位 `passwordRef` 必须为可见 `<input type="password">`，**在填写用户名之后、填写密码之前必须再次重验 `page.url()` 域名与 `passwordRef` 的 `type="password"` 属性未被页面脚本动态篡改**；捕获 Playwright 填表异常时必须先将 `secret` 脱敏擦除再向外抛错，`stepLog` 仅记录脱敏动作名（如 `fill_credential <host>`）。
 
 ## Scenario: Local Browser Takeover Epoch Isolation, Crash Lock Retention & Observer Guard
 
@@ -94,7 +97,12 @@ assertObserverUnchanged(c, beforeEpoch, epochKey, () => localHandedOff(ticket.id
 return c.body(new Uint8Array(png), 200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
 ```
 
-## 5. MCP 客户端隔离（`packages/agent-runtime/src/mcp.ts`）
+## 5. MCP 客户端隔离与加密掩码槽位（`packages/agent-runtime/src/mcp.ts`, `apps/daemon/src/mcp-secrets.ts`）
 
 - `stdio` MCP 子进程仅注入 SDK 最小默认环境 `getDefaultEnvironment()` + 配置中显式声明的 `${VAR}` 解析结果，**绝不继承守护进程的 `OPENAI_API_KEY` 等密钥**（验证见 `mcp.test.ts`）。
 - 工具名统一映射为 `mcp_<server>_<tool>`（截断至 64 字符），按 `roles` 过滤，且当 `config.review === true` 时必须经过 `gate` 审核，输出经 `Blobs` 溢出保护。
+- **敏感 `env` / `headers` 掩码解析与连接身份摘要**：
+  - `isSecretMcpKey(slot, key, value?)` 判定敏感环境变量（复用 `@nuonuo/models` 的 `isSecretEnvName`）与敏感 HTTP 请求头（`Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`X-API-Key`、`API-Key` 及含 `token|secret|key|password|credential|auth` 的键名）。
+  - 持久化配置中敏感值仅存 `MCP_SECRET_MASK = '••••••'`（纯 `${ENV_VAR}` 占位符除外）；`McpManager` 连接时通过 `options.resolveSecret('mcp:<server>:<env|header>:<key>')` 从 `SecretStore` 取回真实密钥，**且不对取回的密钥内容执行 `${ENV}` 二次展开**；`keyOf(config)` 将已解析掩码密钥的 `sha256` 摘要拼入连接键，确保密钥轮换后 `mcp.sync()` 自动断开旧连接并重连，同时不在状态或日志中暴露明文。
+  - **HTTP 掩码请求头完整 `origin` 锁定**：修改 HTTP MCP 配置并保留 `••••••` 掩码敏感头时，服务端（`saveMcpServers`）强制校验旧/新配置均为 `transport === 'http'` 且 `new URL(url).origin`（协议 + 主机 + 端口）完全一致，阻断 `https -> http` 降级、跨端口、跨域名、`stdio -> http` 或非法/缺失 URL 复用旧认证头。
+  - **`McpManager.credentialField(serverName, slot, key)` 白名单**：仅当实时 `config()` 存在同名服务、`transport` 与 `slot` 严格对应（`stdio -> env`、`http -> header`）、对应字典已声明该 `key`（`Object.hasOwn`）且 `isSecretMcpKey(slot, key)` 为真时才允许作为凭据输入卡目标（验证见 `mcp.test.ts`）。
