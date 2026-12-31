@@ -1,0 +1,12 @@
+{"file": ".trellis/tasks/12-31-account-credential-management/research/credential-survey.md", "reason": "现有 SecretStore 引用键、卡片隔离结论及 MCP/浏览器快照两处安全缺口定位"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "11 包单向依赖图、跨端单行镜像类型、SETTINGS_TABS/OpenLink 与卡片物理隔离总纲"}
+{"file": ".trellis/spec/db/backend/database-guidelines.md", "reason": "SQLite Migration 20 追加规范、schema 双源同步与 store.atomic/afterCommit 事务约定"}
+{"file": ".trellis/spec/models/backend/routing-and-secrets.md", "reason": "SecretStore 平台策略、脱敏红线、域名绑定防外泄与 isSecretEnvName 环境净化规范"}
+{"file": ".trellis/spec/agent-runtime/backend/tools-and-isolation.md", "reason": "Worker 环境变量净化、Playwright 接管代数 handoffEpoch 双端校验与 MCP 隔离规范"}
+{"file": ".trellis/spec/core/backend/engine-and-agents.md", "reason": "Engine 事务写入口、TicketStage 8 态优先级与 Router 结构性无执行工具红线"}
+{"file": ".trellis/spec/core/backend/security-and-memory.md", "reason": "Reviewer 确定性实参 _details、所有凭据默认先询问(仅本次/永久允许)、永久允许不绕过写操作与花钱确认、accountFingerprint 绑定与记忆密钥拒收"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "默认拒绝 RBAC 矩阵（admin vs chat/tasks:read）与认证信任边界"}
+{"file": ".trellis/spec/daemon/backend/http-sse-and-errors.md", "reason": "/v1/* 路由与错误信封、SSE EventHub 水位快照及日志零密钥规范"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "高危交互卡片与 SurfaceView 物理隔离、设置页 .settings-static 与 kit.tsx 复用规范"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "单行镜像类型正则守卫与 tx()/i18n.en.ts 双语零漏译零孤儿键规范"}
+{"file": ".trellis/spec/client/sdk/client-guidelines.md", "reason": "@nuonuo/client 零依赖同构约束与前向兼容规范"}

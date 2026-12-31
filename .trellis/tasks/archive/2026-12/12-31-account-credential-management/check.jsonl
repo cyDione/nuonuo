@@ -1,0 +1,11 @@
+{"file": ".trellis/tasks/12-31-account-credential-management/research/credential-survey.md", "reason": "核对 MCP 明文落库与 SNAPSHOT_SCRIPT 密码框暴露缺口是否完整修复"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨包依赖方向、路由/镜像类型同步与卡片物理隔离检查"}
+{"file": ".trellis/spec/db/backend/quality-guidelines.md", "reason": "增量迁移向后兼容与事务回滚零副作用验收"}
+{"file": ".trellis/spec/models/backend/routing-and-secrets.md", "reason": "SecretStore 脱敏、域名变更防外泄与零明文落库审查"}
+{"file": ".trellis/spec/agent-runtime/backend/tools-and-isolation.md", "reason": "浏览器接管代数互斥、密码框快照脱敏与 Worker 环境隔离审查"}
+{"file": ".trellis/spec/core/backend/security-and-memory.md", "reason": "proactive/externalOrigin 拦截、所有凭据默认先询问(仅本次/永久允许)、永久允许严禁绕过外部写操作/花钱/Reviewer 与全链路零泄漏审查"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "新增 /v1/credentials* 与 /v1/credential-requests* 严格仅限 admin 及非 admin 只读降级测试核查"}
+{"file": ".trellis/spec/daemon/backend/quality-guidelines.md", "reason": "端点错误信封、SSE 同步、导出隔离与 harness 守卫检查"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "硬编码凭据输入卡片与 SurfaceView 隔离、409 自同步及窄屏可用性审查"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "双语 tx()/i18n.en.ts 占位符对齐与常规软件用语审查"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "前端状态缓存键隔离、无障碍与视图回归检查"}
