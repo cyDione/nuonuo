@@ -127,6 +127,8 @@ export interface EngineOptions {
   screen?: (triggerId: string) => void
   /** P2 AC-10: a paused ticket rejects external wakes, late reports and result delivery (manual owner webchat may force). */
   isTicketPaused?: (ticketId: string) => boolean
+  /** Called inside the end transaction so the credential vault can drop the ticket's unconsumed one-time tokens. */
+  onTicketEnded?: (ticketId: string, at: number) => void
 }
 
 /** What an agent message carries when it delivers a finished task: the full result and the files. */
@@ -386,6 +388,10 @@ export class Engine {
     const activeApprovals = this.store.db.select({ status: schema.approvals.status }).from(schema.approvals)
       .where(and(eq(schema.approvals.ticketId, ticket.id), inArray(schema.approvals.status, ['pending', 'approved', 'executing']))).all()
     if (activeApprovals.some(a => a.status === 'pending')) return 'person/approve'
+    // A pending credential input card is an owner ask too: surface it in 待确认 without changing TicketStage's 8 values.
+    const pendingCredential = this.store.db.select({ id: schema.credentialRequests.id }).from(schema.credentialRequests)
+      .where(and(eq(schema.credentialRequests.ticketId, ticket.id), eq(schema.credentialRequests.status, 'pending'))).get()
+    if (pendingCredential) return 'person/approve'
     if (ticket.attention) return 'person/answer'
     const report = ticket.latestReport
     if (report && (report.status === 'blocked' || report.status === 'failed') && !this.humanInputSince(ticket.sessionId, report.at)) {
@@ -1379,6 +1385,19 @@ export class Engine {
       .where(and(eq(schema.assignments.ticketId, ticket.id), eq(schema.assignments.status, 'running'))).run()
     // A stopped/ended task cancels its open follow-ups in the same transaction (version + 1, queued effect removed).
     cancelFollowupsForTicket(this.store, ticket.id, 'ticket_ended', ended.at, this.bus)
+    // Pending credential input cards for a finished task expire; its unconsumed one-time tokens are dropped.
+    const pendingCredentialRequests = this.store.db.select().from(schema.credentialRequests)
+      .where(and(eq(schema.credentialRequests.ticketId, ticket.id), eq(schema.credentialRequests.status, 'pending'))).all()
+    this.store.db.update(schema.credentialRequests)
+      .set({ status: 'expired', decidedBy: 'system', resolvedAt: ended.at, resolvedSummary: '任务已结束' })
+      .where(and(eq(schema.credentialRequests.ticketId, ticket.id), eq(schema.credentialRequests.status, 'pending'))).run()
+    for (const request of pendingCredentialRequests) {
+      this.store.afterCommit(() => this.bus.emit({
+        type: 'credential.request.updated', requestId: request.id, conversationId: request.conversationId,
+        ticketId: request.ticketId, status: 'expired',
+      }))
+    }
+    this.opts.onTicketEnded?.(ticket.id, ended.at)
   }
 
   private startAssignment(ticketId: string, reason: 'start' | 'resume' | 'retry' | 'restart'): void {

@@ -57,6 +57,15 @@ export class SourceRegistry implements SourcePort {
 
   has(id: string): boolean { return this.kinds.has(id) }
 
+  /** Server-side metadata for a credential input target: only a registered source's declared secret field. */
+  credentialField(id: string, key: string): { sourceTitle: string; fieldLabel: string } | undefined {
+    const kind = this.kinds.get(id)
+    if (!kind) return undefined
+    const field = kind.fields.find(f => f.key === key)
+    if (!field || field.type !== 'secret') return undefined
+    return { sourceTitle: kind.title, fieldLabel: field.label }
+  }
+
   /** Removes a kind (a plugin being disabled), stopping it first. */
   async unregister(id: string): Promise<void> {
     await this.stop(id)

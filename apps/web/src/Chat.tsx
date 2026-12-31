@@ -12,7 +12,7 @@ import { AlarmClock, AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Chec
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { getConnection, useConnection } from './connection'
 import { getPrefs, usePrefs } from './prefs'
-import { api, ApiError, safeExternalUrl, upload, type Artifact, type Conversation, type Message, type NuonuoSurface, type RolesResponse, type Upload } from './api'
+import { api, ApiError, safeExternalUrl, upload, type Artifact, type Conversation, type CredentialRequestView, type Message, type NuonuoSurface, type RolesResponse, type Upload } from './api'
 import { computeAwaitingDelivery, filterVisibleMessages, INITIAL_VISIBLE_MESSAGES, LOAD_MORE_STEP, MemoMarkdown, sliceMessageWindow } from './chat-perf'
 import { ChatCard, Compacted, FindBar, FollowupCard, OpenChip, PendingFiles, QuoteBar, QuoteInBubble, SentFiles, type Pending } from './chatparts'
 import { SurfaceView } from './surface'
@@ -21,7 +21,7 @@ import { Avatar, usePersona } from './persona'
 import { go } from './route'
 import { togglePane, usePanes } from './shell'
 import { Onboarding, useOnboarding } from './onboarding'
-import { GroupedQuestions, LearnedNote, NeedsYou, canWriteTaskScopes, groupOwnerAsks, needsOwner, useTickets, type Learned } from './tasks'
+import { CredentialRequestCard, GroupedQuestions, LearnedNote, NeedsYou, canWriteTaskScopes, groupOwnerAsks, needsOwner, useTickets, type Learned } from './tasks'
 import { SourceIcon, SourceName } from './icons'
 import { cx } from './ui'
 import { locale, tx } from './i18n'
@@ -137,6 +137,22 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
           .filter((s): s is string => Boolean(s)),
       ),
     [messages],
+  )
+  // One secure credential card per `crq_*`: the first message carrying it renders the card, and NeedsYou skips it.
+  const credentialByMessage = useMemo(() => {
+    const seen = new Set<string>()
+    const byMessage = new Map<string, CredentialRequestView>()
+    for (const m of messages) {
+      const r = m.credentialRequest
+      if (!r || seen.has(r.id)) continue
+      seen.add(r.id)
+      byMessage.set(m.id, r)
+    }
+    return byMessage
+  }, [messages])
+  const renderedCredentialIds = useMemo(
+    () => new Set([...credentialByMessage.values()].map(r => r.id)),
+    [credentialByMessage],
   )
   const last = said.at(-1)
   const [deliveryTick, setDeliveryTick] = useState(0)
@@ -437,6 +453,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
             return <MessageRow
               key={m.id}
               m={m}
+              credentialRequest={credentialByMessage.get(m.id) ?? null}
               prevCreatedAt={prev?.createdAt}
               prevRole={prev?.role}
               name={persona.name}
@@ -453,7 +470,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
           {learned.map(l => <div key={l.id} className="anim-rise mt-2"><LearnedNote l={l} name={persona.name} onUndone={() => setLearned(v => v.filter(x => x.id !== l.id))} /></div>)}
           {askGroups.priority.map(t => {
             const hideSurface = Boolean(t.attention?.surface && renderedSurfaceIds.has(t.attention.surface.surfaceId))
-            return <div key={t.id} className="anim-rise mt-2 max-w-[min(100%,580px)]"><NeedsYou t={t} hideSurface={hideSurface} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => void answerAsk(text, ticketId, true)} onEdit={v => composerRef.current?.setDraft(v, true)} /></div>
+            return <div key={t.id} className="anim-rise mt-2 max-w-[min(100%,580px)]"><NeedsYou t={t} hideSurface={hideSurface} hideCredentialIds={renderedCredentialIds} onLearned={l => setLearned(v => [...v, l])} onAnswer={(text, ticketId) => void answerAsk(text, ticketId, true)} onEdit={v => composerRef.current?.setDraft(v, true)} /></div>
           })}
           {askGroups.questions.length > 0 && <div className="anim-rise mt-2 max-w-[min(100%,580px)]">
             <GroupedQuestions tickets={askGroups.questions} renderedSurfaceIds={renderedSurfaceIds} onAnswer={(text, ticketId, asOption) => void answerAsk(text, ticketId, asOption)} {...(canWriteTasks ? { onDefer: deferAsk } : {})} onEdit={v => composerRef.current?.setDraft(v, true)} />
@@ -556,10 +573,18 @@ function sameStringArray(a?: string[], b?: string[]): boolean {
   return true
 }
 
+function sameCredentialRequest(a?: CredentialRequestView | null, b?: CredentialRequestView | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.id === b.id && a.status === b.status && a.resolvedSummary === b.resolvedSummary &&
+    a.grantScope === b.grantScope && a.canSubmit === b.canSubmit && a.accountPreset === b.accountPreset
+}
+
 function sameMessageRender(a: Message, b: Message): boolean {
   if (a === b) return true
   if (a.id !== b.id || a.role !== b.role || a.content !== b.content || a.createdAt !== b.createdAt) return false
   if (a.surface !== b.surface || a.meta?.surface !== b.meta?.surface) return false
+  if (!sameCredentialRequest(a.credentialRequest, b.credentialRequest)) return false
   if (!sameUploads(a.attachments, b.attachments)) return false
   const am = a.meta ?? {}
   const bm = b.meta ?? {}
@@ -599,6 +624,7 @@ function sameMessageRender(a: Message, b: Message): boolean {
 
 interface MessageRowProps {
   m: Message
+  credentialRequest?: CredentialRequestView | null
   prevCreatedAt?: number | undefined
   prevRole?: Message['role'] | undefined
   name: string
@@ -613,6 +639,7 @@ interface MessageRowProps {
 
 const MessageRow = memo(function MessageRow({
   m,
+  credentialRequest,
   prevCreatedAt,
   prevRole,
   name,
@@ -630,7 +657,7 @@ const MessageRow = memo(function MessageRow({
     <When m={m} prevCreatedAt={prevCreatedAt} name={name} />
     {isEditing
       ? <EditBox m={m} onCancel={onCancelEdit} onSave={content => onSaveEdit(m, content)} />
-      : <Item m={m} fresh={fresh} name={name} tapback={tapback} canReedit={canReedit} onAction={onAction} onBubbleStep={onBubbleStep} />}
+      : <Item m={m} credentialRequest={credentialRequest} fresh={fresh} name={name} tapback={tapback} canReedit={canReedit} onAction={onAction} onBubbleStep={onBubbleStep} />}
   </div>
 }, (a, b) => (
   a.prevCreatedAt === b.prevCreatedAt &&
@@ -639,6 +666,7 @@ const MessageRow = memo(function MessageRow({
   a.isEditing === b.isEditing &&
   a.fresh === b.fresh &&
   a.canReedit === b.canReedit &&
+  sameCredentialRequest(a.credentialRequest, b.credentialRequest) &&
   a.onAction === b.onAction &&
   a.onCancelEdit === b.onCancelEdit &&
   a.onSaveEdit === b.onSaveEdit &&
@@ -646,7 +674,7 @@ const MessageRow = memo(function MessageRow({
   sameMessageRender(a.m, b.m)
 ))
 
-function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { m: Message; fresh: boolean; tapback?: string | undefined; name: string; canReedit: boolean; onAction(action: MessageAction, m: Message): void; onBubbleStep?: (() => void) | undefined }) {
+function Item({ m, credentialRequest, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { m: Message; credentialRequest?: CredentialRequestView | null; fresh: boolean; tapback?: string | undefined; name: string; canReedit: boolean; onAction(action: MessageAction, m: Message): void; onBubbleStep?: (() => void) | undefined }) {
   const bubbles = m.role === 'assistant' && Array.isArray(m.meta.bubbles)
     ? m.meta.bubbles.filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
     : []
@@ -722,6 +750,7 @@ function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { 
     </div> : <Bubble fresh={fresh} aside={<MsgActions m={m} onAction={onAction} />}><MemoMarkdown content={m.content} className="prose-chat text-[15px]" /></Bubble>)}
     {msgFiles.length > 0 && <div className={cx(fresh && 'anim-rise')}><SentFiles files={msgFiles} align="start" /></div>}
     {surface && <div className={cx(fresh && 'anim-rise')}><SurfaceView surface={surface} /></div>}
+    {credentialRequest && <div className={cx(fresh && 'anim-rise')}><CredentialRequestCard request={credentialRequest} /></div>}
     {m.meta.card?.type === 'mac_permission' && <div className={cx(fresh && 'anim-rise')}><ChatCard card={m.meta.card} /></div>}
     {m.meta.open && <OpenChip open={m.meta.open} />}
     {m.meta.error && <div className="flex items-center gap-1 text-xs text-danger"><AlertTriangle size={12} />{m.meta.error}</div>}

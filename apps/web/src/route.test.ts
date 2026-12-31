@@ -30,7 +30,13 @@ describe('web hash router (parseRoute)', () => {
     for (const tab of SETTINGS_TABS) {
       expect(parseRoute(`#/settings/${tab}`)).toEqual({ page: 'settings', tab })
     }
+    expect(parseRoute('#/settings/credentials')).toEqual({ page: 'settings', tab: 'credentials' })
     expect(parseRoute('#/settings/plugins/my%20plugin')).toEqual({ page: 'settings', tab: 'plugins', item: 'my plugin' })
     expect(parseRoute('#/settings/nonexistent')).toEqual({ page: 'settings', tab: 'persona' })
+  })
+
+  it('places credentials in the connect settings group', () => {
+    expect(SETTINGS_TABS).toContain('credentials')
+    expect(SETTINGS_TABS.indexOf('credentials')).toBe(SETTINGS_TABS.indexOf('mcp') + 1)
   })
 })

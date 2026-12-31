@@ -219,6 +219,15 @@ export class PluginManager {
     return this.settingsOf(id)
   }
 
+  /** Server-side metadata for a credential input target: only an installed plugin manifest's secret setting. */
+  credentialField(id: string, key: string): { pluginName: string; fieldLabel: string } | undefined {
+    const manifest = this.scan().find(m => m.id === id)
+    if (!manifest) return undefined
+    const field = manifest.settings?.find(f => f.key === key)
+    if (!field || field.type !== 'secret') return undefined
+    return { pluginName: manifest.name || manifest.id, fieldLabel: field.label }
+  }
+
   /** The plugin's window, when it declares one. */
   windowOf(id: string): PluginWindow | undefined { return this.manifestOf(id).window }
 

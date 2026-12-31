@@ -110,7 +110,7 @@ describe('kv and migrations', () => {
     store = openStore(':memory:')
     kvSet(store, 'a', { x: 1 })
     expect(kvGet(store, 'a')).toEqual({ x: 1 })
-    expect(store.sqlite.pragma("user_version", { simple: true })).toBe(19)
+    expect(store.sqlite.pragma("user_version", { simple: true })).toBe(20)
   })
 
   it('upgrades a v14 database compatibly: preserves active entries, marks legacy pending as unknown, and tolerates legacy inserts', () => {
@@ -130,7 +130,7 @@ describe('kv and migrations', () => {
 
       // First open migrates 14 -> 15 and backfills legacy pending rows to pending_reason = 'unknown'
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       const act = store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_act_old')).get()!
       const pnd = store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_pnd_old')).get()!
       expect(act).toMatchObject({ status: 'active', pendingReason: null, evidence: [] })
@@ -157,7 +157,7 @@ describe('kv and migrations', () => {
       store.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       expect(store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_pnd_old')).get()!.pendingReason).toBe('unknown')
       expect(store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_obs_new')).get()).toMatchObject({
         pendingReason: 'observing',
@@ -200,7 +200,7 @@ describe('kv and migrations', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       expect(store.db.select().from(schema.followups).where(eq(schema.followups.id, 'fup_terminal')).get()).toMatchObject({
         status: 'cancelled', resentAnchorMessageId: null, resentAnchorSentAt: null,
       })
@@ -233,7 +233,7 @@ describe('kv and migrations', () => {
 
       // Reopen is idempotent.
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       expect(store.db.select().from(schema.followups).all().map(f => f.id).sort()).toEqual(['fup_active', 'fup_new', 'fup_terminal'])
     } finally {
       store?.close()
@@ -259,7 +259,7 @@ describe('kv and migrations', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       expect(store.db.select().from(schema.tickets).where(eq(schema.tickets.id, 'tkt_old')).get()).toMatchObject({ title: '旧任务' })
       expect(store.db.select().from(schema.followups).all()).toEqual([])
 
@@ -292,7 +292,7 @@ describe('kv and migrations', () => {
 
       // Reopen is idempotent and keeps the data.
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       expect(store.db.select().from(schema.followups).all().map(f => f.id).sort()).toEqual(['fup_1', 'fup_2'])
     } finally {
       store?.close()
@@ -313,7 +313,7 @@ describe('kv and migrations', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       // Legacy feed row keeps working with new nullable/defaulted metadata columns.
       const oldFeed = store.db.select().from(schema.feed).where(eq(schema.feed.id, 'fed_old')).get()!
       expect(oldFeed).toMatchObject({ title: '旧动态', matterKey: null, source: '', scope: '', qualify: true, eventSeq: 0 })
@@ -337,7 +337,7 @@ describe('kv and migrations', () => {
       store.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       expect(store.db.select().from(schema.matters).all().map(m => m.id)).toEqual(['mat_1'])
       expect(store.db.select().from(schema.backgroundPauses).all().map(p => p.id).sort()).toEqual(['psc_1', 'psc_2'])
     } finally {
@@ -436,13 +436,53 @@ describe('persistent effects queue', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
       const cols = (store.sqlite.prepare('PRAGMA table_info(followups)').all() as { name: string }[]).map(c => c.name)
       expect(cols).toEqual(expect.arrayContaining(['recommended_due_at', 'recommended_reason']))
       store.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(19)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+    } finally {
+      store?.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('upgrades a v19 database to v20: adds credentials and credential_requests (default policy ask, idempotent reopen)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nuonuo-mig20-'))
+    const file = join(dir, 'state.db')
+    try {
+      const legacy = new Database(file)
+      for (let i = 0; i < 19; i++) {
+        legacy.exec(MIGRATIONS[i]!)
+        legacy.pragma(`user_version = ${i + 1}`)
+      }
+      legacy.close()
+
+      store = openStore(file)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      const credCols = (store.sqlite.prepare('PRAGMA table_info(credentials)').all() as { name: string }[]).map(c => c.name)
+      expect(credCols).toEqual(expect.arrayContaining(['id', 'name', 'service', 'kind', 'account', 'hosts', 'auth_config', 'policy', 'secret_ref', 'secret_hint', 'last_used_at', 'created_at', 'updated_at']))
+      const reqCols = (store.sqlite.prepare('PRAGMA table_info(credential_requests)').all() as { name: string }[]).map(c => c.name)
+      expect(reqCols).toEqual(expect.arrayContaining(['id', 'conversation_id', 'ticket_id', 'session_id', 'title', 'reason', 'target', 'account_preset', 'status', 'grant_scope', 'credential_id', 'resolved_summary', 'decided_by', 'created_at', 'resolved_at']))
+      const indexes = (store.sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('credentials','credential_requests')").all() as { name: string }[]).map(i => i.name)
+      expect(indexes).toEqual(expect.arrayContaining(['credentials_service', 'credentials_updated', 'credential_requests_ticket', 'credential_requests_conv']))
+
+      const cnv = 'cnv_mig20'
+      store.sqlite.prepare('INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)').run(cnv, 't', 1, 1)
+      store.sqlite.prepare(`INSERT INTO credentials (id, name, service, kind, hosts, auth_config, secret_ref, created_at, updated_at) VALUES ('crd_1','API','svc','api_key','["api.example.com"]','{}','credential:crd_1:secret',1,1)`).run()
+      const row = store.sqlite.prepare("SELECT policy, secret_hint, account, last_used_at FROM credentials WHERE id = 'crd_1'").get() as { policy: string; secret_hint: string; account: string | null; last_used_at: number | null }
+      expect(row).toEqual({ policy: 'ask', secret_hint: '••••••', account: null, last_used_at: null })
+      store.sqlite.prepare(`INSERT INTO credential_requests (id, conversation_id, title, reason, target, created_at) VALUES ('crq_1', ?, '标题', '原因', '{"type":"vault"}', 1)`).run(cnv)
+      const req = store.sqlite.prepare("SELECT status, grant_scope, credential_id, resolved_at FROM credential_requests WHERE id = 'crq_1'").get() as { status: string; grant_scope: string | null; credential_id: string | null; resolved_at: number | null }
+      expect(req).toEqual({ status: 'pending', grant_scope: null, credential_id: null, resolved_at: null })
+      store.close()
+
+      store = openStore(file)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.db.select().from(schema.credentials).all().map(c => c.id)).toEqual(['crd_1'])
+      expect(store.db.select().from(schema.credentialRequests).all().map(r => r.id)).toEqual(['crq_1'])
     } finally {
       store?.close()
       rmSync(dir, { recursive: true, force: true })

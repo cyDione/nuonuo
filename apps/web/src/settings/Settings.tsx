@@ -18,6 +18,7 @@ const Routines = lazy(() => import('./Routines').then(m => ({ default: m.Routine
 const Sources = lazy(() => import('./Sources').then(m => ({ default: m.Sources })))
 const Plugins = lazy(() => import('./Plugins').then(m => ({ default: m.Plugins })))
 const Mcp = lazy(() => import('./Mcp').then(m => ({ default: m.Mcp })))
+const Credentials = lazy(() => import('./Credentials').then(m => ({ default: m.Credentials })))
 const Execution = lazy(() => import('./Execution').then(m => ({ default: m.Execution })))
 const Providers = lazy(() => import('./Providers').then(m => ({ default: m.Providers })))
 const Roles = lazy(() => import('./Roles').then(m => ({ default: m.Roles })))
@@ -41,6 +42,7 @@ const GROUPS: Group[] = [
     { id: 'sources', label: tx('来源'), icon: <Plug size={17} />, words: tx('GitHub Gmail Telegram 飞书 Discord 企业微信 钉钉 Slack RSS 授权 唤起词 仓库 同步 主动监测 主动留意') },
     { id: 'plugins', label: tx('插件'), icon: <Puzzle size={17} />, words: tx('第三方 插件 plugins') },
     { id: 'mcp', label: tx('MCP 工具'), icon: <Server size={17} />, words: tx('MCP 工具 服务 notion filesystem') },
+    { id: 'credentials', label: tx('凭据'), icon: <KeyRound size={17} />, words: tx('凭据 账号 密码 API Key 密钥 域名 认证头 每次询问 永久允许') },
   ] },
   { key: 'security', title: tx('安全'), tabs: [
     { id: 'execution', label: tx('安全和执行'), icon: <ShieldCheck size={17} />, words: tx('审核 放行 拦截 正则 并发 超时 命令 Docker 沙箱 镜像 网络 禁止 云电脑 执行环境 本机 浏览器 Instabox 唤醒') },
@@ -156,6 +158,7 @@ export function Settings({ tab, item }: { tab: SettingsTab; item?: string }) {
           {tab === 'sources' && <Sources {...(item ? { item } : {})} />}
           {tab === 'plugins' && <Plugins />}
           {tab === 'mcp' && <Mcp {...(item ? { item } : {})} />}
+          {tab === 'credentials' && <Credentials />}
           {tab === 'execution' && <Execution />}
           {tab === 'providers' && <Providers {...(item ? { item } : {})} />}
           {tab === 'roles' && <Roles {...(item ? { item } : {})} />}

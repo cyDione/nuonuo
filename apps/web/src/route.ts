@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 
 export type Route = { page: 'chat'; id?: string; main?: boolean } | { page: 'activity' } | { page: 'library' } | { page: 'goals' } | { page: 'ideas' } | { page: 'settings'; tab: SettingsTab; item?: string } | { page: 'me' } | { page: 'quick' } | { page: 'waiting' }
-export const SETTINGS_TABS = ['persona', 'routines', 'sources', 'plugins', 'mcp', 'execution', 'providers', 'roles', 'usage',
+export const SETTINGS_TABS = ['persona', 'routines', 'sources', 'plugins', 'mcp', 'credentials', 'execution', 'providers', 'roles', 'usage',
   'general', 'notifications', 'voice', 'shortcuts', 'data', 'system'] as const
 export type SettingsTab = (typeof SETTINGS_TABS)[number]
 

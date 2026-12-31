@@ -14,6 +14,8 @@ import { isAbsolute, resolve } from 'node:path'
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm'
 import { z } from 'zod'
 import { DomainError, ROUTER_SESSION, type Engine } from './engine'
+import type { CredentialVault } from './credentials'
+import { credentialGrantTool, credentialIdFromGrantKey, credentialsFingerprint } from './credentials'
 import type { Ticket } from './model'
 import { generateStructured, StructuredCallError, toStructuredError } from './structured'
 
@@ -370,6 +372,18 @@ export function extractApprovalDetails(tool: string, input: Record<string, unkno
     object = tool.slice('source:'.length)
     action = '调用来源写操作'
     rawContent = command || JSON.stringify(input.args ?? {}, null, 2)
+  } else if (tool === 'credential_fetch') {
+    const method = String(input.method ?? 'GET').toUpperCase()
+    const url = String(input.url ?? '')
+    const name = typeof input.credentialName === 'string' && input.credentialName ? input.credentialName : String(input.credential_id ?? '凭据')
+    object = `凭据「${name}」`
+    action = `代签 ${method} 请求`
+    rawContent = `${method} ${url}`
+  } else if (tool === 'browser_fill_credential') {
+    const name = typeof input.credentialName === 'string' && input.credentialName ? input.credentialName : String(input.credential_id ?? '凭据')
+    object = `凭据「${name}」`
+    action = '在浏览器中填入登录凭据'
+    rawContent = command || `browser_fill_credential ${String(input.credential_id ?? '')}`
   } else {
     rawContent = command || JSON.stringify(input.args ?? input, null, 2)
   }
@@ -383,6 +397,12 @@ export function extractApprovalDetails(tool: string, input: Record<string, unkno
   if (content.trim()) rows.push({ label: '内容', value: content.replace(/\s+/g, ' ').slice(0, 180) })
   if (attachments.length) rows.push({ label: '附件', value: attachments.map(a => `${a.name}${a.exists ? `（${a.size} B）` : '（不存在）'}`).join('、').slice(0, 180) })
   if (amount) rows.push({ label: '金额', value: amount })
+  if (tool === 'credential_fetch' || tool === 'browser_fill_credential') {
+    const host = typeof input.host === 'string' ? input.host : ''
+    const account = typeof input.credentialAccount === 'string' ? input.credentialAccount : ''
+    if (host) rows.push({ label: '域名', value: host.slice(0, 120) })
+    if (account) rows.push({ label: '账号', value: maskSensitiveText(account).slice(0, 120) })
+  }
   return { object, action, content, attachments, amount, rows, truncated }
 }
 
@@ -498,8 +518,23 @@ export class Reviewer {
 
   revokeGrant(id: string): void {
     const at = this.now()
-    this.store.db.update(schema.grants).set({ revokedAt: at }).where(eq(schema.grants.id, id)).run()
-    this.store.db.update(schema.standingGrants).set({ revokedAt: at }).where(eq(schema.standingGrants.id, id)).run()
+    const standing = this.store.db.select().from(schema.standingGrants).where(eq(schema.standingGrants.id, id)).get()
+    let credentialId: string | undefined
+    this.store.atomic(() => {
+      this.store.db.update(schema.grants).set({ revokedAt: at }).where(eq(schema.grants.id, id)).run()
+      this.store.db.update(schema.standingGrants).set({ revokedAt: at }).where(eq(schema.standingGrants.id, id)).run()
+      credentialId = standing ? credentialIdFromGrantKey(standing.key) : undefined
+      if (credentialId) {
+        // Revoking a credential's remembered allow falls the credential back to 每次询问 and revokes any sibling grant.
+        this.store.db.update(schema.standingGrants).set({ revokedAt: at })
+          .where(and(eq(schema.standingGrants.tool, credentialGrantTool(credentialId)), isNull(schema.standingGrants.revokedAt))).run()
+        this.store.db.update(schema.credentials).set({ policy: 'ask', updatedAt: at }).where(eq(schema.credentials.id, credentialId)).run()
+      }
+    })
+    if (credentialId) {
+      this.credentials?.revokeTokensForCredential(credentialId)
+      this.bus.emit({ type: 'settings.updated', keys: ['credentials', 'grants'] })
+    }
   }
 
   private granted(ticketId: string, tool: string, key: string) {
@@ -518,25 +553,41 @@ export class Reviewer {
 
   /** Account/source identity fingerprint (set by the daemon; covers the bound Gmail account and source config). */
   accountFingerprint?: () => string
+  /** The credential vault (when wired), used to grant/revoke standing allows and bind credential-use approvals. */
+  credentials?: CredentialVault
 
   private permissionState(): string {
     return JSON.stringify({ review: this.settings(), access: this.access?.settings() ?? null })
   }
 
-  private accountState(): string {
+  private baseAccountState(): string {
     try { return this.accountFingerprint?.() ?? '' } catch { return '' }
+  }
+
+  private accountState(input?: Record<string, unknown>): string {
+    const base = this.baseAccountState()
+    // Credential approvals bind the credential metadata too: any edit/rotation/delete expires old pending asks.
+    const credentialApproval = Boolean(input) && (
+      input!.credentialUse === true || input!.credentialWrite === true
+      || typeof input!.credentialId === 'string' || typeof input!.credential_id === 'string'
+    )
+    if (this.credentials && credentialApproval) {
+      const credentials = credentialsFingerprint(this.store)
+      return `${base}\n${credentials}`
+    }
+    return base
   }
 
   private grantKeyFor(tool: string, display: string, input: Record<string, unknown> = {}): string {
     const base = grantKey(tool, display, input)
-    const acct = this.accountState()
+    const acct = this.baseAccountState()
     return acct ? `${base}:acct=${sha256(acct).slice(0, 12)}` : base
   }
 
   /** Computes the binding fingerprint for one approval input (task, permissions, account, normalized args, attachments). */
   computeBinding(ticketId: string, tool: string, input: Record<string, unknown>): ApprovalBinding {
     const permissionsHash = sha256(this.permissionState())
-    const accountHash = sha256(this.accountState())
+    const accountHash = sha256(this.accountState(input))
     const argsHash = sha256(canonicalArgs(input))
     const attachments = collectApprovalAttachments(input)
     const hash = sha256(JSON.stringify({ ticketId, tool, permissionsHash, accountHash, argsHash, attachments }))
@@ -600,7 +651,12 @@ export class Reviewer {
     const at = this.now()
     const command = String(approval.input.command)
     const isSpending = Boolean(spending(command, approval.tool === 'shell' ? 'shell' : 'tool', approval.input))
-    const effectiveScope = isSpending ? 'once' : scope
+    const credentialUse = approval.input.credentialUse === true
+    const credentialWrite = approval.input.credentialWrite === true
+    const credentialId = typeof approval.input.credentialId === 'string' ? approval.input.credentialId : ''
+    // Spending and credential external writes are always once; credential-use approvals may upgrade only the
+    // credential's own bound-hosts policy, never a wildcard external-write standing grant.
+    const effectiveScope = isSpending || credentialWrite ? 'once' : scope
     let grantId: string | undefined
     let runInline = false
     this.store.atomic(() => {
@@ -608,7 +664,13 @@ export class Reviewer {
         .set({ status: approve ? 'approved' : 'denied', decidedBy: 'owner', decidedAt: at, note: note ?? null })
         .where(and(eq(schema.approvals.id, id), eq(schema.approvals.status, 'pending'))).run()
       if (updated.changes === 0) throw new Error('这个审批已经处理过了')
-      if (approve && effectiveScope !== 'once' && canGrant(approval)) {
+      if (approve && credentialUse && scope === 'always' && !isSpending && canGrant(approval) && credentialId && this.credentials) {
+        grantId = this.credentials.grantAlways(credentialId)
+        // Our own policy upgrade changes the credential fingerprint; re-stamp this approval's binding so
+        // executeApproved verifies the post-grant state while any later edit/rotation still expires it.
+        const restamped = this.stampInput(ticket.id, approval.tool, approval.input)
+        this.store.db.update(schema.approvals).set({ input: restamped }).where(eq(schema.approvals.id, id)).run()
+      } else if (approve && effectiveScope !== 'once' && canGrant(approval) && !credentialUse && !credentialWrite) {
         const key = this.grantKeyFor(approval.tool, command, approval.input)
         const label = grantLabel(approval.tool, command, approval.input)
         if (effectiveScope === 'always') {
@@ -928,6 +990,22 @@ export class Reviewer {
   }
 
   /**
+   * A credential-use confirmation: every credential defaults to `ask`, so using it asks the owner explicitly with
+   * 「仅本次」/「永久允许」 (never bypassing deny rules or spending's forced single confirmation).
+   */
+  askCredential(ticket: Ticket, sessionId: string, tool: string, display: string, input: Record<string, unknown>, reason: string): GateDecision {
+    const settings = this.settings()
+    const denied = settings.deny.find(p => { try { return new RegExp(p).test(display) } catch { return false } })
+    if (denied) {
+      this.audit({ ticketId: ticket.id, actor: 'rule', action: 'review', tool, input: display, risk: 'external', decision: 'block', reason: `命中禁止规则 /${denied}/` })
+      return { action: 'block', by: 'rule', reason: `命中禁止规则 /${denied}/` }
+    }
+    const spend = spending(display, 'tool', input)
+    if (spend) return this.escalateAction(ticket, sessionId, tool, display, input, 'external', `${spend}：花钱的事每次都问你`)
+    return this.escalateAction(ticket, sessionId, tool, display, input, 'external', reason)
+  }
+
+  /**
    * Reviews a call to an external tool (an MCP server marked for review). Such calls are treated as external actions:
    * the same lists, level, mode and reviewer model apply as for shell commands.
    */
@@ -1034,9 +1112,10 @@ function failure(error: unknown): string {
 /** The ticket id of a standing grant (「以后这类直接做」): it applies to every task. */
 export const STANDING = '*'
 
-/** Whether an approval may be allowed beyond this once: never destructive actions, never spending. */
+/** Whether an approval may be allowed beyond this once: never destructive actions, never spending, never credential external writes. */
 export function canGrant(approval: { risk: string; tool: string; input: Record<string, unknown> }): boolean {
   if (approval.risk === 'destructive') return false
+  if (approval.input.credentialWrite === true) return false
   const display = String(approval.input.command ?? '')
   return !spending(display, approval.tool === 'shell' ? 'shell' : 'tool', approval.input)
 }
@@ -1148,6 +1227,11 @@ export function grantKey(tool: string, display: string, input: Record<string, un
     const cal = String((input.event as { calendar?: unknown } | undefined)?.calendar ?? '')
     return `calendar:${backend}${cal ? `:${cal}` : ''}`
   }
+  if (tool === 'credential_fetch' || tool === 'browser_fill_credential') {
+    const id = String(input.credentialId ?? input.credential_id ?? '')
+    const host = String(input.host ?? '')
+    return `credential:${id}:hosts=${host}`
+  }
   const base = tool === 'mcp' ? `${String(input.server ?? '')}.${String(input.tool ?? '')}` : tool
   const targets = structuredGrantTargets(input)
   return targets ? `${base}:${targets}` : base
@@ -1158,6 +1242,7 @@ export function grantLabel(tool: string, display: string, input: Record<string, 
   if (tool === 'computer') return `在云电脑上${classifyShell(display).reasons.join('、') || '运行命令'}`
   if (tool === 'localapp') return typeof input.label === 'string' ? input.label : `改${String(input.app ?? '本地应用')}`
   if (tool === 'mcp') return `调用 ${String(input.server ?? '')} 的 ${String(input.tool ?? '')}`
+  if (tool === 'credential_fetch' || tool === 'browser_fill_credential') return typeof input.credentialName === 'string' ? `使用凭据「${input.credentialName}」` : '使用凭据'
   if (typeof input.label === 'string') return input.label
   return tool
 }

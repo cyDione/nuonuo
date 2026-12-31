@@ -39,6 +39,20 @@ describe('Memory runtime', () => {
     expect(prompt).not.toContain('强制推送')
   })
 
+  it('rejects broader credential formats in memory (Notion, GitLab, Google, Bearer/Basic tokens)', () => {
+    const { memory } = setup()
+    for (const text of [
+      'notion key ntn_abcdefghijklmnopqrstuvwx123456',
+      'gitlab token glpat-abcdefghijklmnop1234',
+      'google key AIzaSyA1234567890abcdefghijklmnopqrst',
+      'header Authorization: Bearer abcdefghijklmnop1234',
+      'header Authorization: Basic YWxpY2U6aHVudGVyMi1wYXNz',
+    ]) {
+      expect(() => memory.add({ kind: 'lesson', text, trust: 'system', createdBy: 'x' })).toThrow(/凭据/)
+    }
+    expect(memory.add({ kind: 'lesson', text: '用 curl 调用 Linear 的 GraphQL 接口', trust: 'system', createdBy: 'x' }).status).toBe('active')
+  })
+
   it('confirming a pending entry makes it the owner\'s and applies what it replaces', () => {
     const { memory } = setup()
     const old = memory.add({ kind: 'profile', text: '主人住在上海', trust: 'user', createdBy: 'owner' }) as { id: string }

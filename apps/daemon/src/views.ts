@@ -1,6 +1,6 @@
 /** Shapes the domain for the web UI: ticket rows, a ticket's page with its worker transcript, and what waits for the owner. */
 import type { AgentRuntime } from '@nuonuo/agent-runtime'
-import { canGrant, cleanSpokenBubbles, sourceOfThread, STAGE_LABEL, type Engine, type Ticket, type TicketFollowupSummary } from '@nuonuo/core'
+import { canGrant, cleanSpokenBubbles, sourceOfThread, STAGE_LABEL, type CredentialRequestView, type Engine, type Ticket, type TicketFollowupSummary } from '@nuonuo/core'
 import { schema, type Store } from '@nuonuo/db'
 import { desc, eq } from 'drizzle-orm'
 import {
@@ -26,6 +26,7 @@ export function ticketView(
   approvals: { id: string; tool: string; input: Record<string, unknown>; reason: string; risk: string; createdAt: number }[] = [],
   agents?: AgentRuntime,
   followup?: TicketFollowupSummary,
+  credentialRequests: CredentialRequestView[] = [],
 ) {
   const stage = engine.stage(t)
   const rtAgents = agents ?? (engine as unknown as { runtime?: AgentRuntime }).runtime
@@ -59,7 +60,8 @@ export function ticketView(
   }
   const runningJobs = rtAgents && (!t.ended || isSessionRunning) ? rtAgents.jobs.running(t.sessionId).length : 0
   return {
-    approvals: approvals.map(a => ({ id: a.id, command: String(a.input.command ?? ''), reason: a.reason, risk: a.risk, createdAt: a.createdAt, card: (a.input.card as object | undefined) ?? null, standing: canGrant(a), ...(a.input._details ? { details: a.input._details as object } : {}) })),
+    approvals: approvals.map(a => ({ id: a.id, command: String(a.input.command ?? ''), reason: a.reason, risk: a.risk, createdAt: a.createdAt, card: (a.input.card as object | undefined) ?? null, standing: canGrant(a), credentialUse: Boolean(a.input.credentialUse || a.input.credentialWrite), ...(a.input._details ? { details: a.input._details as object } : {}) })),
+    ...(credentialRequests.length ? { credentialRequests } : {}),
     id: t.id,
     kind: 'ticket' as 'ticket' | 'action',
     title: t.title,

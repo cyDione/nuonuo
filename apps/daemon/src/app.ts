@@ -17,15 +17,17 @@ import { Conversations, type Message } from './conversations'
 import { EventHub, type SseOutgoingFrame } from './events'
 import { buildTicketTimeline, extractRouterActionRuns } from './activity-runs'
 import { dispositionText, reportsOf, ticketView, transcript } from './views'
-import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, pendingGroupOf, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice, followupSummary, followupStats, resolveZonedTime, canGrant, type Followup } from '@nuonuo/core'
+import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, pendingGroupOf, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice, followupSummary, followupStats, resolveZonedTime, canGrant, credentialRequestView, scrubSecrets, type CredentialRequestRow, type CredentialRequestView, type Followup } from '@nuonuo/core'
 import { kvGet, kvSet, newId, schema } from '@nuonuo/db'
-import { findBrowser } from '@nuonuo/agent-runtime'
+import { findBrowser, type McpServerConfig } from '@nuonuo/agent-runtime'
+import { desc, eq, and } from 'drizzle-orm'
 import { BRIDGE_JS, ComputerError, fireRoutine, WINDOW_HEADERS, type BrowserInfo } from '@nuonuo/sources'
 import { MOOD_PLUGIN_ID, moodView, pinDiary, removeDiary, resetMood, setMindConfig, setMoodEnabled, setMoodTone, setMoodValues } from '@nuonuo/plugins'
 import { runDoctor } from './doctor'
 import { MAX_UPLOAD, Uploads } from './uploads'
 import { search } from './search'
 import { clearChats, deleteConversationUploads, exportAll, PrivacySchema, privacySettings, savePrivacySettings, sideChats } from './data'
+import { activateMcpSecret, publicMcpServers, saveMcpServers } from './mcp-secrets'
 import { DEFAULT_NOTIFY, NotifySettingsSchema, notifySettings, saveNotifySettings } from './notices'
 import type { Runtime } from './runtime'
 import {
@@ -158,7 +160,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     }
   }
 
-  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'attention', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1'] as const
+  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'attention', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1', 'credentials.v1'] as const
 
   api.get('/hello', c => {
     const p = persona(rt.store)
@@ -313,6 +315,17 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
 
   const resolveConversationId = (raw: string) => raw === 'main' ? rt.engine.mainConversation() : raw
   const isAdminOf = (c: Context<AuthEnv>) => hasScope(c.get('principal').scopes, 'admin')
+  /** Credential input card view: admin devices may submit a pending card; everyone else gets a read-only redacted view. */
+  const credentialRequestViewFor = (view: CredentialRequestView, isAdmin: boolean): CredentialRequestView & { canSubmit: boolean } => {
+    if (isAdmin) return { ...view, canSubmit: view.status === 'pending' }
+    return { ...view, accountPreset: null, decidedBy: null, canSubmit: false }
+  }
+  const credentialRequestFor = (row: CredentialRequestRow, isAdmin: boolean) => credentialRequestViewFor(credentialRequestView(row), isAdmin)
+  const credentialRequestsForTicket = (ticketId: string, isAdmin: boolean) =>
+    rt.store.db.select().from(schema.credentialRequests)
+      .where(eq(schema.credentialRequests.ticketId, ticketId))
+      .orderBy(desc(schema.credentialRequests.createdAt)).all()
+      .map(row => credentialRequestFor(row, isAdmin))
   const requireVisibleConversation = (c: Context<AuthEnv>, id: string) => {
     const conv = conversations.get(id)
     if (!conv || (!isAdminOf(c) && conv.source === 'watchdog')) throw new HttpError(404, 'missing', 'no such conversation')
@@ -353,7 +366,12 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   ) => {
     const canChat = canReadConversation(c)
     const hideFollowupDetail = t.mandate.purpose === 'followup' && !canChat
-    return ticketView(rt.engine, hideFollowupDetail ? { ...t, latestReport: null, attention: null } : t, approvals, rt.agents, followupSummaryFor(t.id, canChat))
+    return ticketView(
+      rt.engine,
+      hideFollowupDetail ? { ...t, latestReport: null, attention: null } : t,
+      approvals, rt.agents, followupSummaryFor(t.id, canChat),
+      credentialRequestsForTicket(t.id, isAdminOf(c)),
+    )
   }
   const followupResponse = (c: Context<AuthEnv>, f: Followup) => {
     const includeThreadUrl = canReadConversation(c)
@@ -385,7 +403,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     dueLocal: z.string().min(1).max(32).optional(),
     timezone: z.string().min(1).max(80).optional(),
   }).strict()
-  const enrichMessage = (m: Message, ticketCache?: Map<string, ReturnType<typeof rt.engine.ticket> | undefined>) => {
+  const enrichMessage = (m: Message, ticketCache?: Map<string, ReturnType<typeof rt.engine.ticket> | undefined>, isAdmin = false) => {
     const meta = (m.meta ?? {}) as {
       attachments?: { id: string; name: string; mime?: string; size: number }[]
       device?: SendingDevice
@@ -393,9 +411,12 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       result?: { files?: { id: string; name: string; mime?: string; size: number }[] }
       surface?: NuonuoSurface
       card?: { type?: string }
+      credentialRequestId?: string
     }
     const surface: NuonuoSurface | undefined = meta.surface ?? (meta.card && meta.card.type !== 'mac_permission' ? legacyCardToSurface(meta.card, m.id) : undefined)
     const nextMeta = surface && !meta.surface ? { ...meta, surface, card: undefined } : m.meta
+    const credentialRow = typeof meta.credentialRequestId === 'string' ? rt.vault.request(meta.credentialRequestId) : undefined
+    const credentialRequest = credentialRow ? credentialRequestFor(credentialRow, isAdmin) : null
     const t = m.ticketId ? taskOf(m.ticketId, ticketCache) : undefined
     const task = m.ticketId ? { id: m.ticketId, title: t?.title ?? '', state: (!t || t.ended ? 'done' : t.attention ? 'waiting' : 'working') as 'working' | 'waiting' | 'done' } : null
     const seenAttachIds = new Set<string>()
@@ -415,6 +436,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       meta: nextMeta,
       text: m.content,
       surface: surface ?? null,
+      credentialRequest,
       attachments: mergedAttachments,
       taskId: m.ticketId ?? null,
       task,
@@ -432,7 +454,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       const cnv = rt.engine.conversationOfThread(t.threadId) ?? null
       conversationId = cnv && (isAdmin || conversations.get(cnv)?.source !== 'watchdog') ? cnv : null
     } catch { /* gone */ }
-    const input = a.input as { command?: string; summary?: string; card?: unknown; standing?: boolean; _details?: unknown; _binding?: unknown }
+    const input = a.input as { command?: string; summary?: string; card?: unknown; standing?: boolean; _details?: unknown; _binding?: unknown; credentialUse?: unknown; credentialWrite?: unknown }
     const card = (a as { card?: unknown }).card ?? input.card
     // AC-11b: the real facts come deterministically from review.ts, never from the model's card text.
     const details = input._details ?? null
@@ -448,6 +470,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       action: String(input.summary ?? input.command ?? a.tool).slice(0, 500),
       ...(details ? { details } : {}),
       ...(card !== undefined ? { card } : {}),
+      credentialUse: Boolean(input.credentialUse || input.credentialWrite),
       standing: canGrant(a),
     }
   }
@@ -492,6 +515,14 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       router: { state: rt.agents.isRunning(ROUTER_SESSION) ? 'running' : 'idle' },
       activeTickets,
       pendingApprovals: canReadApprovals ? rt.reviewer.pending().map(a => approvalView(a, isAdmin)) : [],
+      pendingCredentialRequests: rt.store.db.select().from(schema.credentialRequests)
+        .where(eq(schema.credentialRequests.status, 'pending'))
+        .orderBy(desc(schema.credentialRequests.createdAt)).all()
+        .filter(row => {
+          const conv = conversations.get(row.conversationId)
+          return Boolean(conv) && (isAdmin || conv?.source !== 'watchdog')
+        })
+        .map(row => credentialRequestFor(row, isAdmin)),
     })
   })
 
@@ -597,7 +628,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       list = conversations.messages(conversation.id)
     }
     const ticketCache = new Map<string, ReturnType<typeof rt.engine.ticket> | undefined>()
-    return c.json({ conversationId: conversation.id, conversation, messages: list.map(m => enrichMessage(m, ticketCache)) })
+    return c.json({ conversationId: conversation.id, conversation, messages: list.map(m => enrichMessage(m, ticketCache, isAdminOf(c))) })
   })
   /** The owner's message becomes a trigger; the router or the task's worker picks it up and answers over /v1/events. */
   api.post('/conversations/:id/messages', async c => {
@@ -622,7 +653,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     const earlier = idemKey ? sentByClientId.get(idemKey) : undefined
     if (earlier) {
       const m = conversations.message(earlier)
-      if (m) return c.json({ message: enrichMessage(m), duplicate: true }, 200)
+      if (m) return c.json({ message: enrichMessage(m, undefined, isAdminOf(c)), duplicate: true }, 200)
     }
     if (!rt.hub.resolve('router')) throw new ModelError('no_model', '主 Agent 还没有配置模型：请到 设置 → 分层模型 选择')
     const files = guard(() => uploads.take(parsed.attachments ?? []))
@@ -643,7 +674,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       if (sentByClientId.size > 1_000) sentByClientId.delete(sentByClientId.keys().next().value!)
     }
     const created = conversations.message(result.messageId)!
-    return c.json({ message: enrichMessage(created), deliveredTo: result.deliveredTo }, 201)
+    return c.json({ message: enrichMessage(created, undefined, isAdminOf(c)), deliveredTo: result.deliveredTo }, 201)
   })
   // Generative UI Surfaces (A2UI v1.0 JSON wire-compatible, one-shot action submission)
   api.get('/surfaces/catalog', c => c.json(describeSurfaceCatalog()))
@@ -739,7 +770,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     rt.engine.recallMessage(old.id, { edited: true })
     const result = rt.engine.receiveMessage(old.conversationId, content, sendingDevice ? { device: sendingDevice } : undefined)
     const created = conversations.message(result.messageId)!
-    return c.json({ message: enrichMessage(created) }, 201)
+    return c.json({ message: enrichMessage(created, undefined, isAdminOf(c)) }, 201)
   })
   api.post('/messages/:id/regenerate', c => {
     const msg = requireVisibleMessage(c, c.req.param('id'))
@@ -749,7 +780,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   })
   api.get('/messages/:id', c => {
     const message = requireVisibleMessage(c, c.req.param('id'))
-    return c.json({ message: enrichMessage(message) })
+    return c.json({ message: enrichMessage(message, undefined, isAdminOf(c)) })
   })
 
   // Tasks
@@ -1091,6 +1122,164 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.get('/grants', c => c.json({ grants: rt.reviewer.grants() }))
   api.delete('/grants/:id', c => { rt.reviewer.revokeGrant(c.req.param('id')); rt.bus.emit({ type: 'activity.updated' }); return c.body(null, 204) })
   api.get('/audit', c => c.json({ entries: rt.reviewer.auditLog(Math.min(Number(c.req.query('limit')) || 200, 1000)) }))
+
+  // Credential vault (设置 → 连接 → 凭据) and secure credential input cards. Every route here is admin-only (v1-rbac).
+  const CredentialAuthConfigBody = z.object({ scheme: z.enum(['bearer', 'header', 'basic']), headerName: z.string().max(64).optional() })
+  const CredentialCreateBody = z.object({
+    name: z.string(), service: z.string(), kind: z.enum(['api_key', 'login']),
+    account: z.string().nullish(), hosts: z.array(z.string()),
+    authConfig: CredentialAuthConfigBody.optional(), policy: z.enum(['ask', 'always']).optional(),
+    secret: z.string(),
+  })
+  const CredentialUpdateBody = z.object({
+    name: z.string().optional(), service: z.string().optional(), account: z.string().nullish(),
+    hosts: z.array(z.string()).optional(), authConfig: CredentialAuthConfigBody.optional(),
+    policy: z.enum(['ask', 'always']).optional(), secret: z.string().optional(),
+  })
+  api.get('/credentials', c => {
+    const servers = kvGet<McpServerConfig[]>(rt.store, 'settings:mcp') ?? []
+    return c.json({
+      credentials: rt.vault.views(),
+      connections: {
+        providersCount: rt.hub.listProviders().length,
+        authorizedSources: rt.sources.list().filter(s => s.authorized).map(s => {
+          const account = (s.facts as Record<string, unknown> | undefined)?.account
+          return { id: s.id, title: s.title, ...(typeof account === 'string' && account ? { account } : {}) }
+        }),
+        mcpCount: servers.length,
+      },
+    })
+  })
+  api.post('/credentials', async c => {
+    const input = await body(c, CredentialCreateBody)
+    const credential = guard(() => rt.vault.create({
+      name: input.name, service: input.service, kind: input.kind, account: input.account ?? null, hosts: input.hosts,
+      ...(input.authConfig ? { authConfig: input.authConfig } : {}),
+      ...(input.policy ? { policy: input.policy } : {}),
+      secret: input.secret,
+    }))
+    rt.reviewer.audit({
+      actor: 'owner', action: 'credential', tool: 'credentials', input: `新增凭据「${credential.name}」`,
+      risk: 'external', decision: 'allow', reason: `类型 ${credential.kind}，绑定域名 ${credential.hosts.join('、')}`,
+    })
+    rt.bus.emit({ type: 'activity.updated' })
+    if (credential.policy === 'always') rt.bus.emit({ type: 'settings.updated', keys: ['grants'] })
+    return c.json({ credential }, 201)
+  })
+  api.patch('/credentials/:id', async c => {
+    const id = c.req.param('id')
+    const input = await body(c, CredentialUpdateBody)
+    const credential = guard(() => rt.vault.update(id, {
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.service !== undefined ? { service: input.service } : {}),
+      ...(input.account !== undefined ? { account: input.account } : {}),
+      ...(input.hosts !== undefined ? { hosts: input.hosts } : {}),
+      ...(input.authConfig !== undefined ? { authConfig: input.authConfig } : {}),
+      ...(input.policy !== undefined ? { policy: input.policy } : {}),
+      ...(input.secret !== undefined ? { secret: input.secret } : {}),
+    }))
+    rt.reviewer.audit({
+      actor: 'owner', action: 'credential', tool: 'credentials', input: `更新凭据「${credential.name}」`,
+      risk: 'external', decision: 'allow', reason: `策略 ${credential.policy === 'always' ? '永久允许' : '每次询问'}，绑定域名 ${credential.hosts.join('、')}`,
+    })
+    rt.bus.emit({ type: 'activity.updated' })
+    rt.bus.emit({ type: 'settings.updated', keys: ['grants'] })
+    return c.json({ credential })
+  })
+  api.delete('/credentials/:id', c => {
+    const id = c.req.param('id')
+    const affectedTickets = new Set<string>()
+    for (const row of rt.store.db.select().from(schema.credentialRequests).where(eq(schema.credentialRequests.status, 'pending')).all()) {
+      const target = row.target as Record<string, unknown>
+      if ((row.credentialId === id || (target.type === 'vault' && target.credentialId === id)) && row.ticketId) affectedTickets.add(row.ticketId)
+    }
+    guard(() => rt.vault.delete(id))
+    for (const ticketId of affectedTickets) rt.bus.emit({ type: 'ticket.updated', ticketId })
+    // Pending credential-use approvals for a deleted credential can never run; expire them now.
+    const at = Date.now()
+    for (const approval of rt.store.db.select().from(schema.approvals).where(eq(schema.approvals.status, 'pending')).all()) {
+      const input = approval.input as { credentialId?: unknown; credential_id?: unknown }
+      if (input.credentialId !== id && input.credential_id !== id) continue
+      const updated = rt.store.db.update(schema.approvals)
+        .set({ status: 'expired', decidedBy: 'system', decidedAt: at, note: '凭据已删除' })
+        .where(and(eq(schema.approvals.id, approval.id), eq(schema.approvals.status, 'pending'))).run()
+      if (updated.changes > 0) rt.bus.emit({ type: 'approval.updated', approvalId: approval.id, ticketId: approval.ticketId })
+    }
+    rt.reviewer.audit({ actor: 'owner', action: 'credential', tool: 'credentials', input: `删除凭据 ${id}`, risk: 'external', decision: 'allow', reason: '主人删除了已保存的凭据' })
+    rt.bus.emit({ type: 'activity.updated' })
+    rt.bus.emit({ type: 'settings.updated', keys: ['grants'] })
+    return c.body(null, 204)
+  })
+  api.post('/credential-requests/:id/submit', async c => {
+    const id = c.req.param('id')
+    const input = await body(c, z.object({
+      account: z.string().nullish(), secret: z.string(), grant: z.enum(['once', 'always']).optional(),
+    }))
+    const principal = c.get('principal')
+    const result = guard(() => rt.vault.submitRequest(id, {
+      ...(typeof input.account === 'string' ? { account: input.account } : {}),
+      secret: input.secret,
+      ...(input.grant ? { grant: input.grant } : {}),
+      decidedBy: principal.device?.name || 'owner',
+    }))
+    const target = result.request.target
+    rt.reviewer.audit({
+      ticketId: result.request.ticketId ?? null, actor: 'owner', action: 'credential', tool: 'credential-requests',
+      input: `提交凭据请求 ${id}`, risk: 'external', decision: 'allow',
+      reason: `目标 ${target.type}${target.type === 'vault' ? `「${target.name}」` : ''}，授权 ${result.request.grantScope === 'always' ? '永久允许' : '仅本次'}`,
+    })
+    if (target.type === 'mcp') {
+      activateMcpSecret(rt.store, target.serverName, target.slot, target.key)
+      try { await rt.mcp.sync() } catch { /* connection status is reported in settings */ }
+    }
+    if (target.type === 'source' && rt.sources.has(target.sourceId)) {
+      // Re-save with the masked placeholder so the running source restarts and reads the new SecretStore value.
+      try {
+        const current = rt.sources.settings(target.sourceId)
+        if (current.enabled) {
+          await rt.sources.save(target.sourceId, {
+            enabled: true,
+            config: { ...(current.config as Record<string, unknown>), [target.fieldKey]: '••••••' },
+          })
+          rt.bus.emit({ type: 'settings.updated', keys: ['sources'] })
+        }
+      } catch (error) {
+        const message = scrubSecrets(error instanceof Error ? error.message : String(error), [input.secret])
+        console.error(`[credential] source hot-reload failed for ${target.sourceId}: ${message}`)
+      }
+    }
+    if (target.type === 'plugin') {
+      // Re-save the plugin's settings with the masked placeholder: sandbox updateSettings + onChange pick up the secret.
+      try {
+        const current = rt.plugins.settingsOf(target.pluginId)
+        await rt.plugins.saveSettings(target.pluginId, { ...current.values, [target.fieldKey]: '••••••' })
+        rt.bus.emit({ type: 'settings.updated', keys: ['plugins'] })
+      } catch (error) {
+        const message = scrubSecrets(error instanceof Error ? error.message : String(error), [input.secret])
+        console.error(`[credential] plugin hot-reload failed for ${target.pluginId}: ${message}`)
+      }
+    }
+    if (target.type === 'vault') rt.bus.emit({ type: 'settings.updated', keys: ['grants'] })
+    return c.json({
+      request: credentialRequestViewFor(result.request, true),
+      ...(result.credential ? { credential: result.credential } : {}),
+    })
+  })
+  api.post('/credential-requests/:id/cancel', async c => {
+    const id = c.req.param('id')
+    const input = await body(c, z.object({ reason: z.string().max(500).optional() }).optional().default({}))
+    const principal = c.get('principal')
+    const request = guard(() => rt.vault.cancelRequest(id, {
+      ...(input.reason ? { reason: input.reason } : {}),
+      decidedBy: principal.device?.name || 'owner',
+    }))
+    rt.reviewer.audit({
+      ticketId: request.ticketId ?? null, actor: 'owner', action: 'credential', tool: 'credential-requests',
+      input: `取消凭据请求 ${id}`, risk: 'external', decision: 'block',
+      reason: input.reason ? `主人取消：${input.reason.slice(0, 120)}` : '主人取消了凭据请求',
+    })
+    return c.json({ request: credentialRequestViewFor(request, true) })
+  })
 
   // Goals (目标): set in conversation; the owner pins, finishes, drops or deletes them here.
   api.get('/goals', c => c.json({ goals: rt.goals.list(['active', 'done']), week: rt.goals.week() }))
@@ -1443,14 +1632,18 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     url: z.string().url().optional(), headers: z.record(z.string(), z.string().max(2000)).optional(),
     roles: z.array(z.enum(['worker', 'router'])).min(1), review: z.boolean(),
   }).strict()).max(30)
-  api.get('/settings/mcp', c => c.json({ servers: kvGet(rt.store, 'settings:mcp') ?? [], status: rt.mcp.status() }))
+  api.get('/settings/mcp', c => c.json({ servers: publicMcpServers(kvGet<McpServerConfig[]>(rt.store, 'settings:mcp') ?? []), status: rt.mcp.status() }))
   api.put('/settings/mcp', async c => {
     const servers = await body(c, McpBody)
     if (new Set(servers.map(s => s.name)).size !== servers.length) throw new HttpError(400, 'invalid', '名称不能重复')
-    kvSet(rt.store, 'settings:mcp', servers)
+    const saved = guard(() => saveMcpServers(rt.store, rt.secrets, servers))
     const status = await rt.mcp.sync()
     rt.bus.emit({ type: 'settings.updated', keys: ['mcp'] })
-    return c.json({ servers, status })
+    rt.reviewer.audit({
+      actor: 'owner', action: 'settings', tool: 'mcp', input: `保存 MCP 服务：${saved.map(s => s.name).join('、') || '（无）'}`,
+      risk: 'external', decision: 'allow', reason: '敏感环境变量与请求头只存加密存储，设置与响应只返回掩码',
+    })
+    return c.json({ servers: saved, status })
   })
 
   // Execution settings

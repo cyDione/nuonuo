@@ -1,5 +1,5 @@
 /** The router and worker agent definitions: tool sets (enforced by code, not prompt) and how their inbox items read. */
-import { fsTools, recallTool, type FsAccess, shellTools, today, webTools, workerEnv, type AgentDefinition, type AgentRuntime, type BrowserManager, type InboxItem, type McpManager, type TurnContext } from '@nuonuo/agent-runtime'
+import { assertCredentialPageUrl, fsTools, recallTool, type FsAccess, shellTools, today, webTools, workerEnv, type AgentDefinition, type AgentRuntime, type BrowserManager, type InboxItem, type McpManager, type TurnContext } from '@nuonuo/agent-runtime'
 import { schema, type Store } from '@nuonuo/db'
 import { tool, type ToolSet } from 'ai'
 import { and, asc, desc, eq, inArray } from 'drizzle-orm'
@@ -15,7 +15,8 @@ import type { Instructions } from './instructions'
 import { proactiveSettings, saveProactiveSettings } from './proactive'
 import type { Memory, MemoryTrust } from './memory'
 import { sandboxApplies, sandboxCommand, type SandboxMount } from './sandbox'
-import type { Reviewer } from './review'
+import { spending, type GateDecision, type Reviewer } from './review'
+import { credentialTargetSchema, executeCredentialFetch, scrubSecrets, validateCredentialUrl, isWriteMethod, type CredentialRow, type CredentialVault } from './credentials'
 import { shouldBypassVoice, VoiceRenderer } from './voice'
 import { SurfaceBriefSchema, synthesizeSurface, validateSurface, type NuonuoSurface } from './surface'
 
@@ -43,13 +44,13 @@ const isProactive = (t: Ticket) => (t.mandate as Mandate).strength === 'proactiv
 /** Router tools that change the owner's long-lived state: only a direct owner turn may call them. */
 const OWNER_ONLY_ROUTER_TOOLS = new Set([
   'update_instructions', 'update_proactive', 'set_goal', 'update_goal', 'log_goal', 'propose_skill',
-  'schedule_routine', 'update_routine', 'mood_sync',
+  'schedule_routine', 'update_routine', 'mood_sync', 'request_credential',
 ])
 
 /** Places in the app a 带你去 chip can open (hash routes of the web app). */
 export const OpenLink = z.object({
   route: z.string().regex(/^(library|goals|ideas|activity|me|waiting|pane\/(activity|who|permissions)|settings\/[a-z]+(\/[\w-]+)?|c\/cnv_\w+)$/)
-    .describe('library (成果), goals, ideas, activity (动态), pane/activity, pane/who (性格·灵魂·记忆), pane/permissions (folders, apps, rules), settings/<persona|routines|sources|plugins|mcp|execution|providers|roles|usage|general|notifications|voice|shortcuts|data|system>, c/<conversation id>'),
+    .describe('library (成果), goals, ideas, activity (动态), pane/activity, pane/who (性格·灵魂·记忆), pane/permissions (folders, apps, rules), settings/<persona|routines|sources|plugins|mcp|credentials|execution|providers|roles|usage|general|notifications|voice|shortcuts|data|system>, c/<conversation id>'),
   label: z.string().min(1).max(16).describe('e.g. 打开权限, 去看日程'),
 })
 
@@ -366,6 +367,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     onTurnEnd: (_session, info) => {
       engine.clearActiveRouterConversations()
       turnPluginSurfaces.clear()
+      turnCredentialRequests.delete(engine)
       if (!info.cancelled) { failures = 0; unanswered = [] }
       const remind = answerable && !spoke && !reminded && !info.cancelled && info.lastText.trim().length > 0
       spoke = false
@@ -392,13 +394,21 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           card: ChatCard.optional().describe('ONLY when a task hit "macOS 还没允许访问": a system card that opens macOS Privacy Settings at that app'),
           surface_brief: SurfaceBriefSchema.optional().describe('Optional generative UI card under the message (for a day\'s schedule, a reminder, a place, a structured comparison, or an interactive choice/form; never for spending or shell approvals)'),
           surface_id: z.string().optional().describe('Optional surfaceId returned by a plugin tool in this turn'),
+          credential_request_id: z.string().optional().describe('Optional crq_* id returned by request_credential in this turn; binds the secure credential input card under this message'),
         }),
-        execute: async ({ conversation_id, bubbles, text, ticket_id, files, reply_to, detailed, open, card, surface_brief, surface_id }, { toolCallId }) => {
+        execute: async ({ conversation_id, bubbles, text, ticket_id, files, reply_to, detailed, open, card, surface_brief, surface_id, credential_request_id }, { toolCallId }) => {
           const cleanedBubbles = bubbles?.length ? cleanSpokenBubbles(bubbles) : undefined
           const bodyText = cleanedBubbles?.length ? cleanedBubbles.join('\n') : (text ?? '').trim()
           if (!bodyText && !files?.length) return { ok: false, error: 'Provide non-empty bubbles, text, or files' }
           const conversationId = conversation_id ?? (ticket_id ? engine.conversationOfTicket(ticket_id) : undefined)
           if (!conversationId) return { ok: false, error: 'conversation_id is required without ticket_id' }
+          const requestedCredentialId = credential_request_id ?? turnCredentialRequests.get(engine)
+          let credentialRequestId: string | undefined
+          if (requestedCredentialId) {
+            const row = store.db.select().from(schema.credentialRequests).where(eq(schema.credentialRequests.id, requestedCredentialId)).get()
+            if (!row || row.conversationId !== conversationId) return { ok: false, error: 'No credential request with this id in this conversation.' }
+            credentialRequestId = row.id
+          }
           if (!ticket_id && !files?.length) {
             const undelivered = engine.undeliveredTickets(conversationId)
             if (undelivered.length >= 2) {
@@ -449,7 +459,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
                     callId: toolCallId,
                     ...(ticket_id ? { ticketId: ticket_id } : {}),
                     ...(reply_to ? { replyTo: reply_to } : {}),
-                    ...(open || card ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}) } } : {}),
+                    ...(open || card || credentialRequestId ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(credentialRequestId ? { credentialRequestId } : {}) } } : {}),
                   })
                 },
               } : {}),
@@ -474,7 +484,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
               surface = await synthesizeSurface(runtime.hub, 'router', surface_brief, { ref: conversationId })
             }
             messageId = engine.reply({ conversationId, text: finalText, ...(finalBubbles ? { bubbles: finalBubbles } : {}), ...(files?.length ? { files } : {}), callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}), ...(reply_to ? { replyTo: reply_to } : {}),
-              ...(open || card || surface ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(surface ? { surface } : {}) } } : {}) })
+              ...(open || card || surface || credentialRequestId ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(surface ? { surface } : {}), ...(credentialRequestId ? { credentialRequestId } : {}) } } : {}) })
           }
           const savedRow = store.db.select().from(schema.messages).where(eq(schema.messages.id, messageId)).get()
           const sentAttachments = ((savedRow?.meta as { attachments?: { id: string; name: string }[] } | undefined)?.attachments ?? []).map(a => ({ id: a.id, name: a.name }))
@@ -584,6 +594,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     onTurnError: (_s, error) => {
       engine.clearActiveRouterConversations()
       turnPluginSurfaces.clear()
+      turnCredentialRequests.delete(engine)
       const message = error instanceof Error ? error.message : String(error)
       console.error('[router] turn failed:', message)
       failures++
@@ -1038,6 +1049,8 @@ export function accessExtension(access: LocalAccess, uploadsDir: string): AgentE
 /** What the router is answering right now; set per batch in code, read by the memory and settings tools. */
 export type RouterContext = { trust: MemoryTrust; source: string; scope: string | undefined }
 const routerContexts = new WeakMap<Engine, RouterContext>()
+/** The credential input card created in the router's current turn; the next reply binds it as meta.credentialRequestId. */
+const turnCredentialRequests = new WeakMap<Engine, string>()
 /** Kept per engine, so two assistants in one process (tests, a future multi-profile daemon) never share trust. */
 export function routerContextOf(engine: Engine): RouterContext {
   let ctx = routerContexts.get(engine)
@@ -1053,6 +1066,272 @@ export function isOwnerDirectTurn(engine: Engine): boolean {
 /** Overrides the Router's trust state for the given engine (used by tests and batch setup). */
 export function setRouterTrust(engine: Engine, trust: MemoryTrust): void {
   routerContextOf(engine).trust = trust
+}
+
+/**
+ * Credential vault tools: `request_credential` (router, owner direct turns only; worker, explicit owner tasks only),
+ * `credential_list` (zero-secret metadata), `credential_fetch` (host-signed HTTP with exact host pinning) and
+ * `browser_fill_credential` (host-side DOM fill). Every use defaults to ask; `always` only waives the credential-use
+ * ask inside the exact bound hosts and never bypasses external write reviews or spending confirmations.
+ */
+export function credentialsExtension(vault: CredentialVault, engine: Engine, runtime: AgentRuntime, opts: { browser?: BrowserManager; reviewer?: Reviewer } = {}): AgentExtensions {
+  const { browser, reviewer } = opts
+
+  const blockedFor = (ticket: Ticket): string | undefined => {
+    if ((ticket.mandate as Mandate).strength === 'proactive') return '静默任务不能使用凭据工具'
+    if (engine.externalOrigin(ticket)) return '外部来源触发的任务不能使用凭据工具'
+    return undefined
+  }
+  const restrictedFor = (ticket: Ticket, sessionId: string) =>
+    engine.execution().sandbox.network === 'none' || engine.tainted(sessionId)
+  const denyReason = (display: string): string | undefined => {
+    const patterns = reviewer?.settings().deny ?? []
+    const matched = patterns.find(p => { try { return new RegExp(p).test(display) } catch { return false } })
+    return matched ? `命中禁止规则 /${matched}/` : undefined
+  }
+  const pendingNote = (decision: { approvalId: string; reason: string }) =>
+    `[需要主人批准（${decision.approvalId}）：${decision.reason}。批准后会自动调用，结果作为新消息送达。]`
+  const settle = async (decision: GateDecision, run: () => Promise<string>): Promise<string> => {
+    if (decision.action === 'block') throw new Error(decision.reason)
+    if (decision.action === 'escalate') return pendingNote(decision)
+    return run()
+  }
+  const credentialApprovalInput = (base: Record<string, unknown>, display: string, credential: CredentialRow, host: string, action: string, extra: Record<string, unknown> = {}) => ({
+    ...base, command: display, credentialUse: true, credentialId: credential.id, credentialName: credential.name,
+    ...(credential.account ? { credentialAccount: credential.account } : {}), host, action: display, credentialAction: action, ...extra,
+  })
+  const fetchFor = async (ticket: Ticket, sessionId: string, credential: CredentialRow, input: { url: string; method?: string; headers?: Record<string, string>; body?: string; content_type?: string }): Promise<string> => {
+    const restricted = restrictedFor(ticket, sessionId)
+    const target = validateCredentialUrl(credential, input.url, restricted)
+    const method = (input.method ?? 'GET').toUpperCase()
+    const secret = vault.secretOf(credential.id)
+    const scrubList = [secret, credential.account ? Buffer.from(`${credential.account}:${secret}`, 'utf8').toString('base64') : '']
+    vault.markUsed(credential.id)
+    try {
+      const text = await executeCredentialFetch(credential, secret, {
+        url: target.href, method, headers: input.headers, body: input.body, contentType: input.content_type,
+      }, { restricted })
+      return runtime.blobs.spill('credential-fetch', scrubSecrets(text, scrubList))
+    } catch (error) {
+      throw new Error(scrubSecrets(error instanceof Error ? error.message : String(error), scrubList))
+    }
+  }
+  const fillFor = async (ticket: Ticket, sessionId: string, credential: CredentialRow, input: { username_ref?: string; password_ref: string; submit_ref?: string }): Promise<string> => {
+    if (!browser) throw new Error('本机浏览器不可用')
+    const restricted = restrictedFor(ticket, sessionId)
+    let secret = ''
+    try {
+      if (browser.handoffs.has(ticket.id)) throw new Error('主人正在操作这个页面，等交还后再继续')
+      const state = await browser.state(ticket.id)
+      if (!state) throw new Error('先打开需要填写登录信息的页面')
+      const pageUrl = assertCredentialPageUrl(state.url, credential.hosts, restricted)
+      secret = vault.secretOf(credential.id)
+      await browser.fillCredential(ticket.id, {
+        allowedHosts: credential.hosts, account: credential.account, usernameRef: input.username_ref,
+        passwordRef: input.password_ref, secret, restricted,
+        ...(input.submit_ref ? { submitRef: input.submit_ref } : {}), name: credential.name,
+      })
+      vault.markUsed(credential.id)
+      return `已向 ${pageUrl.hostname} 填入凭据「${credential.name}」`
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new Error(secret ? scrubSecrets(message, [secret]) : message)
+    }
+  }
+
+  if (reviewer) {
+    reviewer.registerExecutor('credential_fetch', async (input, ctx) => {
+      const ticket = engine.ticket(ctx.ticketId)
+      const credential = vault.get(String(input.credential_id ?? ''))
+      if (!credential) throw new Error('没有这个凭据')
+      if (!vault.isAlwaysAllowed(credential.id)) vault.consumeOnce(ctx.ticketId, credential.id, credential.hosts, credential.account)
+      return fetchFor(ticket, ctx.sessionId, credential, {
+        url: String(input.url ?? ''), ...(typeof input.method === 'string' ? { method: input.method } : {}),
+        ...(input.headers && typeof input.headers === 'object' ? { headers: input.headers as Record<string, string> } : {}),
+        ...(typeof input.body === 'string' ? { body: input.body } : {}),
+        ...(typeof input.content_type === 'string' ? { content_type: input.content_type } : {}),
+      })
+    })
+    reviewer.registerExecutor('browser_fill_credential', async (input, ctx) => {
+      const ticket = engine.ticket(ctx.ticketId)
+      const credential = vault.get(String(input.credential_id ?? ''))
+      if (!credential) throw new Error('没有这个凭据')
+      if (!vault.isAlwaysAllowed(credential.id)) vault.consumeOnce(ctx.ticketId, credential.id, credential.hosts, credential.account)
+      return fillFor(ticket, ctx.sessionId, credential, {
+        password_ref: String(input.password_ref ?? ''),
+        ...(typeof input.username_ref === 'string' ? { username_ref: input.username_ref } : {}),
+        ...(typeof input.submit_ref === 'string' ? { submit_ref: input.submit_ref } : {}),
+      })
+    })
+  }
+
+  const requestSchema = z.object({
+    title: z.string().min(1).max(80).describe('Card title in the owner\'s language'),
+    reason: z.string().min(1).max(300).describe('Why this credential is needed, in the owner\'s language'),
+    target: credentialTargetSchema.describe('Deterministic target: vault credential (kind/name/service/hosts), or source/plugin/mcp secret field'),
+    account_preset: z.string().max(120).optional().describe('Optional account/username to prefill (never a password)'),
+  })
+
+  return {
+    routerPrompt: () => `## Credentials
+When the owner asks you to save an account, password or API key, or a task needs one, call request_credential (never ask them to type a password or API key in chat). The client shows a secure card; only admin devices can fill it. You still cannot use the secret yourself.`,
+    workerPrompt: ticket => (engine.isFollowupTask(ticket) ? undefined : `## Credentials
+Never print, copy or send credentials. Use credential_list to see saved credential metadata (no secrets). Use credential_fetch (host-signed HTTP with exact bound hosts) or browser_fill_credential (fill a login form on the bound host) with a credential id. Every use asks the owner first by default; permanent allow only covers credential reads/browser fills on the exact bound hosts and never bypasses external write review or spending confirmation. If a needed credential is missing or rejected (401/403), call request_credential and end your turn; the owner fills a secure card and you are woken.`),
+    routerTools: () => ({
+      request_credential: tool({
+        description: 'Create a secure credential input card for the owner to enter a password/API key/token (never ask them to type it in chat). Use only when the owner asks to save a credential or configure an account/key.',
+        inputSchema: requestSchema.extend({ conversation_id: z.string().optional().describe('Conversation that shows the card (defaults to the current conversation)') }),
+        execute: async ({ title, reason, target, account_preset, conversation_id }) => {
+          if (!isOwnerDirectTurn(engine)) return { ok: false, error: '只有主人直接对话时才能发起凭据输入请求' }
+          const ctx = routerContextOf(engine)
+          let conversationId = conversation_id
+          if (!conversationId && ctx.source.startsWith('trg_')) conversationId = engine.inboxItemConversation({ triggerId: ctx.source })
+          if (!conversationId && ctx.source.startsWith('cnv_')) conversationId = ctx.source
+          conversationId ??= engine.mainConversation()
+          try {
+            const row = vault.createRequest({ conversationId, ticketId: null, sessionId: null, title, reason, target, accountPreset: account_preset })
+            turnCredentialRequests.set(engine, row.id)
+            return { ok: true, request_id: row.id, note: '凭据输入卡片已生成，随 reply 展示给主人；不要在聊天里索要密码或密钥。' }
+          } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+          }
+        },
+      }),
+    }),
+    workerTools: (ticket, ctx) => {
+      if (engine.isFollowupTask(ticket)) return {}
+      const guard = () => { const blocked = blockedFor(ticket); if (blocked) throw new Error(blocked) }
+      const tools: ToolSet = {
+        credential_list: tool({
+          description: 'List saved credential metadata (id, name, service, kind, account, bound hosts, policy, hasSecret). Never returns secret values.',
+          inputSchema: z.object({ service: z.string().optional().describe('Filter by service id'), host: z.string().optional().describe('Filter by bound hostname') }),
+          execute: async ({ service, host }) => {
+            guard()
+            const wantService = service?.trim().toLowerCase()
+            const wantHost = host?.trim().toLowerCase()
+            const credentials = vault.views().filter(v =>
+              (!wantService || v.service === wantService) && (!wantHost || v.hosts.includes(wantHost)),
+            ).map(v => ({
+              id: v.id, name: v.name, service: v.service, kind: v.kind, account: v.account, hosts: v.hosts,
+              authConfig: v.authConfig, policy: v.policy, hasSecret: v.hasSecret,
+            }))
+            return { credentials }
+          },
+        }),
+        request_credential: tool({
+          description: 'Ask the owner to enter a missing/rejected credential in a secure client card. End your turn after calling this; you are woken when the owner submits or cancels.',
+          inputSchema: requestSchema,
+          execute: async ({ title, reason, target, account_preset }) => {
+            guard()
+            const conversationId = engine.conversationOfTicket(ticket.id)
+            try {
+              const row = vault.createRequest({ conversationId, ticketId: ticket.id, sessionId: ctx.session.id, title, reason, target, accountPreset: account_preset })
+              return { ok: true, request_id: row.id, note: '已生成凭据输入卡片，等主人在客户端填写。结束本轮，等唤醒后再继续。' }
+            } catch (error) {
+              return { ok: false, error: error instanceof Error ? error.message : String(error) }
+            }
+          },
+        }),
+        credential_fetch: tool({
+          description: 'Host-side HTTP request that attaches a saved credential (API key or Basic login) without exposing the secret. The target URL host must exactly match the credential\'s bound hosts; cross-host redirects are refused. External write methods (POST/PUT/PATCH/DELETE) still go through the review layer; spending always needs a one-time confirmation.',
+          inputSchema: z.object({
+            credential_id: z.string().regex(/^crd_/),
+            url: z.string().url(),
+            method: z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']).optional(),
+            headers: z.record(z.string(), z.string()).optional(),
+            body: z.string().optional(),
+            content_type: z.string().optional(),
+          }),
+          execute: async (input) => {
+            guard()
+            const credential = vault.get(input.credential_id)
+            if (!credential) throw new Error('没有这个凭据')
+            const method = (input.method ?? 'GET').toUpperCase()
+            const restricted = restrictedFor(ticket, ctx.session.id)
+            const target = validateCredentialUrl(credential, input.url, restricted)
+            const display = `${method} ${target.href}（凭据「${credential.name}」）`
+            const deny = denyReason(display)
+            if (deny) {
+              reviewer?.audit({ ticketId: ticket.id, actor: 'rule', action: 'review', tool: 'credential_fetch', input: display, risk: 'external', decision: 'block', reason: deny })
+              throw new Error(deny)
+            }
+            const base = { ...input, method }
+            if (isWriteMethod(method)) {
+              // External writes are reviewed first: deny rules, spending and reviewer blocks reject before any
+              // credential card or one-time token is consumed, and no standing write grant is ever created.
+              if (!reviewer) throw new Error('外部写操作需要审核，但审批没有启用')
+              const decision = await reviewer.gateTool(ticket, ctx.session.id, 'credential_fetch', display, {
+                ...base, command: display, credentialWrite: true, credentialId: credential.id, credentialName: credential.name,
+                ...(credential.account ? { credentialAccount: credential.account } : {}), host: target.hostname, action: display, credentialAction: 'credential_fetch',
+              })
+              if (decision.action === 'block') throw new Error(`审核拦截了这次调用：${decision.reason}`)
+              if (decision.action === 'escalate') return pendingNote(decision)
+              if (vault.isAlwaysAllowed(credential.id, target.hostname)) return fetchFor(ticket, ctx.session.id, credential, input)
+              if (vault.consumeOnce(ticket.id, credential.id, credential.hosts, credential.account)) return fetchFor(ticket, ctx.session.id, credential, input)
+              const askDecision = reviewer.askCredential(ticket, ctx.session.id, 'credential_fetch', display, credentialApprovalInput(base, display, credential, target.hostname, 'credential_fetch', { credentialWrite: true }), `使用凭据「${credential.name}」向 ${target.hostname} 发送写请求需要你确认`)
+              return settle(askDecision, () => fetchFor(ticket, ctx.session.id, credential, input))
+            }
+            const spend = spending(display, 'tool', { ...input, action: display })
+            if (spend) {
+              if (!reviewer) throw new Error(`${spend}：花钱的事每次都问你，但审批没有启用`)
+              const decision = reviewer.askCredential(ticket, ctx.session.id, 'credential_fetch', display, credentialApprovalInput(base, display, credential, target.hostname, 'credential_fetch'), `${spend}：花钱的事每次都问你`)
+              return settle(decision, () => fetchFor(ticket, ctx.session.id, credential, input))
+            }
+            const always = vault.isAlwaysAllowed(credential.id, target.hostname)
+            const once = !always && vault.consumeOnce(ticket.id, credential.id, credential.hosts, credential.account)
+            if (!always && !once) {
+              if (!reviewer) throw new Error('使用凭据需要主人确认，但审批没有启用')
+              const decision = reviewer.askCredential(ticket, ctx.session.id, 'credential_fetch', display, credentialApprovalInput(base, display, credential, target.hostname, 'credential_fetch'), `使用凭据「${credential.name}」访问 ${target.hostname} 需要你确认`)
+              return settle(decision, () => fetchFor(ticket, ctx.session.id, credential, input))
+            }
+            return fetchFor(ticket, ctx.session.id, credential, input)
+          },
+        }),
+        browser_fill_credential: tool({
+          description: 'Fill a saved login (username + password) directly into the current browser page\'s password field on the host. The page host must exactly match the credential\'s bound hosts; never works while the owner is operating the page (handoff). Every use asks first by default; permanent allow only covers the exact bound host.',
+          inputSchema: z.object({
+            credential_id: z.string().regex(/^crd_/),
+            username_ref: z.string().regex(/^e\d+$/).optional(),
+            password_ref: z.string().regex(/^e\d+$/),
+            submit_ref: z.string().regex(/^e\d+$/).optional(),
+          }),
+          execute: async (input) => {
+            guard()
+            const credential = vault.get(input.credential_id)
+            if (!credential) throw new Error('没有这个凭据')
+            if (credential.kind !== 'login') throw new Error('只有登录凭据可以填入浏览器登录表单')
+            if (!browser) throw new Error('本机浏览器不可用')
+            if (browser.handoffs.has(ticket.id)) throw new Error('主人正在操作这个页面，等交还后再继续')
+            const state = await browser.state(ticket.id)
+            if (!state) throw new Error('先打开需要填写登录信息的页面')
+            const pageUrl = assertCredentialPageUrl(state.url, credential.hosts, restrictedFor(ticket, ctx.session.id))
+            const display = `在 ${pageUrl.hostname} 填入凭据「${credential.name}」${credential.account ? `（账号 ${credential.account}）` : ''}`
+            const deny = denyReason(display)
+            if (deny) {
+              reviewer?.audit({ ticketId: ticket.id, actor: 'rule', action: 'review', tool: 'browser_fill_credential', input: display, risk: 'external', decision: 'block', reason: deny })
+              throw new Error(deny)
+            }
+            const base = { ...input }
+            const spend = spending(display, 'tool', { ...input, action: display })
+            if (spend) {
+              if (!reviewer) throw new Error(`${spend}：花钱的事每次都问你，但审批没有启用`)
+              const decision = reviewer.askCredential(ticket, ctx.session.id, 'browser_fill_credential', display, credentialApprovalInput(base, display, credential, pageUrl.hostname, 'browser_fill_credential'), `${spend}：花钱的事每次都问你`)
+              return settle(decision, () => fillFor(ticket, ctx.session.id, credential, input))
+            }
+            const always = vault.isAlwaysAllowed(credential.id, pageUrl.hostname)
+            const once = !always && vault.consumeOnce(ticket.id, credential.id, credential.hosts, credential.account)
+            if (!always && !once) {
+              if (!reviewer) throw new Error('使用凭据需要主人确认，但审批没有启用')
+              const decision = reviewer.askCredential(ticket, ctx.session.id, 'browser_fill_credential', display, credentialApprovalInput(base, display, credential, pageUrl.hostname, 'browser_fill_credential'), `使用凭据「${credential.name}」在 ${pageUrl.hostname} 填入登录信息需要你确认`)
+              return settle(decision, () => fillFor(ticket, ctx.session.id, credential, input))
+            }
+            return fillFor(ticket, ctx.session.id, credential, input)
+          },
+        }),
+      }
+      return tools
+    },
+  }
 }
 
 /**

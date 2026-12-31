@@ -1,4 +1,5 @@
 export * from './agents'
+export * from './credentials'
 export * from './engine'
 export * from './followup'
 export * from './model'

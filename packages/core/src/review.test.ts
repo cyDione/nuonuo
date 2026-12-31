@@ -12,7 +12,8 @@ import { LocalAccess } from './access'
 import { gatedToolsExtension, mcpExtension, registerAgents } from './agents'
 import { Engine } from './engine'
 import { ToolGate } from './gate'
-import { canGrant, classifyShell, Reviewer, spending } from './review'
+import { canGrant, classifyShell, extractApprovalDetails, Reviewer, spending } from './review'
+import { CredentialVault } from './credentials'
 import { sandboxApplies, sandboxCommand } from './sandbox'
 
 describe('classifyShell', () => {
@@ -716,5 +717,80 @@ describe('AC-11b deterministic approval facts, binding revalidation and payment 
     reviewer.decide((dGh as { approvalId: string }).approvalId, true, undefined, 'task')
     expect(await reviewer.gateShell(ticket, ticket.sessionId, 'gh pr comment 4 -R org-a/repo-a --body ok', ticket.directory)).toMatchObject({ action: 'allow' })
     expect(await reviewer.gateShell(ticket, ticket.sessionId, 'gh pr comment 4 -R org-b/repo-b --body ok', ticket.directory)).toMatchObject({ action: 'escalate' })
+  })
+})
+
+describe('credential-use approvals (仅本次 / 永久允许) and external-write guard', () => {
+  const makeTicket = (engine: Engine) => {
+    const id = newId('tkt')
+    const threadId = `webchat:${newId('cnv')}`
+    const at = Date.now()
+    store.db.insert(schema.threads).values({ id: threadId, source: 'webchat', ref: threadId, meta: {}, createdAt: at }).run()
+    store.db.insert(schema.conversations).values({ id: threadId.slice('webchat:'.length), title: 't', createdAt: at, updatedAt: at }).run()
+    store.db.insert(schema.sessions).values({ id: `ses_${id.slice(4)}`, role: 'worker', modelRole: 'worker', ticketId: id, state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    store.db.insert(schema.tickets).values({ id, name: 't', title: '凭据测试', note: null, threadId, origin: { triggerIds: [] }, mandate: { by: 'owner', strength: 'explicit', triggerIds: [], at }, directory: mkdtempSync(join(tmpdir(), 'rv-cred-')), sessionId: `ses_${id.slice(4)}`, createdAt: at, updatedAt: at }).run()
+    return engine.ticket(id)
+  }
+
+  it('extracts credential target facts without secrets and keeps credential writes/spending non-grantable', () => {
+    const details = extractApprovalDetails('credential_fetch', {
+      credential_id: 'crd_1', credentialName: 'Linear API', url: 'https://api.linear.app/graphql', method: 'POST',
+      host: 'api.linear.app', credentialAccount: 'owner@example.com',
+    }, 'POST https://api.linear.app/graphql（凭据「Linear API」）')
+    expect(details.action).toBe('代签 POST 请求')
+    expect(details.rows).toEqual(expect.arrayContaining([
+      { label: '域名', value: 'api.linear.app' },
+      { label: '账号', value: 'owner@example.com' },
+    ]))
+    expect(canGrant({ risk: 'external', tool: 'credential_fetch', input: { command: 'POST https://api.linear.app', credentialWrite: true } })).toBe(false)
+    expect(canGrant({ risk: 'external', tool: 'credential_fetch', input: { command: 'POST https://api.linear.app/pay', credentialUse: true, action: 'pay', amount: 10 } })).toBe(false)
+    expect(canGrant({ risk: 'external', tool: 'credential_fetch', input: { command: 'GET https://api.linear.app/me', credentialUse: true } })).toBe(true)
+  })
+
+  it('upgrades only the credential policy on 永久允许, re-stamps binding so execution survives, and revoking resets to ask', async () => {
+    const { engine, reviewer } = setup(() => ({ text: '{}' }))
+    const vault = new CredentialVault(store, new MemorySecrets())
+    reviewer.credentials = vault
+    const ticket = makeTicket(engine)
+    const credential = vault.create({ name: 'Linear API', service: 'linear', kind: 'api_key', hosts: ['api.linear.app'], secret: 'sk-abcdefghijklmnop' })
+    const display = 'GET https://api.linear.app/me（凭据「Linear API」）'
+    const decision = reviewer.askCredential(ticket, ticket.sessionId, 'credential_fetch', display, {
+      credentialUse: true, credentialId: credential.id, credentialName: credential.name, host: 'api.linear.app', command: display, action: 'credential_fetch',
+    }, '使用凭据需要确认')
+    expect(decision.action).toBe('escalate')
+    const approvalId = (decision as { approvalId: string }).approvalId
+    reviewer.decide(approvalId, true, undefined, 'always')
+
+    expect(vault.get(credential.id)!.policy).toBe('always')
+    expect(vault.isAlwaysAllowed(credential.id, 'api.linear.app')).toBe(true)
+    const grants = store.db.select().from(schema.standingGrants).all()
+    expect(grants.filter(g => g.tool === 'credential_fetch')).toEqual([])
+    const credentialGrant = grants.find(g => g.tool === `credential:${credential.id}` && g.revokedAt === null)!
+    expect(credentialGrant.key).toBe(`credential:${credential.id}:hosts=api.linear.app:acct=e3b0c44298fc`)
+
+    // The approval remains executable (binding was re-stamped after our own policy change).
+    await reviewer.executeApproved(approvalId)
+    expect(reviewer.get(approvalId)!.status).toBe('executed')
+
+    reviewer.revokeGrant(credentialGrant.id)
+    expect(vault.get(credential.id)!.policy).toBe('ask')
+    expect(vault.isAlwaysAllowed(credential.id)).toBe(false)
+  })
+
+  it('forces spending approvals to once even when the owner requests 永久允许', () => {
+    const { engine, reviewer } = setup(() => ({ text: '{}' }))
+    const vault = new CredentialVault(store, new MemorySecrets())
+    reviewer.credentials = vault
+    const ticket = makeTicket(engine)
+    const credential = vault.create({ name: 'Shop API', service: 'shop', kind: 'api_key', hosts: ['shop.example.com'], secret: 'sk-abcdefghijklmnop' })
+    const display = 'POST https://shop.example.com/pay'
+    const decision = reviewer.askCredential(ticket, ticket.sessionId, 'credential_fetch', display, {
+      credentialUse: true, credentialId: credential.id, credentialName: credential.name, host: 'shop.example.com', command: display, action: 'pay', amount: 10,
+    }, '付款')
+    const approvalId = (decision as { approvalId: string }).approvalId
+    expect(canGrant(reviewer.get(approvalId)!)).toBe(false)
+    reviewer.decide(approvalId, true, undefined, 'always')
+    expect(vault.get(credential.id)!.policy).toBe('ask')
+    expect(store.db.select().from(schema.standingGrants).all().filter(g => g.tool === `credential:${credential.id}`)).toEqual([])
   })
 })

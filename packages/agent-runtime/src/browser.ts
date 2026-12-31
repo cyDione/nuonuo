@@ -43,9 +43,14 @@ export const SNAPSHOT_SCRIPT = `(() => {
     el.setAttribute('data-sa-ref', ref)
     const tag = el.tagName.toLowerCase()
     const type = el.getAttribute('type')
-    const label = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 80)
+    const isPassword = tag === 'input' && (type || '').toLowerCase() === 'password'
+    const labelSource = isPassword
+      ? (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '')
+      : (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '')
+    const label = labelSource.trim().replace(/\\s+/g, ' ').slice(0, 80)
+    const filled = isPassword && el.value ? ' [已填写]' : ''
     const extra = tag === 'a' ? ' -> ' + (el.getAttribute('href') || '').slice(0, 100) : ''
-    return '[' + ref + '] ' + tag + (type ? '[' + type + ']' : '') + ' "' + label + '"' + extra
+    return '[' + ref + '] ' + tag + (type ? '[' + type + ']' : '') + ' "' + label + '"' + filled + extra
   })
   const text = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').trim()
   return { title: document.title, url: location.href, items, text }
@@ -69,6 +74,36 @@ export function assertBrowserUrl(url: string, restricted = false): string {
   if (isMetadataHost(parsed.hostname)) throw new Error('禁止访问云元数据地址')
   if (restricted && isPrivateHost(parsed.hostname)) throw new Error('此任务不允许访问回环或内网地址')
   return parsed.href
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1'])
+
+/** Removes a secret (and its URL/JSON escaped forms) from error text before it leaves the host. */
+function redactSecret(text: string, secret: string): string {
+  let out = String(text ?? '')
+  if (!secret) return out
+  const variants = new Set<string>([secret])
+  try { variants.add(encodeURIComponent(secret)) } catch { /* ignore */ }
+  try { variants.add(JSON.stringify(secret).slice(1, -1)) } catch { /* ignore */ }
+  for (const variant of [...variants].sort((a, b) => b.length - a.length)) {
+    if (variant) out = out.split(variant).join('[REDACTED_CREDENTIAL]')
+  }
+  return out
+}
+
+/** Validates the page a credential may be filled into: exact bound host, https (loopback http only), never metadata. */
+export function assertCredentialPageUrl(url: string, allowedHosts: readonly string[], restricted = false): URL {
+  let parsed: URL
+  try { parsed = new URL(url) } catch { throw new Error('当前页面地址无效') }
+  if (isMetadataHost(parsed.hostname)) throw new Error('禁止访问云元数据地址')
+  if (restricted && isPrivateHost(parsed.hostname)) throw new Error('此任务不允许访问回环或内网地址')
+  const host = parsed.hostname.toLowerCase()
+  const allowed = new Set(allowedHosts.map(h => h.trim().toLowerCase()).filter(Boolean))
+  if (!allowed.has(host)) throw new Error(`当前页面域名 ${host} 不在凭据绑定的域名内`)
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(host))) {
+    throw new Error('凭据只能填入 https 页面（或显式绑定的本机地址）')
+  }
+  return parsed
 }
 
 export interface BrowserToolOptions {
@@ -303,6 +338,67 @@ export class BrowserManager {
     this.pages.clear()
     this.ownerPages.clear()
     if (context) await (await context).close().catch(() => {})
+  }
+
+  /**
+   * Host-side credential fill: validates the page host against the credential's bound hosts, checks the handoff epoch
+   * before and after every async step, fills the password (and optional username) directly into the DOM, and records
+   * only a redacted action label. Never returns or logs the secret.
+   */
+  async fillCredential(ticketId: string, opts: {
+    allowedHosts: readonly string[]
+    account?: string | null
+    usernameRef?: string
+    passwordRef: string
+    secret: string
+    submitRef?: string
+    name?: string
+    restricted?: boolean
+  }): Promise<{ hostname: string }> {
+    try {
+      const epoch = this.handoffEpoch(ticketId)
+      this.assertNoHandoff(ticketId, epoch)
+      const page = await this.page(ticketId)
+      this.assertNoHandoff(ticketId, epoch)
+      const restricted = opts.restricted === true
+      const validateUrl = () => assertCredentialPageUrl(page.url(), opts.allowedHosts, restricted)
+      let url = validateUrl()
+      const pw = page.locator(`[data-sa-ref="${opts.passwordRef}"]`).first()
+      const assertPasswordField = async () => {
+        const type = await pw.getAttribute('type', { timeout: 2_000 }).catch(() => null)
+        this.assertNoHandoff(ticketId, epoch)
+        if ((type || '').toLowerCase() !== 'password') throw new Error('目标输入框不是密码框')
+        if (typeof pw.isVisible === 'function' && !(await pw.isVisible().catch(() => false))) throw new Error('目标密码框不可见')
+        this.assertNoHandoff(ticketId, epoch)
+      }
+      await assertPasswordField()
+      // Re-validate after the async DOM checks: the page must not have navigated to another host.
+      url = validateUrl()
+      if (opts.account && opts.usernameRef) {
+        const user = page.locator(`[data-sa-ref="${opts.usernameRef}"]`).first()
+        this.assertNoHandoff(ticketId, epoch)
+        await user.fill(opts.account)
+        this.assertNoHandoff(ticketId, epoch)
+        url = validateUrl()
+        // The username fill must not have swapped the password field for a plain text one.
+        await assertPasswordField()
+        url = validateUrl()
+      }
+      await pw.fill(opts.secret)
+      this.assertNoHandoff(ticketId, epoch)
+      url = validateUrl()
+      if (opts.submitRef) {
+        await page.click(`[data-sa-ref="${opts.submitRef}"]`, { timeout: 10_000 })
+        await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => {})
+        this.assertNoHandoff(ticketId, epoch)
+      }
+      const hostname = url.hostname.toLowerCase()
+      await this.record(ticketId, `已向 ${hostname} 填入凭据「${opts.name ?? '凭据'}」`, epoch)
+      return { hostname }
+    } catch (error) {
+      // Playwright call logs can include fill("secret"); never let the plaintext escape through an error.
+      throw new Error(redactSecret(error instanceof Error ? error.message : String(error), opts.secret))
+    }
   }
 
   /** The worker's browser tools for one task. */

@@ -31,6 +31,16 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
 
   if (v1SubPath === '/hello' || v1SubPath === '/health' || v1SubPath === '/events') return null
 
+  // Credential vault management and credential input card submit/cancel are strictly owner-admin only.
+  if (
+    v1SubPath === '/credentials' ||
+    v1SubPath.startsWith('/credentials/') ||
+    v1SubPath === '/credential-requests' ||
+    v1SubPath.startsWith('/credential-requests/')
+  ) {
+    return 'admin'
+  }
+
   // Destructive bulk chat clear and client-prefs writes require admin.
   if (v1SubPath === '/conversations' && m === 'DELETE') return 'admin'
   if (v1SubPath === '/settings/client-prefs') return isRead ? 'chat' : 'admin'

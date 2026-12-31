@@ -5,7 +5,7 @@
  * accounts and only for that channel's own tasks; once answered anywhere, the chat's card is marked.
  */
 import type { Bus } from '@nuonuo/agent-runtime'
-import type { Engine, Reviewer } from '@nuonuo/core'
+import { sourceOfThread, type CredentialRequestRow, type Engine, type Reviewer } from '@nuonuo/core'
 import type { SourceRegistry } from '@nuonuo/sources'
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
@@ -24,6 +24,23 @@ export function approvalNeedsClient(approval: { tool: string; input: Record<stri
   if (String(approval.input.command ?? '').length > 500) return true
   // Structured tool calls (MCP / source / local app / calendar) need the client's deterministic fact rows.
   return approval.tool !== 'shell' && approval.tool !== 'computer'
+}
+
+/**
+ * Where a credential input request's external chat thread is, if it came from a chat channel (never webchat).
+ * External channels only get a client guidance line: the secret itself is entered in the secure client card.
+ */
+export function credentialRequestGuide(engine: Engine, sources: SourceRegistry, row: Pick<CredentialRequestRow, 'ticketId' | 'conversationId'>): { source: string; threadId: string } | undefined {
+  let threadId: string | undefined
+  if (row.ticketId) {
+    try { threadId = engine.ticket(row.ticketId).threadId } catch { return undefined }
+  } else {
+    try { threadId = engine.threadOf(row.conversationId) } catch { return undefined }
+  }
+  if (!threadId) return undefined
+  const source = sourceOfThread(threadId)
+  if (source === 'webchat' || !threadId.startsWith(`${source}:`) || !sources.hasChannel(source)) return undefined
+  return { source, threadId }
 }
 
 export class ChannelApprovals {

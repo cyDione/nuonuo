@@ -2,7 +2,7 @@ import { Bus } from '@nuonuo/agent-runtime'
 import type { Engine, Reviewer } from '@nuonuo/core'
 import type { OutgoingMessage, SourceRegistry } from '@nuonuo/sources'
 import { describe, expect, it } from 'vitest'
-import { ChannelApprovals } from './channel-approvals'
+import { ChannelApprovals, credentialRequestGuide } from './channel-approvals'
 
 function harness(opts: { approvalsIn?: boolean; source?: string } = {}) {
   const bus = new Bus()
@@ -71,5 +71,19 @@ describe('approvals in chat channels', () => {
     })
     expect(h.sent.at(-1)!.approval).toBeUndefined()
     expect(() => h.sources.onApprovalAnswer!('telegram', 'apv_long', true, 'Telegram @owner')).toThrow('请在糯糯客户端确认')
+  })
+})
+
+describe('credential input cards in chat channels', () => {
+  it('guides external chat threads to the secure client card and stays out of webchat', () => {
+    const engine = {
+      ticket: (id: string) => ({ tkt_tg: { id: 'tkt_tg', threadId: 'telegram:42:0' }, tkt_web: { id: 'tkt_web', threadId: 'webchat:cnv_1' } } as Record<string, { id: string; threadId: string }>)[id],
+      threadOf: (id: string) => (id === 'cnv_tg' ? 'telegram:9:0' : `webchat:${id}`),
+    } as unknown as Engine
+    const sources = { hasChannel: (source: string) => source === 'telegram' } as unknown as SourceRegistry
+    expect(credentialRequestGuide(engine, sources, { ticketId: 'tkt_tg', conversationId: 'cnv_1' })).toEqual({ source: 'telegram', threadId: 'telegram:42:0' })
+    expect(credentialRequestGuide(engine, sources, { ticketId: 'tkt_web', conversationId: 'cnv_1' })).toBeUndefined()
+    expect(credentialRequestGuide(engine, sources, { ticketId: null, conversationId: 'cnv_tg' })).toEqual({ source: 'telegram', threadId: 'telegram:9:0' })
+    expect(credentialRequestGuide(engine, sources, { ticketId: null, conversationId: 'cnv_web' })).toBeUndefined()
   })
 })

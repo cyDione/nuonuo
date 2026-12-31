@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { Blobs } from './blobs'
-import { assertBrowserUrl, BrowserManager, findBrowser } from './browser'
+import { assertBrowserUrl, assertCredentialPageUrl, BrowserManager, findBrowser, SNAPSHOT_SCRIPT } from './browser'
 
 const PAGE = `<!doctype html><html><head><title>登录测试</title></head><body>
 <h1>欢迎</h1><form onsubmit="event.preventDefault(); document.getElementById('out').textContent = '你好，' + document.getElementById('name').value">
@@ -33,6 +33,22 @@ describe('browser URL safety', () => {
     expect(() => assertBrowserUrl('http://127.0.0.1:3000', true)).toThrow(/回环或内网/)
     expect(() => assertBrowserUrl('http://localhost:3000', true)).toThrow(/回环或内网/)
     expect(assertBrowserUrl('http://127.0.0.1:3000')).toBe('http://127.0.0.1:3000/')
+  })
+  it('never exports a password input value in the snapshot, only a filled marker', () => {
+    const attrs: Record<string, string> = { type: 'password', placeholder: '密码' }
+    const el = {
+      tagName: 'INPUT', value: 'hunter2', innerText: '',
+      getAttribute: (k: string) => attrs[k] ?? null,
+      getBoundingClientRect: () => ({ width: 120, height: 24 }),
+      setAttribute: () => {},
+    }
+    const document = { querySelectorAll: () => [el], body: { innerText: '' }, title: '登录' }
+    const getComputedStyle = () => ({ visibility: 'visible', display: 'block' })
+    const location = { href: 'https://secret.example/login' }
+    const snap = new Function('document', 'getComputedStyle', 'location', `return ${SNAPSHOT_SCRIPT}`)(document, getComputedStyle, location) as { items: string[] }
+    expect(snap.items.join('\n')).not.toContain('hunter2')
+    expect(snap.items.join('\n')).toContain('[已填写]')
+    expect(snap.items.join('\n')).toContain('密码')
   })
   it('refuses browser_open before launching a browser when the task disables it', async () => {
     const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
@@ -290,6 +306,141 @@ describe('BrowserManager handoff isolation (fake page)', () => {
       browser.handoffs.delete('tkt_n3')
       ;(browser as any).pages.set('tkt_n3', fakePage())
       expect(await runTool(tools.browser_snapshot, {})).toContain('秘密页面')
+    } finally {
+      await browser.close()
+    }
+  })
+})
+
+describe('BrowserManager.fillCredential', () => {
+  const credentialPage = (opts: { url?: () => string; gate?: () => Promise<unknown>; onFill?: (sel: string, value: string) => void } = {}) => fakePage({
+    url: opts.url ?? (() => 'https://login.example.com/signin'),
+    locator: (sel: string) => ({ first: () => ({
+      getAttribute: opts.gate ?? (async () => sel.includes('e2') ? 'password' : 'text'),
+      isVisible: async () => true,
+      fill: async (value: string) => { opts.onFill?.(sel, value) },
+    }) }),
+  })
+
+  it('fills username and password on the exact bound host and records only a redacted step', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    const filled: [string, string][] = []
+    ;(browser as any).pages.set('tkt_fill', credentialPage({ onFill: (sel, value) => filled.push([sel, value]) }))
+    try {
+      const res = await browser.fillCredential('tkt_fill', {
+        allowedHosts: ['login.example.com'], account: 'alice', usernameRef: 'e1', passwordRef: 'e2',
+        secret: 'hunter2-password', submitRef: 'e3', name: '测试后台',
+      })
+      expect(res.hostname).toBe('login.example.com')
+      expect(filled).toEqual([['[data-sa-ref="e1"]', 'alice'], ['[data-sa-ref="e2"]', 'hunter2-password']])
+      const steps = browser.steps('tkt_fill')
+      expect(steps.at(-1)!.action).toBe('已向 login.example.com 填入凭据「测试后台」')
+      expect(JSON.stringify(steps)).not.toContain('hunter2-password')
+      expect(await browser.snapshot('tkt_fill')).not.toContain('hunter2-password')
+    } finally {
+      await browser.close()
+    }
+  })
+
+  it('rejects host mismatch, non-loopback http, non-password targets and active handoffs', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    try {
+      ;(browser as any).pages.set('tkt_bad', credentialPage({ url: () => 'https://evil.example.com/login' }))
+      await expect(browser.fillCredential('tkt_bad', { allowedHosts: ['login.example.com'], passwordRef: 'e2', secret: 'x' })).rejects.toThrow(/不在凭据绑定的域名内/)
+      ;(browser as any).pages.set('tkt_http', credentialPage({ url: () => 'http://login.example.com/login' }))
+      await expect(browser.fillCredential('tkt_http', { allowedHosts: ['login.example.com'], passwordRef: 'e2', secret: 'x' })).rejects.toThrow(/https/)
+      ;(browser as any).pages.set('tkt_type', credentialPage({ gate: async () => 'text' }))
+      await expect(browser.fillCredential('tkt_type', { allowedHosts: ['login.example.com'], passwordRef: 'e2', secret: 'x' })).rejects.toThrow(/不是密码框/)
+      ;(browser as any).pages.set('tkt_handoff', credentialPage())
+      browser.handoffs.add('tkt_handoff')
+      await expect(browser.fillCredential('tkt_handoff', { allowedHosts: ['login.example.com'], passwordRef: 'e2', secret: 'x' })).rejects.toThrow(/主人正在操作/)
+      // Loopback http is allowed when explicitly bound.
+      ;(browser as any).pages.set('tkt_local', credentialPage({ url: () => 'http://127.0.0.1:3000/login' }))
+      await expect(browser.fillCredential('tkt_local', { allowedHosts: ['127.0.0.1'], passwordRef: 'e2', secret: 'x' })).resolves.toEqual({ hostname: '127.0.0.1' })
+    } finally {
+      await browser.close()
+    }
+  })
+
+  it('redacts a secret from Playwright call-log errors and re-checks the password field after username fill', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    try {
+      const secret = 'hunter2 "quoted" \\ pass'
+      const page = fakePage({
+        url: () => 'https://login.example.com/signin',
+        locator: (sel: string) => ({ first: () => ({
+          getAttribute: async () => sel.includes('e2') ? 'password' : 'text',
+          isVisible: async () => true,
+          fill: async (value: string) => {
+            if (sel.includes('e2')) throw new Error(`locator.fill("${value}") failed: Call Log fill("${value}")`)
+          },
+        }) }),
+      })
+      ;(browser as any).pages.set('tkt_log', page)
+      const error = await browser.fillCredential('tkt_log', { allowedHosts: ['login.example.com'], passwordRef: 'e2', secret }).catch(e => e as Error) as Error
+      expect(error.message).toContain('[REDACTED_CREDENTIAL]')
+      expect(error.message).not.toContain('hunter2')
+      expect(error.message).not.toContain(JSON.stringify(secret).slice(1, -1))
+
+      // After username fill the password box must still be type=password and visible before the secret is filled.
+      let typeCalls = 0
+      let pwFills = 0
+      ;(browser as any).pages.set('tkt_swap', fakePage({
+        url: () => 'https://login.example.com/signin',
+        locator: (sel: string) => ({ first: () => ({
+          getAttribute: async () => { if (!sel.includes('e2')) return 'text'; typeCalls++; return typeCalls === 1 ? 'password' : 'text' },
+          isVisible: async () => true,
+          fill: async () => { if (sel.includes('e2')) pwFills++ },
+        }) }),
+      }))
+      await expect(browser.fillCredential('tkt_swap', { allowedHosts: ['login.example.com'], account: 'alice', usernameRef: 'e1', passwordRef: 'e2', secret })).rejects.toThrow(/不是密码框/)
+      expect(pwFills).toBe(0)
+    } finally {
+      await browser.close()
+    }
+  })
+
+  it('blocks restricted sessions from loopback/private credential pages', async () => {
+    expect(() => assertCredentialPageUrl('http://127.0.0.1:3000/login', ['127.0.0.1'], true)).toThrow(/回环或内网/)
+    expect(() => assertCredentialPageUrl('http://localhost:3000/login', ['localhost'], true)).toThrow(/回环或内网/)
+    expect(assertCredentialPageUrl('https://login.example.com/signin', ['login.example.com'], true).hostname).toBe('login.example.com')
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    try {
+      ;(browser as any).pages.set('tkt_restricted', credentialPage({ url: () => 'http://127.0.0.1:3000/login' }))
+      await expect(browser.fillCredential('tkt_restricted', { allowedHosts: ['127.0.0.1'], passwordRef: 'e2', secret: 'x', restricted: true })).rejects.toThrow(/回环或内网/)
+    } finally {
+      await browser.close()
+    }
+  })
+
+  it('re-validates the page URL after async DOM checks and refuses a mid-flight host change or handoff', async () => {
+    const browser = new BrowserManager(mkdtempSync(join(tmpdir(), 'sa-profile-')))
+    try {
+      let url = 'https://login.example.com/signin'
+      const gate = deferred<unknown>()
+      let fills = 0
+      ;(browser as any).pages.set('tkt_redirect', credentialPage({
+        url: () => url, gate: () => gate.promise, onFill: () => { fills++ },
+      }))
+      const pending = browser.fillCredential('tkt_redirect', { allowedHosts: ['login.example.com'], passwordRef: 'e2', secret: 'hunter2' })
+      await new Promise(r => setTimeout(r, 0))
+      url = 'https://evil.example.com/signin'
+      gate.resolve('password')
+      await expect(pending).rejects.toThrow(/不在凭据绑定的域名内/)
+      expect(fills).toBe(0)
+
+      const gate2 = deferred<unknown>()
+      let fills2 = 0
+      url = 'https://login.example.com/signin'
+      ;(browser as any).pages.set('tkt_midhandoff', credentialPage({
+        url: () => url, gate: () => gate2.promise, onFill: () => { fills2++ },
+      }))
+      const pending2 = browser.fillCredential('tkt_midhandoff', { allowedHosts: ['login.example.com'], passwordRef: 'e2', secret: 'hunter2' })
+      await new Promise(r => setTimeout(r, 0))
+      browser.handoffs.add('tkt_midhandoff')
+      gate2.resolve('password')
+      await expect(pending2).rejects.toThrow(/主人正在操作/)
+      expect(fills2).toBe(0)
     } finally {
       await browser.close()
     }

@@ -347,3 +347,56 @@ describe('unified /v1 client protocol & @nuonuo/client SDK', () => {
     expect((await client.updateFollowupSettings({ halted: true })).settings).toMatchObject({ halted: true })
   })
 })
+
+describe('@nuonuo/client credentials SDK', () => {
+  it('lists/saves credentials and submits or cancels secure credential input cards with forward-compatible views', async () => {
+    const adminPair = await makePairCode({ admin: true })
+    const adminAuth = await NuonuoClient.pair(base, adminPair.code, { name: 'Owner Mac', kind: 'desktop' }, { fetch: viaApp })
+    const admin = new NuonuoClient({ baseUrl: base, accessToken: adminAuth.accessToken, refreshToken: adminAuth.refreshToken, fetch: viaApp })
+
+    const hello = await admin.hello()
+    expect(hello.features).toContain('credentials.v1')
+
+    const created = await admin.createCredential({
+      name: 'Linear API', service: 'linear', kind: 'api_key', hosts: ['api.linear.app'], secret: 'lin_api_secret_value_123456',
+    })
+    expect(created).toMatchObject({ name: 'Linear API', policy: 'ask', secretHint: '••••3456', hasSecret: true })
+    expect(JSON.stringify(created)).not.toContain('lin_api_secret_value_123456')
+    expect((await admin.listCredentials()).credentials.map(c => c.id)).toContain(created.id)
+
+    const cnv = rt.engine.mainConversation()
+    const request = rt.vault.createRequest({
+      conversationId: cnv, ticketId: null, sessionId: null, title: 'Notion API', reason: '需要访问 Notion',
+      target: { type: 'vault', kind: 'api_key', name: 'Notion API', service: 'notion', hosts: ['api.notion.com'] },
+    })
+    const submitted = await admin.submitCredentialRequest(request.id, { secret: 'ntn_secret_value_abcdef123456', grant: 'once' })
+    expect(submitted.request).toMatchObject({ status: 'submitted', grantScope: 'once', canSubmit: false })
+    expect(submitted.credential).toMatchObject({ name: 'Notion API', policy: 'ask', secretHint: '••••3456' })
+    expect(JSON.stringify(submitted)).not.toContain('ntn_secret_value_abcdef123456')
+    await expect(admin.submitCredentialRequest(request.id, { secret: 'again' })).rejects.toMatchObject({ status: 409, code: 'conflict' })
+
+    const cancelTarget = rt.vault.createRequest({
+      conversationId: cnv, ticketId: null, sessionId: null, title: 'GitHub Token', reason: '需要 GitHub 只读',
+      target: { type: 'vault', kind: 'api_key', name: 'GitHub Token', service: 'github', hosts: ['api.github.com'] },
+    })
+    const cancelled = await admin.cancelCredentialRequest(cancelTarget.id, '暂时不用')
+    expect(cancelled.request).toMatchObject({ status: 'cancelled', resolvedSummary: '已取消：暂时不用' })
+
+    // Non-admin paired device cannot manage credentials or submit cards.
+    const lightPair = await makePairCode({ scopes: ['chat', 'tasks:read'] })
+    const lightAuth = await NuonuoClient.pair(base, lightPair.code, { name: 'Light', kind: 'web' }, { fetch: viaApp })
+    const light = new NuonuoClient({ baseUrl: base, accessToken: lightAuth.accessToken, refreshToken: lightAuth.refreshToken, fetch: viaApp })
+    await expect(light.listCredentials()).rejects.toMatchObject({ status: 403, code: 'forbidden' })
+    const pending = rt.vault.createRequest({
+      conversationId: cnv, ticketId: null, sessionId: null, title: 'Stripe Key', reason: '需要 Stripe',
+      target: { type: 'vault', kind: 'api_key', name: 'Stripe Key', service: 'stripe', hosts: ['api.stripe.com'] },
+    })
+    await expect(light.submitCredentialRequest(pending.id, { secret: 'sk_test_1234567890' })).rejects.toMatchObject({ status: 403, code: 'forbidden' })
+
+    // Non-admin state snapshot carries a redacted read-only card view; admin sees canSubmit.
+    const lightState = await light.state()
+    expect(lightState.pendingCredentialRequests?.find(r => r.id === pending.id)).toMatchObject({ canSubmit: false, accountPreset: null, decidedBy: null })
+    const adminState = await admin.state()
+    expect(adminState.pendingCredentialRequests?.find(r => r.id === pending.id)).toMatchObject({ canSubmit: true })
+  })
+})

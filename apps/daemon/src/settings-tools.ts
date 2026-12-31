@@ -15,6 +15,7 @@ import {
   savePersona,
   saveProactiveSettings,
   type AgentExtensions,
+  type CredentialVault,
   type Engine,
   type Ideas,
   type Instructions,
@@ -285,6 +286,7 @@ export interface SettingsToolsDeps {
   mcp: McpManager
   notices?: Notices
   pauses?: PauseService
+  vault?: CredentialVault
   isOwnerDirectTurn?: () => boolean
 }
 
@@ -296,6 +298,7 @@ const SettingsDomainEnum = z.enum([
   'preferences',
   'notifications',
   'connections',
+  'credentials',
   'security',
 ])
 
@@ -417,6 +420,9 @@ export const UpdateMySettingsSchema = z.object({
     source_id: z.string().min(1).describe('Source id (e.g. github, telegram)'),
     proactive: z.boolean().describe('Whether to watch this source for proactive events (主动留意)'),
   }).optional(),
+
+  credentials: z.record(z.string(), z.unknown()).optional()
+    .describe('Not editable here: saved credentials are managed only by the owner in 设置 → 连接 → 凭据'),
 })
 
 export function settingsTools(deps: SettingsToolsDeps): ToolSet {
@@ -564,6 +570,24 @@ export function settingsTools(deps: SettingsToolsDeps): ToolSet {
       }
     }
 
+    if (domain === 'all' || domain === 'connections' || domain === 'credentials') {
+      // Non-secret credential metadata only: never secret, secretRef or secretHint.
+      const views = deps.vault?.views() ?? []
+      out.credentials = views.map(v => ({
+        id: v.id,
+        name: v.name,
+        service: v.service,
+        kind: v.kind,
+        account: v.account,
+        hosts: v.hosts,
+        authConfig: v.authConfig,
+        policy: v.policy,
+        hasSecret: v.hasSecret,
+        lastUsedAt: v.lastUsedAt,
+        updatedAt: v.updatedAt,
+      }))
+    }
+
     if (domain === 'all' || domain === 'security') {
       const acc = access.settings()
       const rev = reviewer.settings()
@@ -604,10 +628,10 @@ export function settingsTools(deps: SettingsToolsDeps): ToolSet {
   return {
     get_my_settings: tool({
       description:
-        'Inspect your own current settings and live state across domains: persona (name, avatar, role, language, personality, limits, standing instructions, proactive strategy, ideas cadence), mood (enabled, 4D mood state, 2D voice tone pad x/y/preset, sensitivity, diary), models (configured providers without keys, available models, per-layer model & thinking effort, today\'s token/cost usage), preferences (theme light/dark/system, accent colour, UI language, font size, reduce motion, voice input, reply read-aloud & speed), notifications (switches, sound, quiet hours), connections (sources, plugins, MCP, skills), or security (read-only folder access, review policy, Docker sandbox).',
+        'Inspect your own current settings and live state across domains: persona (name, avatar, role, language, personality, limits, standing instructions, proactive strategy, ideas cadence), mood (enabled, 4D mood state, 2D voice tone pad x/y/preset, sensitivity, diary), models (configured providers without keys, available models, per-layer model & thinking effort, today\'s token/cost usage), preferences (theme light/dark/system, accent colour, UI language, font size, reduce motion, voice input, reply read-aloud & speed), notifications (switches, sound, quiet hours), connections (sources, plugins, MCP, skills, saved credential summaries without secrets), or security (read-only folder access, review policy, Docker sandbox).',
       inputSchema: z.object({
         domain: SettingsDomainEnum.default('all').optional()
-          .describe('Domain to inspect: all, persona, mood, models, preferences, notifications, connections, or security'),
+          .describe('Domain to inspect: all, persona, mood, models, preferences, notifications, connections, credentials, or security'),
       }),
       execute: async ({ domain }) => {
         const target = domain ?? 'all'
@@ -626,6 +650,13 @@ export function settingsTools(deps: SettingsToolsDeps): ToolSet {
         }
 
         const rawInput = (input ?? {}) as Record<string, unknown>
+        if (rawInput.credentials !== undefined) {
+          return {
+            ok: false,
+            error: 'Saved credentials (passwords, API keys, tokens) cannot be read or changed by the assistant. Ask the owner to open 设置 → 连接 → 凭据.',
+            open: { route: 'settings/credentials', label: '打开凭据' },
+          }
+        }
         if (rawInput.security || rawInput.access || rawInput.review || rawInput.execution || rawInput.sandbox) {
           return {
             ok: false,

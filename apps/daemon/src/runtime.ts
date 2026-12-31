@@ -1,9 +1,10 @@
 /** Composition root: opens the data directory, the state database, the secret store and the model hub, and owns shutdown. */
-import { ChannelApprovals } from './channel-approvals'
+import { ChannelApprovals, credentialRequestGuide } from './channel-approvals'
 import { pruneChats, pruneRuntime } from './data'
 import { appSink, channelSink, Notices } from './notices'
+import { migrateMcpSecrets } from './mcp-secrets'
 import { AgentRuntime, BrowserManager, Bus, findBrowser, McpManager, workerEnv, type McpServerConfig } from '@nuonuo/agent-runtime'
-import { Skills, skillsExtension, accessExtension, LocalAccess, LocalApps, localAppsExtension, calendarExtension, gatedToolsExtension, shellGateExtension, ToolGate, browserExtension, combineExtensions, Distiller, Feed, feedExtension, Goals, goalsExtension, Ideas, ideasContext, isHeatedText, personaPrompt, Engine, Instructions, instructionsExtension, mcpExtension, Memory, memoryExtension, proactiveExtension, proactiveTool, registerAgents, Reviewer, sandboxApplies, sandboxCommand, sandboxExtension, expandHome, PauseRegistry, Screener, StructuredCallError, Watchdog, Followups, createFollowupRunner, followupExtension, FOLLOWUP_DRAFT_SYSTEM, buildFollowupDraftPrompt, type Followup, type FollowupDrafter, type FollowupFailureKind, type FollowupGmailReader, type FollowupThreadSnapshot } from '@nuonuo/core'
+import { Skills, skillsExtension, accessExtension, LocalAccess, LocalApps, localAppsExtension, calendarExtension, gatedToolsExtension, shellGateExtension, ToolGate, browserExtension, combineExtensions, CredentialVault, credentialsExtension, credentialsFingerprint, DomainError, Distiller, Feed, feedExtension, Goals, goalsExtension, Ideas, ideasContext, isHeatedText, personaPrompt, Engine, Instructions, instructionsExtension, mcpExtension, Memory, memoryExtension, proactiveExtension, proactiveTool, registerAgents, Reviewer, sandboxApplies, sandboxCommand, sandboxExtension, expandHome, PauseRegistry, Screener, StructuredCallError, Watchdog, Followups, createFollowupRunner, followupExtension, FOLLOWUP_DRAFT_SYSTEM, buildFollowupDraftPrompt, type Followup, type FollowupDrafter, type FollowupFailureKind, type FollowupGmailReader, type FollowupThreadSnapshot } from '@nuonuo/core'
 import { Effects, kvGet, kvSet, openStore, schema, type Store } from '@nuonuo/db'
 import { BUILT_IN_PLUGINS, hadHeatedTurn, MOOD_PLUGIN_ID, recordMoodStop } from '@nuonuo/plugins'
 import { computerExtension, Computers, githubKind, PluginManager, Routines, routinesKind, runApproved, SourceRegistry } from '@nuonuo/sources'
@@ -30,6 +31,8 @@ export interface Runtime {
   skills: Skills
   secrets: SecretStore
   secretsNote?: string
+  /** Encrypted credential vault (`crd_*`) and its input-request state machine (`crq_*`). */
+  vault: CredentialVault
   hub: ModelHub
   effects: Effects
   bus: Bus
@@ -109,11 +112,40 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     sources.register(routinesKind(routines))
     const plugins = new PluginManager(join(config.home, 'plugins'), sources, store)
     for (const plugin of BUILT_IN_PLUGINS) plugins.registerBuiltIn(plugin)
+    // Legacy plaintext MCP secrets move into the SecretStore before the manager reads any configuration.
+    migrateMcpSecrets(store, secrets)
     const ownMcp = () => kvGet<McpServerConfig[]>(store, 'settings:mcp') ?? []
     // Plugins' servers join the owner's; a name the owner already uses stays the owner's.
-    const mcp = new McpManager(() => { const own = ownMcp(); const names = new Set(own.map(s => s.name)); return [...own, ...plugins.mcpServers().filter(s => !names.has(s.name))] }, agents.blobs)
+    const mcp = new McpManager(
+      () => { const own = ownMcp(); const names = new Set(own.map(s => s.name)); return [...own, ...plugins.mcpServers().filter(s => !names.has(s.name))] },
+      agents.blobs, process.env, { resolveSecret: ref => secrets.get(ref) },
+    )
     plugins.onChange = () => { void mcp.sync() }
-    const engine = new Engine(store, agents, bus, { home: config.home, sources, isTicketPaused: ticketId => pauseRegistry.isTicketPaused(ticketId), screen: triggerId => effects.enqueue('proactive.screen', triggerId, { triggerId }) })
+    const vault = new CredentialVault(store, secrets, bus)
+    // Server-side target validation for source/plugin/mcp credential cards: labels come from live configuration,
+    // never from worker-supplied text, and unknown servers/fields are rejected before any SecretStore write.
+    vault.setTargetResolver(target => {
+      if (target.type === 'vault') return target
+      if (target.type === 'source') {
+        const field = sources.credentialField(target.sourceId, target.fieldKey)
+        if (!field) throw new DomainError('missing', `来源「${target.sourceId}」没有可填写的密钥字段 ${target.fieldKey}`)
+        return { ...target, sourceTitle: field.sourceTitle, fieldLabel: field.fieldLabel }
+      }
+      if (target.type === 'plugin') {
+        const field = plugins.credentialField(target.pluginId, target.fieldKey)
+        if (!field) throw new DomainError('missing', `插件「${target.pluginId}」没有可填写的密钥字段 ${target.fieldKey}`)
+        return { ...target, pluginName: field.pluginName, fieldLabel: field.fieldLabel }
+      }
+      if (!mcp.credentialField(target.serverName, target.slot, target.key)) {
+        throw new DomainError('missing', `MCP 服务「${target.serverName}」没有可填写的${target.slot === 'env' ? '环境变量' : '请求头'} ${target.key}`)
+      }
+      return target
+    })
+    const engine = new Engine(store, agents, bus, {
+      home: config.home, sources, isTicketPaused: ticketId => pauseRegistry.isTicketPaused(ticketId),
+      screen: triggerId => effects.enqueue('proactive.screen', triggerId, { triggerId }),
+      onTicketEnded: (ticketId, at) => { vault.expireForTicket(ticketId, at) },
+    })
     const screener = new Screener(store, hub, engine, { isPaused: source => pauseRegistry.isSourcePaused(source) || pauseRegistry.isProactivePaused(source) })
     effects.handle<{ triggerId: string }>('proactive.screen', async ({ triggerId }) => {
       const triggerSource = store.db.select({ source: schema.triggers.source }).from(schema.triggers).where(eq(schema.triggers.id, triggerId)).get()?.source
@@ -137,10 +169,12 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     agents.options.maxWorkers = engine.execution().maxWorkers
     const reviewer = new Reviewer(store, hub, engine, agents, bus)
     reviewer.envFor = ticket => workerEnv({ NUONUO_TICKET: ticket.id, NUONUO_DIR: ticket.directory })
+    reviewer.credentials = vault
     // AC-11b: approvals bind the bound target account/source config; switching accounts expires old approvals.
+    // Credential approvals additionally bind the credentials table digest, so any edit/rotation/delete expires them.
     reviewer.accountFingerprint = () => {
       const rows = store.sqlite.prepare("SELECT key, value FROM kv WHERE key LIKE 'source:%' ORDER BY key").all() as { key: string; value: string }[]
-      return rows.map(r => `${r.key}=${r.value}`).join('\n')
+      return [...rows.map(r => `${r.key}=${r.value}`), credentialsFingerprint(store)].filter(Boolean).join('\n')
     }
     const access = new LocalAccess(store)
     const skills = new Skills(store, Date.now, () => bus.emit({ type: 'skills.updated' }))
@@ -318,7 +352,8 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
         },
       }),
       { routerPrompt: () => personaPrompt(store) },
-      settingsExtension({ store, hub: () => agents.hub, bus, engine, access, reviewer, skills, instructions, ideas, plugins, sources, mcp, notices, pauses }),
+      settingsExtension({ store, hub: () => agents.hub, bus, engine, access, reviewer, skills, instructions, ideas, plugins, sources, mcp, notices, pauses, vault }),
+      credentialsExtension(vault, engine, agents, { reviewer, browser }),
       instructionsExtension(instructions),
       goalsExtension(goals),
       feedExtension(feed),
@@ -354,6 +389,44 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
       } catch { /* deleted */ }
     })
     new ChannelApprovals(bus, engine, reviewer, sources).register()
+    // Credential input cards: SSE refresh for the UI, a zero-secret wake for the waiting Worker, and a
+    // client-only guidance message for external chat channels (never a text box for typing a password).
+    const requestMessage = (row: { id: string; conversationId: string }) =>
+      store.sqlite.prepare(
+        "SELECT id, conversation_id AS conversationId FROM messages WHERE conversation_id = ? AND json_extract(meta, '$.credentialRequestId') = ? ORDER BY created_at DESC LIMIT 1",
+      ).get(row.conversationId, row.id) as { id: string; conversationId: string } | undefined
+    vault.onRequestCreated = row => {
+      try {
+        if (row.ticketId) bus.emit({ type: 'ticket.updated', ticketId: row.ticketId })
+        const message = requestMessage(row)
+        if (message) bus.emit({ type: 'message.updated', conversationId: message.conversationId, messageId: message.id })
+        const guide = credentialRequestGuide(engine, sources, row)
+        if (guide) {
+          sources.send({
+            messageId: `${row.id}:guide`, source: guide.source, threadId: guide.threadId,
+            text: '需要填写凭据，请在糯糯客户端安全卡片中输入，切勿在聊天软件内直接发送密码或密钥。',
+          })
+        }
+      } catch (error) { console.error('[credential] created', error) }
+    }
+    vault.onRequestResolved = row => {
+      try {
+        if (row.ticketId) bus.emit({ type: 'ticket.updated', ticketId: row.ticketId })
+        const message = requestMessage(row)
+        if (message) bus.emit({ type: 'message.updated', conversationId: message.conversationId, messageId: message.id })
+        if (row.status === 'submitted' && (row.target as { type?: string }).type === 'mcp') void mcp.sync()
+        if (!row.sessionId) return
+        let ticketEnded = false
+        if (row.ticketId) { try { ticketEnded = Boolean(engine.ticket(row.ticketId).ended) } catch { ticketEnded = true } }
+        if (ticketEnded) return
+        // Zero-secret wake: only ids and the grant scope ever reach the Worker.
+        const ready = row.status === 'submitted'
+        const text = ready
+          ? `<credential_ready request_id="${row.id}"${row.credentialId ? ` credential_id="${row.credentialId}"` : ''}${row.grantScope ? ` grant="${row.grantScope}"` : ''} />`
+          : `<credential_cancelled request_id="${row.id}" />`
+        store.atomic(() => agents.push(row.sessionId!, { type: 'note', from: 'system', text }, { human: true, wake: true }))
+      } catch (error) { console.error('[credential] resolved', error) }
+    }
     let watchdogTimer: NodeJS.Timeout | undefined
     let memoryTimer: NodeJS.Timeout | undefined
     let ideasTimer: NodeJS.Timeout | undefined
@@ -363,7 +436,7 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     const browserPath = await findBrowser()
     return {
       ...(browserPath ? { browserPath } : {}),
-      config, store, secrets, access, uploadsDir, skills, ...(note ? { secretsNote: note } : {}), hub, effects, bus, agents, engine, sources, routines, reviewer, memory, distiller, instructions, goals, feed, ideas, notices, screener, watchdog, browser, plugins, computers, mcp, followups, pauses, pauseRegistry, auth, passkeys, startedAt: Date.now(),
+      config, store, secrets, access, uploadsDir, skills, ...(note ? { secretsNote: note } : {}), vault, hub, effects, bus, agents, engine, sources, routines, reviewer, memory, distiller, instructions, goals, feed, ideas, notices, screener, watchdog, browser, plugins, computers, mcp, followups, pauses, pauseRegistry, auth, passkeys, startedAt: Date.now(),
       startAgents() {
         engine.mainConversation()
         pluginsReady = plugins.loadEnabled().finally(() => {

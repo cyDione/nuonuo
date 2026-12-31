@@ -522,4 +522,42 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE followups ADD COLUMN recommended_due_at INTEGER;
   ALTER TABLE followups ADD COLUMN recommended_reason TEXT;
   `,
+  /* 20: account & credential management (encrypted vault metadata, credential input requests; secrets stay in SecretStore) */ `
+  CREATE TABLE credentials (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    service TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    account TEXT,
+    hosts TEXT NOT NULL DEFAULT '[]',
+    auth_config TEXT NOT NULL DEFAULT '{}',
+    policy TEXT NOT NULL DEFAULT 'ask',
+    secret_ref TEXT NOT NULL,
+    secret_hint TEXT NOT NULL DEFAULT '••••••',
+    last_used_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX credentials_service ON credentials(service);
+  CREATE INDEX credentials_updated ON credentials(updated_at);
+  CREATE TABLE credential_requests (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    ticket_id TEXT REFERENCES tickets(id) ON DELETE CASCADE,
+    session_id TEXT,
+    title TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    target TEXT NOT NULL,
+    account_preset TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    grant_scope TEXT,
+    credential_id TEXT,
+    resolved_summary TEXT,
+    decided_by TEXT,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+  );
+  CREATE INDEX credential_requests_ticket ON credential_requests(ticket_id, status);
+  CREATE INDEX credential_requests_conv ON credential_requests(conversation_id, created_at);
+  `,
 ]

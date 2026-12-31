@@ -549,3 +549,50 @@ export const followups = sqliteTable('followups', {
   index('followups_thread').on(t.accountEmail, t.threadId),
   index('followups_status_due').on(t.status, t.dueAt),
 ])
+
+/**
+ * A saved account credential (API key or site login). Only non-sensitive metadata lives here; the secret itself is
+ * always in the SecretStore under `credential:<id>:secret`. New credentials default to `policy = 'ask'`.
+ */
+export const credentials = sqliteTable('credentials', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  service: text('service').notNull(),
+  kind: text('kind').notNull(),
+  account: text('account'),
+  hosts: json<string[]>('hosts').notNull().default([]),
+  authConfig: json<{ scheme: 'bearer' | 'header' | 'basic'; headerName?: string }>('auth_config').notNull().default({ scheme: 'bearer', headerName: 'Authorization' }),
+  policy: text('policy').notNull().default('ask'),
+  secretRef: text('secret_ref').notNull(),
+  secretHint: text('secret_hint').notNull().default('••••••'),
+  lastUsedAt: integer('last_used_at'),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, t => [
+  index('credentials_service').on(t.service),
+  index('credentials_updated').on(t.updatedAt),
+])
+
+/**
+ * A pending/answered request for the owner to enter a credential in the hardcoded client card. Never stores the secret.
+ */
+export const credentialRequests = sqliteTable('credential_requests', {
+  id: text('id').primaryKey(),
+  conversationId: text('conversation_id').notNull().references(() => conversations.id, { onDelete: 'cascade' }),
+  ticketId: text('ticket_id').references(() => tickets.id, { onDelete: 'cascade' }),
+  sessionId: text('session_id'),
+  title: text('title').notNull(),
+  reason: text('reason').notNull(),
+  target: json<Record<string, unknown>>('target').notNull(),
+  accountPreset: text('account_preset'),
+  status: text('status').notNull().default('pending'),
+  grantScope: text('grant_scope'),
+  credentialId: text('credential_id'),
+  resolvedSummary: text('resolved_summary'),
+  decidedBy: text('decided_by'),
+  createdAt: integer('created_at').notNull(),
+  resolvedAt: integer('resolved_at'),
+}, t => [
+  index('credential_requests_ticket').on(t.ticketId, t.status),
+  index('credential_requests_conv').on(t.conversationId, t.createdAt),
+])

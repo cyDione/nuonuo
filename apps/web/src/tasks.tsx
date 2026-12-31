@@ -4,10 +4,29 @@
  * - everything else — what was done, step by step — is one click away in the lazy-loaded TaskDrawer, never in the conversation.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Globe, Hand, MessageCircleQuestion, Repeat, RotateCcw, ShieldAlert } from 'lucide-react'
-import { lazy, Suspense, useState } from 'react'
-import { api, ApiError, type ApprovalDetails, type ApprovalItem, type FollowupResultMeta, type Stage, type Ticket, type TicketDetail, type TicketFollowupSummary } from './api'
-import { getConnection } from './connection'
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Eye, EyeOff, Globe, Hand, KeyRound, MessageCircleQuestion, Repeat, RotateCcw, ShieldAlert } from 'lucide-react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import {
+  api,
+  ApiError,
+  credentialApprovalScopes,
+  credentialRequestGrantOptions,
+  credentialTargetHosts,
+  isConflictError,
+  isCredentialRequestPending,
+  isCredentialRequestSubmittable,
+  type ApprovalDetails,
+  type ApprovalItem,
+  type CredentialGrantScope,
+  type CredentialRequestView,
+  type CredentialTarget,
+  type FollowupResultMeta,
+  type Stage,
+  type Ticket,
+  type TicketDetail,
+  type TicketFollowupSummary,
+} from './api'
+import { getConnection, useConnection } from './connection'
 import { SurfaceView } from './surface'
 import { Button } from './ui'
 import { tx } from './i18n'
@@ -45,6 +64,7 @@ export function approvalsToTickets(approvals: readonly ApprovalItem[]): Ticket[]
       approvals: list.map(a => {
         const card = a.card ?? a.input?.card ?? null
         const standing = a.standing ?? a.input?.standing
+        const credentialUse = Boolean(a.credentialUse || a.input?.credentialUse)
         return {
           id: a.id,
           command: a.command ?? a.input?.command ?? a.action ?? a.tool,
@@ -53,6 +73,7 @@ export function approvalsToTickets(approvals: readonly ApprovalItem[]): Ticket[]
           createdAt: a.createdAt,
           ...(card ? { card } : {}),
           ...(typeof standing === 'boolean' ? { standing } : {}),
+          ...(credentialUse ? { credentialUse: true } : {}),
           ...(a.status ? { status: a.status } : {}),
           ...(a.details ? { details: a.details } : {}),
         }
@@ -150,7 +171,7 @@ export function groupOwnerAsks(tickets: readonly Ticket[]): OwnerAskGroups {
   const deferred: Ticket[] = []
   for (const t of tickets) {
     if (!needsOwner(t)) continue
-    if (t.approvals.length > 0 || t.attention?.kind === 'handoff' || !t.attention) { priority.push(t); continue }
+    if (t.approvals.length > 0 || pendingCredentialRequests(t).length > 0 || t.attention?.kind === 'handoff' || !t.attention) { priority.push(t); continue }
     if (t.attentionDeferredAt) { deferred.push(t); continue }
     questions.push(t)
   }
@@ -264,17 +285,251 @@ export function computeTicketRunning(
   return Boolean(liveRunning || d?.running || t.stage === 'working' || t.stage === 'queued')
 }
 
+/** Pending credential input cards for a ticket, de-duplicated by `crq_*` and skipping ids already shown in the chat stream. */
+export function pendingCredentialRequests(
+  t: Pick<Ticket, 'credentialRequests'>,
+  hiddenIds?: ReadonlySet<string>,
+): CredentialRequestView[] {
+  const out: CredentialRequestView[] = []
+  const seen = new Set<string>()
+  for (const r of t.credentialRequests ?? []) {
+    if (!isCredentialRequestPending(r) || seen.has(r.id) || hiddenIds?.has(r.id)) continue
+    seen.add(r.id)
+    out.push(r)
+  }
+  return out
+}
+
+const credentialTargetKind = (t: CredentialTarget): string =>
+  t.type === 'vault' ? tx('凭据库') : t.type === 'source' ? tx('来源') : t.type === 'plugin' ? tx('插件') : tx('MCP 工具')
+
+const credentialTargetService = (t: CredentialTarget): string =>
+  t.type === 'vault' ? t.service : t.type === 'source' ? t.sourceTitle : t.type === 'plugin' ? t.pluginName : t.serverName
+
+const credentialTargetField = (t: CredentialTarget): string =>
+  t.type === 'vault'
+    ? (t.kind === 'login' ? tx('密码') : tx('API Key'))
+    : t.type === 'source' || t.type === 'plugin'
+      ? t.fieldLabel
+      : `${t.slot === 'env' ? tx('环境变量') : tx('请求头')} ${t.key}`
+
+const credentialTargetConnection = (t: CredentialTarget): string => {
+  if (t.type === 'source') return tx('将保存到来源「{0}」的「{1}」。', t.sourceTitle, t.fieldLabel)
+  if (t.type === 'plugin') return tx('将保存到插件「{0}」的「{1}」。', t.pluginName, t.fieldLabel)
+  if (t.type === 'mcp') return tx('将保存到 MCP 服务「{0}」的{1} {2}。', t.serverName, t.slot === 'env' ? tx('环境变量') : tx('请求头'), t.key)
+  return ''
+}
+
+const credentialStatusLabel = (status: string): string =>
+  status === 'submitted' ? tx('已保存') : status === 'cancelled' ? tx('已取消') : status === 'expired' ? tx('已过期') : tx('待填写')
+
+/**
+ * A hard-coded secure credential input card, physically separate from `SurfaceView` and chat Markdown. It submits only
+ * to `/v1/credential-requests/:id/{submit,cancel}`; the secret never enters a chat message or the model context.
+ */
+export function CredentialRequestCard({ request }: { request: CredentialRequestView }) {
+  const qc = useQueryClient()
+  const scopes = useConnection().scopes
+  const [resolved, setResolved] = useState<CredentialRequestView | null>(null)
+  const [secret, setSecret] = useState('')
+  const [showSecret, setShowSecret] = useState(false)
+  const [account, setAccount] = useState(request.accountPreset ?? '')
+  const [grant, setGrant] = useState<CredentialGrantScope>('once')
+  const [error, setError] = useState<string | null>(null)
+  const view = resolved ?? request
+
+  useEffect(() => {
+    setResolved(null)
+    setSecret('')
+    setShowSecret(false)
+    setAccount(request.accountPreset ?? '')
+    setGrant('once')
+    setError(null)
+  }, [request.id])
+  useEffect(() => {
+    if (!isCredentialRequestPending(view)) setSecret('')
+  }, [view.status])
+
+  const refreshAll = () => {
+    void qc.invalidateQueries({ queryKey: ['messages'] })
+    void qc.invalidateQueries({ queryKey: ['tickets'] })
+    void qc.invalidateQueries({ queryKey: ['approvals'] })
+    void qc.invalidateQueries({ queryKey: ['credentials'] })
+    void qc.invalidateQueries({ queryKey: ['grants'] })
+  }
+  const onError = (e: unknown) => {
+    if (isConflictError(e)) {
+      // Another device already submitted or the request expired: drop the typed secret and sync to the server state.
+      setSecret('')
+      setShowSecret(false)
+      setError(null)
+      refreshAll()
+      return
+    }
+    setError(e instanceof Error ? e.message : String(e))
+  }
+  const submit = useMutation({
+    mutationFn: (body: { account?: string; secret: string; grant: CredentialGrantScope }) =>
+      api.post<{ request: CredentialRequestView }>(`/credential-requests/${encodeURIComponent(request.id)}/submit`, body),
+    onSuccess: r => {
+      setResolved(r.request)
+      setSecret('')
+      setShowSecret(false)
+      refreshAll()
+    },
+    onError,
+  })
+  const cancel = useMutation({
+    mutationFn: () => api.post<{ request: CredentialRequestView }>(`/credential-requests/${encodeURIComponent(request.id)}/cancel`, {}),
+    onSuccess: r => {
+      setResolved(r.request)
+      setSecret('')
+      setShowSecret(false)
+      refreshAll()
+    },
+    onError,
+  })
+
+  if (!isCredentialRequestPending(view)) {
+    return <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">
+      <div className="flex items-center gap-2 text-sm font-semibold">
+        <Tile>{view.status === 'submitted' ? <CheckCircle2 size={15} /> : <KeyRound size={15} />}</Tile>
+        <span className="min-w-0 flex-1 break-words">{view.title}</span>
+        <span className="shrink-0 text-xs font-medium text-muted">{credentialStatusLabel(view.status)}</span>
+      </div>
+      <div className="mt-1.5 text-sm break-words text-muted">{view.resolvedSummary ?? view.reason}</div>
+      {view.target.type === 'vault' && view.grantScope && <div className="mt-1 text-xs text-faint">
+        {tx('授权范围：{0}', view.grantScope === 'always' ? tx('永久允许') : tx('仅本次'))}
+      </div>}
+    </div>
+  }
+
+  const target = view.target
+  const hosts = credentialTargetHosts(target)
+  const facts = <div className="mt-2 rounded-xl bg-sunken px-3 py-2.5">
+    <dl className="grid grid-cols-[5.5em_1fr] gap-x-2 gap-y-1 text-[12.5px]">
+      <dt className="text-faint">{tx('用途')}</dt><dd className="min-w-0 break-words font-medium text-fg">{view.reason}</dd>
+      <dt className="text-faint">{tx('服务')}</dt><dd className="min-w-0 break-words font-medium text-fg">{credentialTargetService(target)}</dd>
+      <dt className="text-faint">{tx('绑定域名')}</dt><dd className="min-w-0 break-words font-medium text-fg">{hosts.length ? hosts.join('、') : '—'}</dd>
+      <dt className="text-faint">{tx('目标类型')}</dt><dd className="min-w-0 break-words font-medium text-fg">{credentialTargetKind(target)}</dd>
+    </dl>
+  </div>
+
+  if (!isCredentialRequestSubmittable(view, scopes)) {
+    return <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">
+      <div className="flex items-center gap-2 text-sm font-semibold"><Tile><KeyRound size={15} /></Tile><span className="min-w-0 flex-1 break-words">{view.title}</span></div>
+      {facts}
+      <div className="mt-3 rounded-xl bg-sunken px-3 py-2.5 text-xs text-muted">{tx('请在管理员设备填写此凭据')}</div>
+    </div>
+  }
+
+  const grantOptions = credentialRequestGrantOptions(target)
+  const submitNow = () => {
+    if (!secret) { setError(tx('请填写密钥')); return }
+    setError(null)
+    submit.mutate({
+      ...(target.type === 'vault' && account.trim() ? { account: account.trim() } : {}),
+      secret,
+      grant: target.type === 'vault' ? grant : 'once',
+    })
+  }
+
+  return <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">
+    <div className="flex items-center gap-2 text-sm font-semibold">
+      <Tile><KeyRound size={15} /></Tile>
+      <span className="min-w-0 flex-1 break-words">{view.title}</span>
+      <span className="shrink-0 text-xs font-medium text-muted">{credentialTargetKind(target)}</span>
+    </div>
+    {facts}
+    {target.type !== 'vault' && <div className="mt-2 text-xs leading-5 text-muted">{credentialTargetConnection(target)}</div>}
+    {target.type === 'vault' && <div className="mt-2">
+      <label className="block text-xs text-muted">{target.kind === 'login' ? tx('账号') : tx('账号（可选）')}</label>
+      <input value={account} onChange={e => setAccount(e.target.value)} autoComplete="off"
+        placeholder={target.kind === 'login' ? 'name@example.com' : tx('可留空')} aria-label={target.kind === 'login' ? tx('账号') : tx('账号（可选）')}
+        className="mt-1 h-9 w-full rounded-xl border border-line bg-panel px-3 text-sm outline-none focus:border-faint" />
+    </div>}
+    <div className="mt-2">
+      <label className="block text-xs text-muted">{credentialTargetField(target)}</label>
+      <div className="mt-1 flex items-center gap-1.5">
+        <input type={showSecret ? 'text' : 'password'} autoComplete="off" spellCheck={false} value={secret}
+          onChange={e => setSecret(e.target.value)} aria-label={credentialTargetField(target)} placeholder={credentialTargetField(target)}
+          className="h-9 min-w-0 flex-1 rounded-xl border border-line bg-panel px-3 font-mono text-sm outline-none focus:border-faint" />
+        <Button size="sm" variant="ghost" onClick={() => setShowSecret(v => !v)} aria-label={showSecret ? tx('隐藏') : tx('显示')}>
+          {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}{showSecret ? tx('隐藏') : tx('显示')}
+        </Button>
+      </div>
+    </div>
+    {target.type === 'vault' && <div className="mt-3">
+      <div className="text-xs text-muted">{tx('授权范围')}</div>
+      <div className="mt-1.5 flex flex-wrap gap-1.5">
+        {grantOptions.map(opt => <Button key={opt} size="sm" variant={grant === opt ? 'primary' : undefined} aria-pressed={grant === opt}
+          onClick={() => setGrant(opt)}>{opt === 'always' ? tx('永久允许') : tx('仅本次')}</Button>)}
+      </div>
+      <div className="mt-1.5 text-xs leading-5 text-faint">{tx('永久允许仅限绑定域名，外部写操作与付款仍需确认。')}</div>
+    </div>}
+    {error && <div className="mt-2 text-xs text-danger">{error}</div>}
+    <div className="mt-3 flex flex-wrap items-center gap-1.5">
+      <Button size="sm" variant="primary" disabled={submit.isPending} onClick={submitNow}>{tx('保存')}</Button>
+      <Button size="sm" variant="ghost" disabled={cancel.isPending} onClick={() => cancel.mutate()}>{tx('取消')}</Button>
+    </div>
+  </div>
+}
+
+/** Credential-use confirmation: 「仅本次」 / 「永久允许」 (hidden for external writes and spending) / 「取消」. */
+function CredentialUseCard({ a, onLearned }: { a: Ticket['approvals'][number]; onLearned?: ((l: Learned) => void) | undefined }) {
+  const qc = useQueryClient()
+  const [done, setDone] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const scopes = credentialApprovalScopes(a)
+  const canAlways = scopes.includes('always')
+  const decide = useMutation({
+    mutationFn: (v: { approve: boolean; scope?: 'once' | 'always' }) =>
+      api.post<Decided>(`/approvals/${a.id}`, { approve: v.approve, ...(v.scope ? { scope: v.scope } : {}) }),
+    onSuccess: (r, v) => {
+      if (v.approve) setDone(true)
+      if (v.approve && v.scope === 'always' && r.approval.grantId) onLearned?.({ id: a.id, grantId: r.approval.grantId, title: tx('使用已保存的凭据') })
+      void qc.invalidateQueries({ queryKey: ['tickets'] })
+      void qc.invalidateQueries({ queryKey: ['approvals'] })
+      void qc.invalidateQueries({ queryKey: ['grants'] })
+      if (v.scope === 'always') void qc.invalidateQueries({ queryKey: ['credentials'] })
+    },
+    onError: e => {
+      if (isConflictError(e)) {
+        void qc.invalidateQueries({ queryKey: ['tickets'] })
+        void qc.invalidateQueries({ queryKey: ['approvals'] })
+        void qc.invalidateQueries({ queryKey: ['grants'] })
+        void qc.invalidateQueries({ queryKey: ['credentials'] })
+      }
+      setError(e instanceof Error ? e.message : String(e))
+    },
+  })
+  return <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">
+    <div className="flex items-center gap-2 text-sm font-semibold"><Tile><KeyRound size={15} /></Tile>{tx('凭据使用确认')}</div>
+    <div className="mt-2 text-sm text-pretty text-muted">{a.reason}</div>
+    <ApprovalFacts details={a.details} />
+    {!a.details && <pre className="mt-2 overflow-x-auto rounded-xl bg-sunken px-3 py-2 font-mono text-xs whitespace-pre-wrap">{a.command}</pre>}
+    {error && <div className="mt-2 text-xs text-danger">{error}</div>}
+    <div className="mt-3 flex flex-wrap gap-1.5">
+      <Button size="sm" variant="primary" disabled={decide.isPending || done} onClick={() => decide.mutate({ approve: true, scope: 'once' })}>{done ? tx('已提交') : tx('仅本次')}</Button>
+      {canAlways && !done && <Button size="sm" disabled={decide.isPending} title={tx('仅限绑定域名，外部写操作与付款仍需确认')} onClick={() => decide.mutate({ approve: true, scope: 'always' })}>{tx('永久允许')}</Button>}
+      {!done && <Button size="sm" variant="ghost" disabled={decide.isPending} onClick={() => decide.mutate({ approve: false })}>{tx('取消')}</Button>}
+    </div>
+    {canAlways && !done && <div className="mt-1.5 text-xs leading-5 text-faint">{tx('永久允许仅限绑定域名读取或登录填表，外部写操作与付款仍需确认。')}</div>}
+  </div>
+}
+
 /**
  * One thing the owner is asked for, as part of the conversation: plain words first, technical detail folded away.
  * Answers to questions are typed in the composer like any message (they reach the right work automatically).
  */
-export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned, onDefer }: { t: Ticket; hideSurface?: boolean; onAnswer(text: string, ticketId: string): void; onEdit?(text: string): void; onLearned?(l: Learned): void; onDefer?: ((ticketId: string) => void) | undefined }) {
+export function NeedsYou({ t, hideSurface, hideCredentialIds, onAnswer, onEdit, onLearned, onDefer }: { t: Ticket; hideSurface?: boolean; hideCredentialIds?: ReadonlySet<string>; onAnswer(text: string, ticketId: string): void; onEdit?(text: string): void; onLearned?(l: Learned): void; onDefer?: ((ticketId: string) => void) | undefined }) {
   const qc = useQueryClient()
   const refresh = () => { qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['approvals'] }) }
   const decide = useMutation({ mutationFn: (v: { id: string; approve: boolean; note?: string; scope?: Scope }) => api.post<Decided>(`/approvals/${v.id}`, { approve: v.approve, ...(v.note ? { note: v.note } : {}), ...(v.scope ? { scope: v.scope } : {}) }),
     onSuccess: (r, v) => {
       if (v.scope === 'always' && r.approval.grantId) onLearned?.({ id: v.id, grantId: r.approval.grantId, title: t.approvals[0]?.reason ?? tx('已同意') })
       refresh(); qc.invalidateQueries({ queryKey: ['grants'] })
+      if (v.scope === 'always') void qc.invalidateQueries({ queryKey: ['credentials'] })
     } })
   const retry = useMutation({ mutationFn: () => api.post(`/tickets/${t.id}/retry`), onSuccess: refresh })
   const stop = useMutation({ mutationFn: () => api.post(`/tickets/${t.id}/stop`), onSuccess: refresh })
@@ -282,11 +537,16 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned, onDefer 
   const [detail, setDetail] = useState(false)
 
   const shell = (children: React.ReactNode) => <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">{children}</div>
+  const cards = pendingCredentialRequests(t, hideCredentialIds)
+  const withCards = (node: React.ReactNode) => cards.length
+    ? <div className="space-y-2">{cards.map(r => <CredentialRequestCard key={r.id} request={r} />)}{node}</div>
+    : node
 
-  if (t.approvals[0]?.card) return renderApprovalCard(t, { onEdit, onLearned })
+  if (t.approvals[0]?.card) return withCards(renderApprovalCard(t, { onEdit, onLearned }))
   if (t.approvals.length) {
     const a = t.approvals[0]!
-    return shell(<>
+    if (a.credentialUse) return withCards(<CredentialUseCard a={a} onLearned={onLearned} />)
+    return withCards(shell(<>
       <div className="flex items-center gap-2 text-sm font-semibold"><Tile><ShieldAlert size={15} /></Tile>{tx('此操作需要确认')}{a.risk === 'destructive' ? tx('（不可撤销）') : ''}</div>
       <div className="mt-2 text-sm text-pretty text-muted">{a.reason}</div>
       <ApprovalFacts details={a.details} />
@@ -299,38 +559,38 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned, onDefer 
         <Button size="sm" disabled={decide.isPending} onClick={() => { const note = prompt(tx('不同意的原因（可留空）')) ?? undefined; decide.mutate({ id: a.id, approve: false, ...(note ? { note } : {}) }) }}>{tx('不同意')}</Button>
       </div>
       {t.approvals.length > 1 && <div className="mt-1.5 text-xs text-faint">{tx('还有')} {t.approvals.length - 1} {tx('项待确认')}</div>}
-    </>)
+    </>))
   }
-  if (t.attention?.kind === 'handoff') return shell(<>
+  if (t.attention?.kind === 'handoff') return withCards(shell(<>
     <div className="flex items-center gap-2 text-sm font-semibold"><Tile><Globe size={15} /></Tile>{tx('需要浏览器手动操作')}</div>
     <div className="mt-2 text-sm text-pretty text-muted">{t.attention.question}</div>
     <Button size="sm" variant="primary" className="mt-3" onClick={() => setHandoff(t.attention!.question)}>{tx('打开浏览器')}</Button>
     {handoff && <Suspense fallback={null}><LazyHandoffModal ticketId={t.id} reason={handoff} onClose={() => setHandoff(null)} /></Suspense>}
-  </>)
+  </>))
   if (t.attention?.surface && t.attention.surface.status !== 'submitted') {
-    return hideSurface ? null : <div className="space-y-1.5">
+    return withCards(hideSurface ? null : <div className="space-y-1.5">
       <SurfaceView surface={t.attention.surface} />
       {onDefer && !t.attentionDeferredAt && <button type="button" onClick={() => onDefer(t.id)} className="text-xs text-faint hover:text-muted">{tx('稍后处理')}</button>}
-    </div>
+    </div>)
   }
   if (t.attention?.options?.length) {
     const rec = validRecommendation(t.attention)
-    return shell(<>
+    return withCards(shell(<>
       <div className="flex items-start gap-2 text-sm font-semibold"><Tile><MessageCircleQuestion size={15} /></Tile><span className="min-w-0 flex-1 break-words">{t.attention.question}</span></div>
       {rec?.reason && <div className="mt-1.5 text-xs leading-5 text-muted">{tx('建议：{0}', rec.reason)}</div>}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         {t.attention.options.map(o => <Button key={o} size="sm" variant={rec?.recommended === o ? 'primary' : undefined} onClick={() => onAnswer(o, t.id)}>{o}{rec?.recommended === o ? ` · ${tx('建议')}` : ''}</Button>)}
         {onDefer && !t.attentionDeferredAt && <Button size="sm" variant="ghost" onClick={() => onDefer(t.id)}>{tx('稍后处理')}</Button>}
       </div>
-    </>)
+    </>))
   }
-  if (t.stage === 'person/blocked' || t.stage === 'person/failed') return shell(<div className="flex flex-wrap items-center gap-1.5">
+  if (t.stage === 'person/blocked' || t.stage === 'person/failed') return withCards(shell(<div className="flex flex-wrap items-center gap-1.5">
     <Tile>{t.stage === 'person/failed' ? <AlertTriangle size={15} /> : <Hand size={15} />}</Tile>
     <span className="mr-auto text-sm text-pretty text-muted">「{t.title}」{t.stage === 'person/failed' ? tx('执行失败') : tx('已阻塞')}{tx('。可直接回复，或选择：')}</span>
     <Button size="sm" onClick={() => retry.mutate()} disabled={retry.isPending}><RotateCcw size={13} />{tx('重试')}</Button>
     <Button size="sm" variant="ghost" onClick={() => stop.mutate()} disabled={stop.isPending}>{tx('停止')}</Button>
-  </div>)
-  return null
+  </div>))
+  return withCards(null)
 }
 
 /** AC-11a: several ordinary questions in one conversation/task, shown together while each submits independently. */
@@ -411,6 +671,12 @@ export function renderApprovalCard(
  * when pressed, then the card goes.
  */
 function ApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text: string) => void) | undefined; onLearned?: ((l: Learned) => void) | undefined }) {
+  const a = t.approvals[0]!
+  if (a.credentialUse) return <CredentialUseCard a={a} onLearned={onLearned} />
+  return <PlainApprovalCardView t={t} onEdit={onEdit} onLearned={onLearned} />
+}
+
+function PlainApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text: string) => void) | undefined; onLearned?: ((l: Learned) => void) | undefined }) {
   const qc = useQueryClient()
   const a = t.approvals[0]!
   const card = a.card!
@@ -423,6 +689,7 @@ function ApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text
       setTimeout(() => {
         if (v.scope === 'always' && r.approval.grantId) onLearned?.({ id: a.id, grantId: r.approval.grantId, title: card.title })
         qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['approvals'] }); qc.invalidateQueries({ queryKey: ['grants'] })
+        if (v.scope === 'always') void qc.invalidateQueries({ queryKey: ['credentials'] })
       }, 750)
     },
   })
@@ -465,7 +732,7 @@ export interface Learned { id: string; grantId: string; title: string }
 export function LearnedNote({ l, onUndone }: { l: Learned; name?: string; onUndone(): void }) {
   const qc = useQueryClient()
   const [undone, setUndone] = useState(false)
-  const undo = useMutation({ mutationFn: () => api.del(`/grants/${l.grantId}`), onSuccess: () => { setUndone(true); qc.invalidateQueries({ queryKey: ['grants'] }); setTimeout(onUndone, 1200) } })
+  const undo = useMutation({ mutationFn: () => api.del(`/grants/${l.grantId}`), onSuccess: () => { setUndone(true); qc.invalidateQueries({ queryKey: ['grants'] }); void qc.invalidateQueries({ queryKey: ['credentials'] }); setTimeout(onUndone, 1200) } })
   return <div className="max-w-[min(100%,520px)]">
     <div className="flex items-center gap-2 rounded-[14px] bg-sunken/60 px-3.5 py-2.5 text-sm">
       <CheckCircle2 size={15} className="shrink-0 text-ok" />

@@ -72,7 +72,7 @@ export interface Resolved { source: RoleId; model: ModelRef; effectiveReasoning?
 export interface RolesResponse { configs: Partial<Record<RoleId, RoleConfig>>; defaults?: Partial<Record<RoleId, ReasoningLevel>>; resolved: Record<RoleId, Resolved | null> }
 export interface Conversation { id: string; title: string; pinned: boolean; archived: boolean; createdAt: number; updatedAt: number; lastMessage?: string | null
   source: string; origin: 'owner' | 'agent'; threadId: string | null; meta: { url?: string; [k: string]: unknown }; unread?: number; lastReadAt?: number }
-export interface Message { id: string; conversationId: string; role: 'user' | 'assistant' | 'system' | 'event'; content: string; attachments?: Upload[]; meta: { bubbles?: string[]; [k: string]: any }; surface?: NuonuoSurface | null; ticketId: string | null; triggerId: string | null; createdAt: number }
+export interface Message { id: string; conversationId: string; role: 'user' | 'assistant' | 'system' | 'event'; content: string; attachments?: Upload[]; meta: { bubbles?: string[]; [k: string]: any }; surface?: NuonuoSurface | null; credentialRequest?: CredentialRequestView | null; ticketId: string | null; triggerId: string | null; createdAt: number }
 export interface UsageRow { role: RoleId; providerId: string; model: string; calls: number; failures: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; reasoningTokens: number; costUsd: number | null }
 export interface Check { id: string; label: string; status: 'ok' | 'warn' | 'error'; detail: string; fix?: string }
 export interface Release { tag: string; version: string; url: string; notes: string; publishedAt: string | null; hasPackage: boolean }
@@ -107,9 +107,11 @@ export interface ApprovalItem {
   createdAt: number
   card?: ApprovalCard | null
   standing?: boolean
+  /** True when this approval asks to use a saved credential (仅本次 / 永久允许). */
+  credentialUse?: boolean
   /** AC-11b deterministic facts extracted by review.ts (never model-generated). */
   details?: ApprovalDetails | null
-  input?: { command?: string; summary?: string; card?: ApprovalCard | null; standing?: boolean; [k: string]: unknown }
+  input?: { command?: string; summary?: string; card?: ApprovalCard | null; standing?: boolean; credentialUse?: boolean; [k: string]: unknown }
 }
 export interface ApprovalDetails {
   object: string
@@ -135,6 +137,61 @@ export interface V1StateSnapshot {
   router: { state: 'running' | 'idle' }
   activeTickets: V1StateTicketSummary[]
   pendingApprovals: ApprovalItem[]
+  pendingCredentialRequests?: CredentialRequestView[]
+}
+
+export type CredentialKind = 'api_key' | 'login'
+export type CredentialPolicy = 'ask' | 'always'
+export type CredentialGrantScope = 'once' | 'always'
+export interface CredentialAuthConfig { scheme: 'bearer' | 'header' | 'basic'; headerName?: string }
+/** Non-secret metadata of a saved credential; secret values never leave the server's encrypted store. */
+export interface CredentialView {
+  id: string
+  name: string
+  service: string
+  kind: CredentialKind
+  account: string | null
+  hosts: string[]
+  authConfig: CredentialAuthConfig
+  policy: CredentialPolicy
+  secretHint: string
+  hasSecret: boolean
+  lastUsedAt: number | null
+  createdAt: number
+  updatedAt: number
+}
+/** The deterministic target of a secure credential input card (`crq_*`). */
+export type CredentialTarget =
+  | { type: 'vault'; kind: CredentialKind; name: string; service: string; hosts: string[]; authConfig?: CredentialAuthConfig; credentialId?: string }
+  | { type: 'source'; sourceId: string; sourceTitle: string; fieldKey: string; fieldLabel: string }
+  | { type: 'plugin'; pluginId: string; pluginName: string; fieldKey: string; fieldLabel: string }
+  | { type: 'mcp'; serverName: string; slot: 'env' | 'header'; key: string }
+export interface CredentialRequestView {
+  id: string
+  conversationId: string
+  ticketId: string | null
+  sessionId: string | null
+  title: string
+  reason: string
+  target: CredentialTarget
+  accountPreset: string | null
+  status: string
+  grantScope: CredentialGrantScope | null
+  credentialId: string | null
+  resolvedSummary: string | null
+  decidedBy: string | null
+  createdAt: number
+  resolvedAt: number | null
+  /** True only for an admin device when the request is still pending. */
+  canSubmit?: boolean
+}
+export interface CredentialsResponse {
+  credentials: CredentialView[]
+  connections: {
+    providersCount: number
+    authorizedSources: { id: string; title: string; account?: string }[]
+    mcpCount: number
+  }
 }
 export type FollowupStatus = 'waiting' | 'checking' | 'draft_delivered' | 'replied_silent' | 'replied_expired' | 'needs_decision' | 'unverifiable' | 'cancelled' | 'handled'
 export interface TicketFollowupSummary {
@@ -217,7 +274,8 @@ export interface Ticket {
   id: string; title: string; name: string; note: string | null; stage: Stage; stageLabel: string; conversationId: string | null; source: string; directory: string
   latestReport: Report | null; attention: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface; recommended?: string; reason?: string; at: number } | null
   attentionDeferredAt?: number | null
-  approvals: { id: string; command: string; reason: string; risk: string; status?: ApprovalStatus; createdAt: number; card?: ApprovalCard | null; standing?: boolean; details?: ApprovalDetails | null }[]
+  approvals: { id: string; command: string; reason: string; risk: string; status?: ApprovalStatus; createdAt: number; card?: ApprovalCard | null; standing?: boolean; credentialUse?: boolean; details?: ApprovalDetails | null }[]
+  credentialRequests?: CredentialRequestView[]
   ended: { at: number; by: string; outcome: 'completed' | 'stopped' | 'dropped'; reason?: string } | null; createdAt: number; updatedAt: number
   proactive: boolean; why: string | null
   kind?: 'ticket' | 'action'
@@ -421,3 +479,72 @@ export interface AccessSettings { folders: { path: string; write: boolean }[]; n
 export interface Skill { id: string; name: string; when: string; steps: string; enabled: boolean; by: 'owner' | 'assistant' | 'plugin'; plugin?: string; createdAt: number; updatedAt: number }
 export interface BrowserStep { n: number; at: number; action: string; url: string; title: string; shot: boolean }
 export interface RoutineRun { id: string; at: number; ok: boolean; outcome: { tone: string; text: string }; reply: { id: string; text: string; conversationId: string } | null; ticket: { id: string; title: string; stage: Stage } | null }
+
+// ── Credential & MCP mask helpers (pure, shared by settings and cards) ───────
+/** Server-side mask for sensitive values; a masked value sent back means "keep the stored secret". */
+export const CREDENTIAL_MASK = '••••••'
+
+/** All credential kinds default to asking the owner first. */
+export const defaultCredentialPolicy = (): CredentialPolicy => 'ask'
+
+/** Splits a host list typed in a textarea (newlines, commas, spaces), lowercasing and de-duplicating entries. */
+export function parseHostsInput(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[\s,，;；]+/)) {
+    const host = part.trim().toLowerCase().replace(/\.$/, '')
+    if (!host || seen.has(host)) continue
+    seen.add(host)
+    out.push(host)
+  }
+  return out
+}
+
+export const isCredentialRequestPending = (r: Pick<CredentialRequestView, 'status'>): boolean => r.status === 'pending'
+
+/**
+ * Pending cards a non-admin device may not submit render a read-only notice instead of a form.
+ * Fail closed: a missing `canSubmit` is only submittable when the caller's scopes allow admin (or are unknown/empty).
+ */
+export const isCredentialRequestSubmittable = (r: Pick<CredentialRequestView, 'status' | 'canSubmit'>, scopes?: readonly string[]): boolean => {
+  if (r.status !== 'pending' || r.canSubmit === false) return false
+  if (scopes && scopes.length > 0 && !scopes.includes('admin')) return false
+  return true
+}
+
+export const credentialTargetHosts = (target: CredentialTarget): string[] => (target.type === 'vault' ? [...target.hosts] : [])
+
+/** Only vault targets offer 「永久允许」; source/plugin/mcp cards are a one-time secret fill. */
+export const credentialRequestGrantOptions = (target: CredentialTarget): CredentialGrantScope[] =>
+  target.type === 'vault' ? ['once', 'always'] : ['once']
+
+/** Scope choices on a credential-use approval: only an explicit standing allow may show 永久允许 (fail closed). */
+export const credentialApprovalScopes = (a: { standing?: boolean; credentialUse?: boolean }): ('once' | 'always')[] => {
+  if (!a.credentialUse) return []
+  return a.standing === true ? ['once', 'always'] : ['once']
+}
+
+/** Display hint for a saved credential: login passwords are always fully masked; API keys use the server hint. */
+export const credentialSecretHint = (c: Pick<CredentialView, 'kind' | 'secretHint'>): string =>
+  c.kind === 'login' ? CREDENTIAL_MASK : c.secretHint || CREDENTIAL_MASK
+
+/** Parses `KEY=VALUE` lines (MCP env / headers). A masked value stays masked and is sent back unchanged. */
+export function parseKeyValueLines(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const key = trimmed.slice(0, eq).trim()
+    if (!key) continue
+    out[key] = trimmed.slice(eq + 1).trim()
+  }
+  return out
+}
+
+export const formatKeyValueLines = (map?: Record<string, string>): string =>
+  Object.entries(map ?? {}).map(([k, v]) => `${k}=${v}`).join('\n')
+
+export const isMaskedSecretValue = (v: string | null | undefined): boolean => v === CREDENTIAL_MASK
+
+export const isConflictError = (e: unknown): boolean => e instanceof ApiError && e.status === 409

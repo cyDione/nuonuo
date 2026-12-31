@@ -6,7 +6,7 @@
  * On narrower windows the same pane opens as a drawer, and on phones as a sheet from the bottom.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Ban, Brain, CalendarDays, CheckCircle2, ChevronDown, ChevronRight, Clock, Cloud, CreditCard, ExternalLink, FileText, Folder, GitBranch, Globe, Image, ListChecks, Loader2, Lock, Mail, Pencil, Plus, ScrollText, Send, ShieldCheck, SquareTerminal, Trash2, Upload, Users, X, XCircle } from 'lucide-react'
+import { AlertTriangle, Ban, Brain, CalendarDays, CheckCircle2, ChevronDown, ChevronRight, Clock, Cloud, CreditCard, ExternalLink, FileText, Folder, GitBranch, Globe, Image, KeyRound, ListChecks, Loader2, Lock, Mail, Pencil, Plus, ScrollText, Send, ShieldCheck, SquareTerminal, Trash2, Upload, Users, X, XCircle } from 'lucide-react'
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { api, ApiError, safeExternalUrl, type AccessSettings, type AppLevel, type AttentionOverview, type AuditEntry, type ExecutionSettings, type FollowupSettingsResponse, type InstructionsState, type Level, type LocalApp, type MemoriesResponse, type PauseImpact, type PauseKind, type PauseResumeResult, type Persona, type ReviewSettings, type Routine, type SourceInfo, type Ticket } from './api'
 import { BrowserWatch } from './watch'
@@ -16,7 +16,7 @@ import { openActivity, openTask, useActivityOpen, useLive } from './live'
 import { Avatar, isImageAvatar, isMascot, Mascot, MASCOT, statusLine, usePersona } from './persona'
 import { go } from './route'
 import { LiquidButton, pickHues } from './soul-button'
-import { endedText, followupPhase, formatFollowupTime, groupActivityTickets, resolveFollowupInput, STATE_TEXT, toFollowupInput, useTickets } from './tasks'
+import { endedText, followupPhase, formatFollowupTime, groupActivityTickets, pendingCredentialRequests, resolveFollowupInput, STATE_TEXT, toFollowupInput, useTickets } from './tasks'
 import { cx, Seg } from './ui'
 import { returnFocusIfInside, useCollapsibleGroup } from './group-collapse'
 import { usePresence } from './shell'
@@ -238,7 +238,7 @@ function ActivityTab() {
         {waiting.map(t => {
           const detailLine = t.approvals[0]?.command
             ? `${tx('申请执行')} ${t.approvals[0].command}`
-            : (t.approvals[0]?.reason ?? t.attention?.question ?? STATE_TEXT[t.stage])
+            : (t.approvals[0]?.reason ?? pendingCredentialRequests(t)[0]?.title ?? t.attention?.question ?? STATE_TEXT[t.stage])
           return <button
             key={t.id}
             type="button"
@@ -732,7 +732,13 @@ function PermissionsTab() {
   const execution = useQuery({ queryKey: ['execution'], queryFn: () => api.get<{ settings: ExecutionSettings }>('/settings/execution') }).data?.settings
   const auditData = useQuery({ queryKey: ['audit', 1000], queryFn: () => api.get<{ entries: AuditEntry[] }>('/audit?limit=1000'), staleTime: 30_000 }).data?.entries
   const grants = useQuery({ queryKey: ['grants'], queryFn: () => api.get<{ grants: Grant[] }>('/grants') }).data?.grants ?? []
-  const revoke = useMutation({ mutationFn: (id: string) => api.del(`/grants/${id}`), onSuccess: () => qc.invalidateQueries({ queryKey: ['grants'] }) })
+  const revoke = useMutation({
+    mutationFn: (id: string) => api.del(`/grants/${id}`),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['grants'] })
+      void qc.invalidateQueries({ queryKey: ['credentials'] })
+    },
+  })
   const saveReview = useMutation({
     mutationFn: (patch: Partial<ReviewSettings>) => api.put('/settings/review', { ...review!, ...patch }),
     onMutate: patch => { qc.setQueryData<{ settings: ReviewSettings }>(['review'], old => old && { ...old, settings: { ...old.settings, ...patch } }) },
@@ -825,6 +831,13 @@ function PermissionsTab() {
         <Pick value={review.mode} label={tx('审核方式')} onChange={mode => saveReview.mutate({ mode })}
           options={[{ id: 'model', label: tx('模型审核') }, { id: 'ask', label: tx('每次询问') }]} />
       </div>
+    </section>
+    <section className="pt-1">
+      <a href="#/settings/credentials" className="flex min-h-11 items-center gap-2.5 rounded-2xl bg-sunken/60 px-3.5 py-2.5 text-sm text-muted hover:bg-sunken hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none">
+        <KeyRound size={15} className="shrink-0" />
+        <span className="min-w-0 flex-1">{tx('已保存凭据')}</span>
+        <ChevronRight size={15} className="shrink-0 text-faint" />
+      </a>
     </section>
     <section className="pt-1">
       <Head title={tx('最近 7 天')} action={<button type="button" aria-expanded={log} onClick={() => setLog(v => !v)} className={action}>{log ? tx('收起记录') : tx('查看记录')}</button>} />

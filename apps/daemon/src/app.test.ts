@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,9 +8,10 @@ import { formatZonedTime, followupStats, followupUsage, resolveZonedTime, savePr
 import { EventHub, EventMapper, partialString } from './events'
 import { eventAllowedForScopes, requiredScopeFor } from './v1-rbac'
 import { eq } from 'drizzle-orm'
+import { z } from 'zod'
 import { ModelHub } from '@nuonuo/models'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { kvSet, newId, schema } from '@nuonuo/db'
+import { kvGet, kvSet, newId, schema } from '@nuonuo/db'
 import { createApp } from './app'
 import { FULL_ADMIN_SCOPES } from './auth-service'
 import { resolveConfig } from './config'
@@ -3530,5 +3531,388 @@ describe('P3 AC-11a/AC-11b decision grouping, approval facts and OBS-2 desktop l
     expect((await call('/v1/browsers/return', json('POST', { key: browserKey }))).status).toBe(200)
     expect(rt.computers.hasDesktopHandoff(fakeComp as any)).toBe(false)
     void desktopInputs
+  })
+})
+
+describe('credential vault, secure credential requests & MCP secret migration', () => {
+  const lightCall = (token: string) => (path: string, init: RequestInit = {}) => app.request(`${base}${path}`, {
+    ...init,
+    headers: { host: '127.0.0.1:7420', authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(init.headers as object) },
+  })
+
+  it('enforces admin RBAC on /v1/credentials* and /v1/credential-requests*, stores secrets only in SecretStore, and audits zero plaintext', async () => {
+    const light = rt.auth.issueDeviceSession({ name: 'light', kind: 'web' }, ['chat', 'tasks:read'], {}, 'test').accessToken
+    const asLight = lightCall(light)
+    expect((await asLight('/v1/credentials')).status).toBe(403)
+    expect((await asLight('/v1/credentials', { method: 'POST', body: JSON.stringify({ name: 'X', service: 'x', kind: 'api_key', hosts: ['x.example.com'], secret: 's' }) })).status).toBe(403)
+
+    const secret = 'lin_api_secret_value_abcdef123456'
+    const createdRes = await call('/v1/credentials', { method: 'POST', body: JSON.stringify({
+      name: 'Linear API', service: 'linear', kind: 'api_key', hosts: ['api.linear.app'], secret,
+    }) })
+    expect(createdRes.status).toBe(201)
+    const created = await createdRes.json() as any
+    expect(created.credential).toMatchObject({ name: 'Linear API', policy: 'ask', secretHint: '••••3456', hasSecret: true })
+    expect(JSON.stringify(created)).not.toContain(secret)
+    const id = created.credential.id
+    expect(rt.secrets.get(`credential:${id}:secret`)).toBe(secret)
+    expect(JSON.stringify(rt.store.db.select().from(schema.credentials).all())).not.toContain(secret)
+
+    // Login credentials always show the full mask and default to ask.
+    const loginRes = await call('/v1/credentials', { method: 'POST', body: JSON.stringify({
+      name: 'Acme Admin', service: 'acme', kind: 'login', account: 'admin@acme.internal', hosts: ['admin.acme.internal'], secret: 'hunter2-long-password',
+    }) })
+    expect(loginRes.status).toBe(201)
+    expect((await loginRes.json() as any).credential).toMatchObject({ kind: 'login', policy: 'ask', secretHint: '••••••' })
+
+    // Changing hosts without re-entering the secret is rejected.
+    expect((await call(`/v1/credentials/${id}`, { method: 'PATCH', body: JSON.stringify({ hosts: ['evil.example.com'] }) })).status).toBe(400)
+    // Re-entering the secret with policy always creates a standing allow bound to the hosts.
+    const patched = await call(`/v1/credentials/${id}`, { method: 'PATCH', body: JSON.stringify({
+      hosts: ['api.linear.app'], secret: 'lin_rotated_secret_999999', policy: 'always',
+    }) })
+    expect(patched.status).toBe(200)
+    expect((await patched.json() as any).credential.policy).toBe('always')
+    expect(rt.vault.isAlwaysAllowed(id, 'api.linear.app')).toBe(true)
+    // Changing hosts/account without explicitly keeping always falls back to ask and revokes the old allow.
+    const reset = await call(`/v1/credentials/${id}`, { method: 'PATCH', body: JSON.stringify({
+      hosts: ['api.linear.app'], account: 'rotated-account', secret: 'lin_rotated_secret_999999',
+    }) })
+    expect(reset.status).toBe(200)
+    expect((await reset.json() as any).credential.policy).toBe('ask')
+    expect(rt.vault.isAlwaysAllowed(id)).toBe(false)
+
+    const audit = await (await call('/v1/audit')).json() as any
+    expect(JSON.stringify(audit)).not.toContain(secret)
+    expect(JSON.stringify(audit)).not.toContain('lin_rotated_secret_999999')
+
+    // Delete cleans the SecretStore slot.
+    expect((await call(`/v1/credentials/${id}`, { method: 'DELETE' })).status).toBe(204)
+    expect(rt.secrets.get(`credential:${id}:secret`)).toBeUndefined()
+  })
+
+  it('submits/cancels credential requests atomically and wakes the waiting Worker with a zero-secret event', async () => {
+    const cnv = rt.engine.mainConversation()
+    const trig = rt.engine.receiveMessage(cnv, '帮我读 Linear')
+    const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '读取 Linear' })
+    rt.agents.discardPending(ticket.sessionId)
+    rt.agents.cancel(ticket.sessionId)
+    const request = rt.vault.createRequest({
+      conversationId: cnv, ticketId: ticket.id, sessionId: ticket.sessionId, title: 'Linear API', reason: '需要访问 Linear',
+      target: { type: 'vault', kind: 'api_key', name: 'Linear API', service: 'linear', hosts: ['api.linear.app'] },
+    })
+    const secret = 'lin_api_secret_value_abcdef123456'
+    const res = await call(`/v1/credential-requests/${request.id}/submit`, { method: 'POST', body: JSON.stringify({ secret }) })
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    expect(body.request).toMatchObject({ id: request.id, status: 'submitted', grantScope: 'once', canSubmit: false })
+    expect(body.credential).toMatchObject({ policy: 'ask' })
+    expect(JSON.stringify(body)).not.toContain(secret)
+    expect((await call(`/v1/credential-requests/${request.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: 'again' }) })).status).toBe(409)
+
+    const inbox = rt.store.sqlite.prepare('SELECT payload, human, wake FROM session_inbox WHERE session_id = ?').all(ticket.sessionId) as { payload: string; human: number; wake: number }[]
+    const ready = inbox.find(row => String(row.payload).includes('credential_ready'))
+    expect(ready).toBeTruthy()
+    expect(ready).toMatchObject({ human: 1, wake: 1 })
+    expect(String(ready!.payload)).not.toContain(secret)
+    expect(String(ready!.payload)).toContain(request.id)
+
+    const request2 = rt.vault.createRequest({
+      conversationId: cnv, ticketId: ticket.id, sessionId: ticket.sessionId, title: 'Notion API', reason: '需要访问 Notion',
+      target: { type: 'vault', kind: 'api_key', name: 'Notion API', service: 'notion', hosts: ['api.notion.com'] },
+    })
+    const cancelled = await call(`/v1/credential-requests/${request2.id}/cancel`, { method: 'POST', body: JSON.stringify({ reason: '不需要了' }) })
+    expect(cancelled.status).toBe(200)
+    expect((await cancelled.json() as any).request).toMatchObject({ status: 'cancelled' })
+    expect((await call(`/v1/credential-requests/${request2.id}/cancel`, { method: 'POST', body: '{}' })).status).toBe(409)
+    const inboxAfter = rt.store.sqlite.prepare('SELECT payload FROM session_inbox WHERE session_id = ?').all(ticket.sessionId) as { payload: string }[]
+    expect(inboxAfter.some(row => String(row.payload).includes('credential_cancelled'))).toBe(true)
+  })
+
+  it('serves redacted read-only credential cards to non-admin devices and passes credentialUse on approvals', async () => {
+    const cnv = rt.engine.mainConversation()
+    const request = rt.vault.createRequest({
+      conversationId: cnv, ticketId: null, sessionId: null, title: 'Stripe Key', reason: '需要 Stripe', accountPreset: 'billing@acme.internal',
+      target: { type: 'vault', kind: 'api_key', name: 'Stripe Key', service: 'stripe', hosts: ['api.stripe.com'] },
+    })
+    rt.store.db.insert(schema.messages).values({
+      id: 'msg_cred', conversationId: cnv, role: 'assistant', content: '请在卡片里填写', meta: { credentialRequestId: request.id }, createdAt: Date.now(),
+    }).run()
+    const light = rt.auth.issueDeviceSession({ name: 'light', kind: 'web' }, ['chat', 'tasks:read'], {}, 'test').accessToken
+    const asLight = lightCall(light)
+    const adminMsg = await (await call('/v1/messages/msg_cred')).json() as any
+    expect(adminMsg.message.credentialRequest).toMatchObject({ id: request.id, canSubmit: true, accountPreset: 'billing@acme.internal' })
+    const lightMsg = await (await asLight('/v1/messages/msg_cred')).json() as any
+    expect(lightMsg.message.credentialRequest).toMatchObject({ id: request.id, canSubmit: false, accountPreset: null, decidedBy: null })
+    expect(JSON.stringify(lightMsg)).not.toContain('billing@acme.internal')
+
+    const now = Date.now()
+    const trig = rt.engine.receiveMessage(cnv, '使用 Stripe 凭据')
+    const ticket = rt.engine.startTask({ conversationId: cnv, triggerIds: [trig.triggerId], title: '使用 Stripe 凭据' })
+    rt.agents.discardPending(ticket.sessionId)
+    rt.agents.cancel(ticket.sessionId)
+    rt.store.db.insert(schema.approvals).values([
+      { id: 'apv_cred_use', ticketId: ticket.id, sessionId: ticket.sessionId, tool: 'credential_fetch', risk: 'external', reason: '使用凭据', status: 'pending', createdAt: now,
+        input: { command: 'GET https://api.stripe.com/v1', credentialUse: true, credentialId: 'crd_use', host: 'api.stripe.com' } },
+      { id: 'apv_cred_write', ticketId: ticket.id, sessionId: ticket.sessionId, tool: 'credential_fetch', risk: 'external', reason: '写请求', status: 'pending', createdAt: now,
+        input: { command: 'POST https://api.stripe.com/v1', credentialWrite: true, credentialId: 'crd_write', host: 'api.stripe.com' } },
+    ]).run()
+    const approvals = await (await call('/v1/approvals')).json() as any
+    const use = approvals.approvals.find((a: any) => a.id === 'apv_cred_use')
+    const write = approvals.approvals.find((a: any) => a.id === 'apv_cred_write')
+    expect(use).toMatchObject({ credentialUse: true, standing: true })
+    expect(write).toMatchObject({ credentialUse: true, standing: false })
+  })
+
+  it('migrates legacy plaintext MCP secrets at startup and keeps GET/PUT responses masked', async () => {
+    // Startup migration of legacy plaintext values in KV.
+    kvSet(rt.store, 'settings:mcp', [{
+      name: 'legacy', enabled: false, transport: 'http', url: 'https://legacy.example.com/mcp',
+      headers: { Authorization: 'Bearer legacy-secret-token' },
+      env: { NOTION_API_KEY: 'ntn_legacy_plain_secret', CALC_USER: 'alice', CALC_HOME: '${HOME}' },
+      roles: ['worker'], review: false,
+    }])
+    await rt.close()
+    rt = await createRuntime(resolveConfig({ port: 7420 }), { lock: false })
+    const migrated = kvGet<any[]>(rt.store, 'settings:mcp')!
+    expect(migrated[0].headers.Authorization).toBe('••••••')
+    expect(migrated[0].env.NOTION_API_KEY).toBe('••••••')
+    expect(migrated[0].env.CALC_USER).toBe('alice')
+    expect(migrated[0].env.CALC_HOME).toBe('${HOME}')
+    expect(rt.secrets.get('mcp:legacy:header:Authorization')).toBe('Bearer legacy-secret-token')
+    expect(rt.secrets.get('mcp:legacy:env:NOTION_API_KEY')).toBe('ntn_legacy_plain_secret')
+    const dump = JSON.stringify(rt.store.sqlite.prepare('SELECT key, value FROM kv').all())
+    expect(dump).not.toContain('legacy-secret-token')
+    expect(dump).not.toContain('ntn_legacy_plain_secret')
+
+    app = createApp(rt, LOCAL_KEY)
+    const secret = 'Bearer secret-mcp-token-123'
+    const server = { name: 'linear', enabled: false, transport: 'http', url: 'https://mcp.linear.app/mcp', headers: { Authorization: secret }, roles: ['worker'], review: true }
+    const put = await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([server]) })
+    expect(put.status).toBe(200)
+    const putBody = await put.json() as any
+    expect(JSON.stringify(putBody)).not.toContain('secret-mcp-token-123')
+    expect(putBody.servers[0].headers.Authorization).toBe('••••••')
+    expect(JSON.stringify(kvGet<any[]>(rt.store, 'settings:mcp'))).not.toContain('secret-mcp-token-123')
+    expect(rt.secrets.get('mcp:linear:header:Authorization')).toBe(secret)
+
+    const get = await (await call('/v1/settings/mcp')).json() as any
+    expect(get.servers[0].headers.Authorization).toBe('••••••')
+    // Submitting the mask keeps the stored secret.
+    const keep = await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{ ...server, headers: { Authorization: '••••••' } }]) })
+    expect(keep.status).toBe(200)
+    expect(rt.secrets.get('mcp:linear:header:Authorization')).toBe(secret)
+    // Changing the HTTP hostname while reusing a masked sensitive header is rejected.
+    const cross = await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{ ...server, url: 'https://evil.example.com/mcp', headers: { Authorization: '••••••' } }]) })
+    expect(cross.status).toBe(400)
+    expect((await cross.json() as any).error.code).toBe('invalid')
+    // Removing the server cleans its SecretStore entries.
+    const replaced = await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{
+      name: 'calc', enabled: false, transport: 'stdio', command: 'node', env: { CALC_USER: 'alice', NOTION_API_KEY: '${NOTION_TOKEN}', EXTRA_TOKEN: '${EXTRA_TOKEN}' }, roles: ['worker'], review: false,
+    }]) })
+    expect(replaced.status).toBe(200)
+    expect(rt.secrets.get('mcp:linear:header:Authorization')).toBeUndefined()
+    expect(kvGet<any[]>(rt.store, 'settings:mcp')!.find(s => s.name === 'calc').env).toEqual({ CALC_USER: 'alice', NOTION_API_KEY: '${NOTION_TOKEN}', EXTRA_TOKEN: '${EXTRA_TOKEN}' })
+
+    // A credential input card fills an MCP env secret into the SecretStore and marks the KV slot masked.
+    const mcpRequest = rt.vault.createRequest({
+      conversationId: rt.engine.mainConversation(), ticketId: null, sessionId: null, title: 'MCP Token', reason: 'MCP 需要密钥',
+      target: { type: 'mcp', serverName: 'calc', slot: 'env', key: 'EXTRA_TOKEN' },
+    })
+    const filled = await call(`/v1/credential-requests/${mcpRequest.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: 'mcp-filled-secret-123' }) })
+    expect(filled.status).toBe(200)
+    expect(rt.secrets.get('mcp:calc:env:EXTRA_TOKEN')).toBe('mcp-filled-secret-123')
+    expect(kvGet<any[]>(rt.store, 'settings:mcp')!.find(s => s.name === 'calc').env.EXTRA_TOKEN).toBe('••••••')
+  })
+
+  it('exports credentials metadata without secrets or secret_ref and includes credentials.v1 in /v1/hello', async () => {
+    const hello = await (await call('/v1/hello')).json() as any
+    expect(hello.features).toContain('credentials.v1')
+    const secret = 'sk-export-secret-value-123456'
+    await call('/v1/credentials', { method: 'POST', body: JSON.stringify({ name: 'Export API', service: 'export', kind: 'api_key', hosts: ['api.export.example'], secret }) })
+    await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{ name: 'mcp1', enabled: false, transport: 'stdio', command: 'node', env: { EXPORT_TOKEN: 'mcp-export-plain-token' }, roles: ['worker'], review: false }]) })
+    const exp = await (await call('/v1/export')).json() as any
+    const serialized = JSON.stringify(exp)
+    expect(serialized).not.toContain(secret)
+    expect(serialized).not.toContain('mcp-export-plain-token')
+    expect(serialized).not.toContain('secret_ref')
+    expect(serialized).not.toContain('secretRef')
+    expect(exp.credentials).toHaveLength(1)
+    expect(exp.credentials[0]).toMatchObject({ name: 'Export API' })
+  })
+})
+
+describe('ACM-S2 rework: hot reload for source/plugin credential cards and MCP origin pinning', () => {
+  it('hot-reloads an enabled source and an enabled plugin after a credential request submit without storing plaintext in KV', async () => {
+    const cnv = rt.engine.mainConversation()
+    const sourceStarts: string[] = []
+    rt.sources.register({
+      id: 'hotsrc', title: 'Hot Source', description: 'test source',
+      schema: z.object({ token: z.string().default('') }),
+      fields: [{ key: 'token', type: 'secret', label: 'Token' }],
+      start: ctx => { sourceStarts.push(String(ctx.config.token)); return () => {} },
+    })
+    await rt.sources.save('hotsrc', { enabled: true, config: { token: 'initial-source-token' } })
+    expect(sourceStarts).toEqual(['initial-source-token'])
+
+    const sourceRequest = rt.vault.createRequest({
+      conversationId: cnv, ticketId: null, sessionId: null, title: 'Source Token', reason: '来源需要密钥',
+      target: { type: 'source', sourceId: 'hotsrc', sourceTitle: 'Hot Source', fieldKey: 'token', fieldLabel: 'Token' },
+    })
+    const sourceSecret = 'rotated-source-secret-123'
+    const sourceSubmit = await call(`/v1/credential-requests/${sourceRequest.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: sourceSecret }) })
+    expect(sourceSubmit.status).toBe(200)
+    expect(sourceStarts).toEqual(['initial-source-token', sourceSecret])
+    expect(rt.secrets.get('source:hotsrc:token')).toBe(sourceSecret)
+    expect((rt.sources.settings('hotsrc').config as Record<string, unknown>).token).toBe(sourceSecret)
+    expect(JSON.stringify(kvGet(rt.store, 'source:hotsrc'))).not.toContain(sourceSecret)
+    expect(JSON.stringify(await sourceSubmit.json())).not.toContain(sourceSecret)
+
+    // A disabled source is not restarted by the card submit.
+    const coldStarts: string[] = []
+    rt.sources.register({
+      id: 'coldsrc', title: 'Cold Source', description: 'test source',
+      schema: z.object({ token: z.string().default('') }),
+      fields: [{ key: 'token', type: 'secret', label: 'Token' }],
+      start: ctx => { coldStarts.push(String(ctx.config.token)); return () => {} },
+    })
+    await rt.sources.save('coldsrc', { enabled: false, config: { token: 'cold-initial' } })
+    const coldRequest = rt.vault.createRequest({
+      conversationId: cnv, ticketId: null, sessionId: null, title: 'Cold Token', reason: '来源需要密钥',
+      target: { type: 'source', sourceId: 'coldsrc', sourceTitle: 'Cold Source', fieldKey: 'token', fieldLabel: 'Token' },
+    })
+    expect((await call(`/v1/credential-requests/${coldRequest.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: 'cold-secret-456' }) })).status).toBe(200)
+    expect(coldStarts).toEqual([])
+    expect(rt.secrets.get('source:coldsrc:token')).toBe('cold-secret-456')
+
+    // Plugin: a masked re-save keeps the submitted secret, notifies onChange and updates the sandbox settings.
+    const pluginDir = join(rt.config.home, 'plugins', 'hotplug')
+    mkdirSync(pluginDir, { recursive: true })
+    writeFileSync(join(pluginDir, 'package.json'), JSON.stringify({
+      name: 'hotplug',
+      nuonuo: { plugin: './index.mjs', settings: [{ key: 'token', label: 'Token', type: 'secret' }, { key: 'mode', label: 'Mode', type: 'select', options: ['a', 'b'] }] },
+    }))
+    writeFileSync(join(pluginDir, 'index.mjs'), `export default { id: 'hotplug', windowCalls: { peek: ctx => ctx.settings.get('token') } }`)
+    let changes = 0
+    const previousOnChange = rt.plugins.onChange
+    rt.plugins.onChange = () => { changes++; previousOnChange?.() }
+    await rt.plugins.setEnabled('hotplug', true)
+    const beforeChanges = changes
+    const pluginRequest = rt.vault.createRequest({
+      conversationId: cnv, ticketId: null, sessionId: null, title: 'Plugin Token', reason: '插件需要密钥',
+      target: { type: 'plugin', pluginId: 'hotplug', pluginName: 'Hotplug', fieldKey: 'token', fieldLabel: 'Token' },
+    })
+    const pluginSecret = 'plugin-hot-secret-789'
+    const pluginSubmit = await call(`/v1/credential-requests/${pluginRequest.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: pluginSecret }) })
+    expect(pluginSubmit.status).toBe(200)
+    expect(changes).toBeGreaterThan(beforeChanges)
+    expect(rt.secrets.get('plugin:hotplug:setting:token')).toBe(pluginSecret)
+    expect(rt.plugins.settingsOf('hotplug').values.token).toBe('••••••')
+    expect(await rt.plugins.windowCall('hotplug', 'peek', null)).toBe(pluginSecret)
+    expect(JSON.stringify(kvGet(rt.store, 'plugin:hotplug:settings'))).not.toContain(pluginSecret)
+    expect(JSON.stringify(await pluginSubmit.json())).not.toContain(pluginSecret)
+  })
+
+  it('validates source/plugin/mcp credential targets server-side at create and submit, filling labels from config', async () => {
+    const cnv = rt.engine.mainConversation()
+    rt.sources.register({
+      id: 'validsrc', title: 'Valid Source', description: 'test source',
+      schema: z.object({ token: z.string().default(''), name: z.string().default('') }),
+      fields: [{ key: 'token', type: 'secret', label: 'Token' }, { key: 'name', type: 'text', label: 'Name' }],
+      start: () => () => {},
+    })
+    rt.sources.register({
+      id: 'deletesrc', title: 'Delete Source', description: 'test source',
+      schema: z.object({ token: z.string().default('') }),
+      fields: [{ key: 'token', type: 'secret', label: 'Token' }],
+      start: () => () => {},
+    })
+    const pluginDir = join(rt.config.home, 'plugins', 'validplug')
+    mkdirSync(pluginDir, { recursive: true })
+    writeFileSync(join(pluginDir, 'package.json'), JSON.stringify({
+      name: 'validplug',
+      nuonuo: { plugin: './index.mjs', settings: [{ key: 'token', label: 'Plugin Token', type: 'secret' }, { key: 'mode', label: 'Mode', type: 'text' }] },
+    }))
+    writeFileSync(join(pluginDir, 'index.mjs'), `export default { id: 'validplug' }`)
+    expect((await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{
+      name: 'valmcp', enabled: false, transport: 'stdio', command: 'node',
+      env: { MCP_TOKEN: '${MCP_TOKEN}', PLAIN_VALUE: 'x' }, roles: ['worker'], review: false,
+    }]) })).status).toBe(200)
+
+    const mk = (target: unknown) => rt.vault.createRequest({ conversationId: cnv, ticketId: null, sessionId: null, title: 'T', reason: 'R', target })
+    // Unknown services, non-secret fields, transport/slot mismatches and arbitrary MCP keys are all rejected.
+    expect(() => mk({ type: 'source', sourceId: 'nope', sourceTitle: 'X', fieldKey: 'token', fieldLabel: 'X' })).toThrow(/没有可填写的密钥字段/)
+    expect(() => mk({ type: 'source', sourceId: 'validsrc', sourceTitle: 'X', fieldKey: 'name', fieldLabel: 'X' })).toThrow(/没有可填写的密钥字段/)
+    expect(() => mk({ type: 'plugin', pluginId: 'nope', pluginName: 'X', fieldKey: 'token', fieldLabel: 'X' })).toThrow(/没有可填写的密钥字段/)
+    expect(() => mk({ type: 'plugin', pluginId: 'validplug', pluginName: 'X', fieldKey: 'mode', fieldLabel: 'X' })).toThrow(/没有可填写的密钥字段/)
+    expect(() => mk({ type: 'mcp', serverName: 'nope', slot: 'env', key: 'MCP_TOKEN' })).toThrow(/没有可填写的/)
+    expect(() => mk({ type: 'mcp', serverName: 'valmcp', slot: 'env', key: 'ARBITRARY_TOKEN' })).toThrow(/没有可填写的/)
+    expect(() => mk({ type: 'mcp', serverName: 'valmcp', slot: 'env', key: 'PLAIN_VALUE' })).toThrow(/没有可填写的/)
+    expect(() => mk({ type: 'mcp', serverName: 'valmcp', slot: 'header', key: 'MCP_TOKEN' })).toThrow(/没有可填写的/)
+    expect(rt.store.db.select().from(schema.credentialRequests).all()).toEqual([])
+
+    // Labels stored on the request come from server configuration, never from worker-supplied text.
+    const sourceReq = mk({ type: 'source', sourceId: 'validsrc', sourceTitle: 'Spoofed', fieldKey: 'token', fieldLabel: 'Spoofed Label' })
+    expect(sourceReq.target).toMatchObject({ type: 'source', sourceId: 'validsrc', sourceTitle: 'Valid Source', fieldKey: 'token', fieldLabel: 'Token' })
+    const pluginReq = mk({ type: 'plugin', pluginId: 'validplug', pluginName: 'Spoofed', fieldKey: 'token', fieldLabel: 'Spoofed Label' })
+    expect(pluginReq.target).toMatchObject({ type: 'plugin', pluginId: 'validplug', pluginName: 'validplug', fieldKey: 'token', fieldLabel: 'Plugin Token' })
+    const mcpReq = mk({ type: 'mcp', serverName: 'valmcp', slot: 'env', key: 'MCP_TOKEN' })
+
+    expect((await call(`/v1/credential-requests/${sourceReq.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: 'valid-source-secret-1' }) })).status).toBe(200)
+    expect(rt.secrets.get('source:validsrc:token')).toBe('valid-source-secret-1')
+    expect((await call(`/v1/credential-requests/${pluginReq.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: 'valid-plugin-secret-2' }) })).status).toBe(200)
+    expect(rt.secrets.get('plugin:validplug:setting:token')).toBe('valid-plugin-secret-2')
+    expect((await call(`/v1/credential-requests/${mcpReq.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: 'valid-mcp-secret-3' }) })).status).toBe(200)
+    expect(rt.secrets.get('mcp:valmcp:env:MCP_TOKEN')).toBe('valid-mcp-secret-3')
+
+    // Removing the source or MCP server after the card is created makes submit fail before any secret is written.
+    const goneSource = mk({ type: 'source', sourceId: 'deletesrc', sourceTitle: 'X', fieldKey: 'token', fieldLabel: 'X' })
+    await rt.sources.unregister('deletesrc')
+    const goneSourceSubmit = await call(`/v1/credential-requests/${goneSource.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: 'deleted-source-secret-4' }) })
+    expect(goneSourceSubmit.status).toBe(404)
+    expect((await goneSourceSubmit.json() as any).error.code).toBe('missing')
+    expect(rt.secrets.get('source:deletesrc:token')).toBeUndefined()
+    expect(rt.vault.request(goneSource.id)!.status).toBe('pending')
+
+    const goneMcp = mk({ type: 'mcp', serverName: 'valmcp', slot: 'env', key: 'MCP_TOKEN' })
+    expect((await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([]) })).status).toBe(200)
+    const goneMcpSubmit = await call(`/v1/credential-requests/${goneMcp.id}/submit`, { method: 'POST', body: JSON.stringify({ secret: 'deleted-mcp-secret-5' }) })
+    expect(goneMcpSubmit.status).toBe(404)
+    expect(rt.secrets.get('mcp:valmcp:env:MCP_TOKEN')).toBeUndefined()
+  })
+
+  it('pins masked HTTP MCP headers to the full origin (blocks downgrade, port/host change and stdio to http)', async () => {
+    const secret = 'Bearer origin-secret-token'
+    const server = { name: 'originmcp', enabled: false, transport: 'http', url: 'https://mcp.origin.example/mcp', headers: { Authorization: secret }, roles: ['worker'], review: false }
+    expect((await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([server]) })).status).toBe(200)
+    expect(rt.secrets.get('mcp:originmcp:header:Authorization')).toBe(secret)
+
+    // Same origin, different path: the mask may be reused.
+    const sameOrigin = await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{ ...server, url: 'https://mcp.origin.example/v2', headers: { Authorization: '••••••' } }]) })
+    expect(sameOrigin.status).toBe(200)
+    expect(rt.secrets.get('mcp:originmcp:header:Authorization')).toBe(secret)
+
+    // https -> http downgrade, port change and host change are all refused.
+    const downgrade = await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{ ...server, url: 'http://mcp.origin.example/mcp', headers: { Authorization: '••••••' } }]) })
+    expect(downgrade.status).toBe(400)
+    expect((await downgrade.json() as any).error.code).toBe('invalid')
+    expect((await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{ ...server, url: 'https://mcp.origin.example:8443/mcp', headers: { Authorization: '••••••' } }]) })).status).toBe(400)
+    expect((await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{ ...server, url: 'https://other.origin.example/mcp', headers: { Authorization: '••••••' } }]) })).status).toBe(400)
+    // Missing URL on an HTTP server cannot reuse a masked sensitive header either.
+    const { url: _omitUrl, ...noUrl } = server
+    expect((await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{ ...noUrl, headers: { Authorization: '••••••' } }]) })).status).toBe(400)
+    expect(rt.secrets.get('mcp:originmcp:header:Authorization')).toBe(secret)
+
+    // A stdio server's stored header secret cannot be carried over to an HTTP server.
+    const stdioSecret = 'Bearer stdio-secret-token'
+    const stdioServer = { name: 'stmcp', enabled: false, transport: 'stdio', command: 'node', headers: { Authorization: stdioSecret }, roles: ['worker'], review: false }
+    expect((await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([stdioServer]) })).status).toBe(200)
+    expect(rt.secrets.get('mcp:stmcp:header:Authorization')).toBe(stdioSecret)
+    const stdioToHttp = await call('/v1/settings/mcp', { method: 'PUT', body: JSON.stringify([{
+      name: 'stmcp', enabled: false, transport: 'http', url: 'https://mcp.stdio.example/mcp', headers: { Authorization: '••••••' }, roles: ['worker'], review: false,
+    }]) })
+    expect(stdioToHttp.status).toBe(400)
+    expect((await stdioToHttp.json() as any).error.code).toBe('invalid')
+    expect(rt.secrets.get('mcp:stmcp:header:Authorization')).toBe(stdioSecret)
   })
 })

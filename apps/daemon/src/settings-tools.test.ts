@@ -466,3 +466,35 @@ describe('settings-tools (get_my_settings & update_my_settings)', () => {
     }
   })
 })
+
+describe('settings-tools credentials boundary', () => {
+  it('exposes a non-secret credential summary and never edits credentials directly', async () => {
+    const secret = 'sk-super-secret-credential-value-9876'
+    const created = rt.vault.create({
+      name: 'Linear API', service: 'linear', kind: 'api_key', hosts: ['api.linear.app'], secret,
+    })
+    const tools = settingsTools(rt)
+    const getSettings = (input: any) => tools.get_my_settings!.execute!(input, callCtx) as Promise<any>
+    const updateSettings = (input: any) => tools.update_my_settings!.execute!(input, callCtx) as Promise<any>
+
+    const all = await getSettings({ domain: 'all' })
+    expect(all.credentials).toEqual([
+      expect.objectContaining({
+        id: created.id, name: 'Linear API', service: 'linear', kind: 'api_key', hosts: ['api.linear.app'], policy: 'ask', hasSecret: true,
+      }),
+    ])
+    const serialized = JSON.stringify(all.credentials)
+    expect(serialized).not.toContain(secret)
+    expect(serialized).not.toContain('secretRef')
+    expect(serialized).not.toContain('secret_ref')
+    expect(serialized).not.toContain('secretHint')
+    expect(serialized).not.toContain('9876')
+
+    const single = await getSettings({ domain: 'credentials' })
+    expect(single.credentials).toHaveLength(1)
+
+    const refused = await updateSettings({ credentials: { id: created.id, secret: 'new-secret' } })
+    expect(refused).toMatchObject({ ok: false, open: { route: 'settings/credentials', label: '打开凭据' } })
+    expect(rt.vault.secretOf(created.id)).toBe(secret)
+  })
+})

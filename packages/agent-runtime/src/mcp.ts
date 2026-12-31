@@ -7,7 +7,9 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { isSecretEnvName } from '@nuonuo/models'
 import { jsonSchema, tool, type ToolSet } from 'ai'
+import { createHash } from 'node:crypto'
 import pkg from '../package.json' with { type: 'json' }
 import type { Blobs } from './blobs'
 
@@ -40,11 +42,28 @@ interface Connection { config: McpServerConfig; client?: Client; status: McpStat
 export const mcpToolName = (server: string, name: string) => `mcp_${server}_${name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
 const resolveEnv = (value: string, env: NodeJS.ProcessEnv) => value.replace(/\$\{(\w+)\}/g, (_, name) => env[name] ?? '')
 
+/** The masked placeholder kept in SQLite KV / GET responses for secrets that live in the SecretStore. */
+export const MCP_SECRET_MASK = '••••••'
+export const mcpSecretRef = (server: string, slot: 'env' | 'header', key: string) => `mcp:${server}:${slot}:${key}`
+const SECRET_HEADER = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key)$/i
+const SECRET_HEADER_HINT = /(token|secret|key|password|credential|auth)/i
+
+/** Whether a configured MCP env/header key carries a secret value that belongs in the SecretStore. */
+export function isSecretMcpKey(slot: 'env' | 'header', key: string, value?: string): boolean {
+  if (slot === 'env') return isSecretEnvName(key, value)
+  return SECRET_HEADER.test(key) || SECRET_HEADER_HINT.test(key)
+}
+
+export interface McpManagerOptions {
+  /** Resolves a masked secret (`'••••••'`) at connect time: ref is `mcp:<server>:<env|header>:<key>`. */
+  resolveSecret?: (ref: string) => string | undefined
+}
+
 export class McpManager {
   private connections = new Map<string, Connection>()
   private syncQueue: Promise<void> = Promise.resolve()
 
-  constructor(private config: () => McpServerConfig[], private blobs: Blobs, private env: NodeJS.ProcessEnv = process.env) {}
+  constructor(private config: () => McpServerConfig[], private blobs: Blobs, private env: NodeJS.ProcessEnv = process.env, private options: McpManagerOptions = {}) {}
 
   /** Connects enabled servers and drops the ones that were removed, disabled or changed. */
   async sync(): Promise<McpStatus[]> {
@@ -57,10 +76,44 @@ export class McpManager {
     const wanted = new Map(this.config().filter(c => c.enabled).map(c => [c.name, c]))
     for (const [name, conn] of this.connections) {
       const next = wanted.get(name)
-      if (!next || JSON.stringify(next) !== conn.key) { await conn.client?.close().catch(() => {}); this.connections.delete(name) }
+      if (!next || this.keyOf(next) !== conn.key) { await conn.client?.close().catch(() => {}); this.connections.delete(name) }
     }
     await Promise.all([...wanted.values()].filter(c => !this.connections.has(c.name)).map(c => this.connect(c)))
     return this.status()
+  }
+
+  /** Resolves a masked value from the SecretStore without expanding `${ENV}` inside the secret itself. */
+  private resolveMasked(server: string, slot: 'env' | 'header', key: string, value: string): string | undefined {
+    if (value !== MCP_SECRET_MASK || !this.options.resolveSecret) return undefined
+    return this.options.resolveSecret(mcpSecretRef(server, slot, key))
+  }
+
+  /** Connection identity: config plus a digest of resolved masked secrets, so rotating a key reconnects without logging it. */
+  private keyOf(config: McpServerConfig): string {
+    const parts: string[] = []
+    for (const slot of ['env', 'header'] as const) {
+      const entries = slot === 'env' ? config.env : config.headers
+      for (const [key, value] of Object.entries(entries ?? {})) {
+        if (value === MCP_SECRET_MASK) parts.push(`${slot}:${key}=${this.resolveMasked(config.name, slot, key, value) ?? ''}`)
+      }
+    }
+    const digest = parts.length ? createHash('sha256').update(parts.sort().join('\n')).digest('hex') : ''
+    return `${JSON.stringify(config)}|${digest}`
+  }
+
+  /**
+   * Whether a configured MCP server currently has this secret slot: the server must exist in the live config,
+   * the slot must match its transport (stdio: env, http: header), the key must already be present in that map, and
+   * the key must classify as a secret.
+   */
+  credentialField(serverName: string, slot: 'env' | 'header', key: string): boolean {
+    const server = this.config().find(s => s.name === serverName)
+    if (!server) return false
+    if (server.transport === 'stdio' && slot !== 'env') return false
+    if (server.transport === 'http' && slot !== 'header') return false
+    const entries = slot === 'env' ? server.env : server.headers
+    if (!entries || !Object.hasOwn(entries, key)) return false
+    return isSecretMcpKey(slot, key)
   }
 
   status(): McpStatus[] {
@@ -108,19 +161,23 @@ export class McpManager {
   }
 
   private async connect(config: McpServerConfig): Promise<void> {
-    const conn: Connection = { config, key: JSON.stringify(config), status: { name: config.name, state: 'connecting', tools: [] } }
+    const conn: Connection = { config, key: this.keyOf(config), status: { name: config.name, state: 'connecting', tools: [] } }
     this.connections.set(config.name, conn)
     const client = new Client({ name: 'nuonuo', version: pkg.version })
     const expand = config.expandEnv !== false
     const resolveValue = (value: string) => expand ? resolveEnv(value, this.env) : value
+    const resolveSlot = (slot: 'env' | 'header', key: string, value: string) => {
+      const masked = this.resolveMasked(config.name, slot, key, value)
+      return masked !== undefined ? masked : resolveValue(value)
+    }
     try {
       if (config.transport === 'stdio') {
         if (!config.command) throw new Error('stdio 服务需要 command')
-        const env = { ...getDefaultEnvironment(), ...Object.fromEntries(Object.entries(config.env ?? {}).map(([k, v]) => [k, resolveValue(v)])) }
+        const env = { ...getDefaultEnvironment(), ...Object.fromEntries(Object.entries(config.env ?? {}).map(([k, v]) => [k, resolveSlot('env', k, v)])) }
         await client.connect(new StdioClientTransport({ command: config.command, args: config.args ?? [], env, stderr: 'ignore', ...(config.cwd ? { cwd: config.cwd } : {}) }), { timeout: 30_000 })
       } else {
         if (!config.url) throw new Error('HTTP 服务需要 url')
-        const headers = Object.fromEntries(Object.entries(config.headers ?? {}).map(([k, v]) => [k, resolveValue(v)]))
+        const headers = Object.fromEntries(Object.entries(config.headers ?? {}).map(([k, v]) => [k, resolveSlot('header', k, v)]))
         await client.connect(new StreamableHTTPClientTransport(new URL(config.url), { requestInit: { headers } }), { timeout: 30_000 })
       }
       const { tools } = await client.listTools(undefined, { timeout: 30_000 })

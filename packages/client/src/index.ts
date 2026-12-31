@@ -231,6 +231,64 @@ export interface DigestMatter {
   kind: 'price' | 'feed'; checkedAt: number; version: number; status: string
 }
 
+export type CredentialKind = 'api_key' | 'login'
+export type CredentialPolicy = 'ask' | 'always'
+export type CredentialGrantScope = 'once' | 'always'
+export interface CredentialAuthConfig { scheme: 'bearer' | 'header' | 'basic'; headerName?: string }
+
+/** Non-secret metadata of a saved credential; secret values never leave the server's encrypted store. */
+export interface CredentialView {
+  id: string
+  name: string
+  service: string
+  kind: CredentialKind
+  account: string | null
+  hosts: string[]
+  authConfig: CredentialAuthConfig
+  policy: CredentialPolicy
+  secretHint: string
+  hasSecret: boolean
+  lastUsedAt: number | null
+  createdAt: number
+  updatedAt: number
+}
+
+/** The deterministic target of a secure credential input card (`crq_*`). */
+export type CredentialTarget =
+  | { type: 'vault'; kind: CredentialKind; name: string; service: string; hosts: string[]; authConfig?: CredentialAuthConfig; credentialId?: string }
+  | { type: 'source'; sourceId: string; sourceTitle: string; fieldKey: string; fieldLabel: string }
+  | { type: 'plugin'; pluginId: string; pluginName: string; fieldKey: string; fieldLabel: string }
+  | { type: 'mcp'; serverName: string; slot: 'env' | 'header'; key: string }
+
+export interface CredentialRequestView {
+  id: string
+  conversationId: string
+  ticketId: string | null
+  sessionId: string | null
+  title: string
+  reason: string
+  target: CredentialTarget
+  accountPreset: string | null
+  status: string
+  grantScope: CredentialGrantScope | null
+  credentialId: string | null
+  resolvedSummary: string | null
+  decidedBy: string | null
+  createdAt: number
+  resolvedAt: number | null
+  /** True only for an admin device when the request is still pending. */
+  canSubmit?: boolean
+}
+
+export interface CredentialsResponse {
+  credentials: CredentialView[]
+  connections: {
+    providersCount: number
+    authorizedSources: { id: string; title: string; account?: string }[]
+    mcpCount: number
+  }
+}
+
 export interface Message {
   id: string
   conversationId: string
@@ -239,6 +297,7 @@ export interface Message {
   content: string
   createdAt: number
   surface?: NuonuoSurface | null
+  credentialRequest?: CredentialRequestView | null
   meta?: { followup?: FollowupResultMeta; [k: string]: unknown }
   attachments: Attachment[]
   taskId: string | null
@@ -265,6 +324,8 @@ export interface Approval {
   createdAt: number
   card?: unknown
   standing?: boolean
+  /** True when this approval asks to use a saved credential (仅本次 / 永久允许). */
+  credentialUse?: boolean
   /** AC-11b deterministic facts extracted by review.ts (never model-generated). */
   details?: ApprovalDetails | null
 }
@@ -295,6 +356,8 @@ export interface V1StateSnapshot {
   router: { state: 'running' | 'idle' }
   activeTickets: V1StateTicketSummary[]
   pendingApprovals: Approval[]
+  /** Pending secure credential input cards (optional for older servers). */
+  pendingCredentialRequests?: CredentialRequestView[]
 }
 
 export type StepIconKind = 'file' | 'terminal' | 'web' | 'settings' | 'memory' | 'error' | 'check'
@@ -358,6 +421,8 @@ export interface Ticket {
   followup?: TicketFollowupSummary
   /** True for a restricted Gmail follow-up task (optional for older servers). */
   followupTask?: boolean
+  /** Secure credential input cards attached to this task (optional for older servers). */
+  credentialRequests?: CredentialRequestView[]
 }
 
 export interface TicketDetail {
@@ -792,6 +857,40 @@ export class NuonuoClient {
 
   decide(id: string, approve: boolean, opts: { note?: string; scope?: 'once' | 'task' | 'always' } = {}): Promise<{ approval: Approval }> {
     return this.request('POST', `/approvals/${encodeURIComponent(id)}`, { approve, ...opts })
+  }
+
+  /** Saved credentials (non-secret metadata) and read-only connection counts; admin devices only. */
+  listCredentials(): Promise<CredentialsResponse> {
+    return this.request<CredentialsResponse>('GET', '/credentials')
+  }
+
+  /** Saves a new credential; the secret goes straight to the encrypted store and is never echoed back. */
+  async createCredential(input: {
+    name: string; service: string; kind: CredentialKind; account?: string | null; hosts: string[]
+    authConfig?: CredentialAuthConfig; policy?: CredentialPolicy; secret: string
+  }): Promise<CredentialView> {
+    return (await this.request<{ credential: CredentialView }>('POST', '/credentials', input)).credential
+  }
+
+  async updateCredential(id: string, patch: {
+    name?: string; service?: string; account?: string | null; hosts?: string[]
+    authConfig?: CredentialAuthConfig; policy?: CredentialPolicy; secret?: string
+  }): Promise<CredentialView> {
+    return (await this.request<{ credential: CredentialView }>('PATCH', `/credentials/${encodeURIComponent(id)}`, patch)).credential
+  }
+
+  async deleteCredential(id: string): Promise<void> {
+    await this.request('DELETE', `/credentials/${encodeURIComponent(id)}`)
+  }
+
+  /** Submits a secure credential input card (admin only); `grant` defaults to `once` on the server. */
+  submitCredentialRequest(id: string, input: { account?: string; secret: string; grant?: CredentialGrantScope }): Promise<{ request: CredentialRequestView; credential?: CredentialView }> {
+    return this.request('POST', `/credential-requests/${encodeURIComponent(id)}/submit`, input)
+  }
+
+  /** Cancels a secure credential input card (admin only). */
+  cancelCredentialRequest(id: string, reason?: string): Promise<{ request: CredentialRequestView }> {
+    return this.request('POST', `/credential-requests/${encodeURIComponent(id)}/cancel`, reason ? { reason } : {})
   }
 
   /** Fetches the active Nuonuo Surface Catalog metadata (`surfaces.v1`). */

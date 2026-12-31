@@ -2,13 +2,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, Server } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { api, type McpServer, type McpStatus } from '../api'
+import { api, formatKeyValueLines, parseKeyValueLines, type McpServer, type McpStatus } from '../api'
 import { Area, Block, Btn, Choice, Page, Pill, Row, Section, TextInput, Toggle } from './kit'
 import { tx } from '../i18n'
 
 const blank = (): McpServer => ({ name: '', enabled: true, transport: 'stdio', command: 'npx', args: [], env: {}, roles: ['worker'], review: true })
-const kv = (o?: Record<string, string>) => Object.entries(o ?? {}).map(([k, v]) => `${k}=${v}`).join('\n')
-const parseKv = (s: string) => Object.fromEntries(s.split('\n').map(l => l.trim()).filter(l => l.includes('=')).map(l => [l.slice(0, l.indexOf('=')).trim(), l.slice(l.indexOf('=') + 1).trim()]))
 const STATE: Record<McpStatus['state'], { tone: 'ok' | 'danger' | 'warn' | 'neutral'; label: string }> = {
   connected: { tone: 'ok', label: tx('已连接') }, error: { tone: 'danger', label: tx('异常') }, connecting: { tone: 'warn', label: tx('连接中') }, off: { tone: 'neutral', label: tx('已关闭') },
 }
@@ -58,8 +56,8 @@ export function Mcp({ item }: { item?: string }) {
         </>}
       <Block>
         <div className="text-sm">{s.transport === 'stdio' ? tx('环境变量') : tx('请求头')}</div>
-        <div className="mt-0.5 mb-2 text-xs text-muted">{tx('每行一个 KEY=VALUE；值可以写成 {0}，从本机服务的环境变量读，不用把密钥写进设置', '${NAME}')}</div>
-        <Area className="min-h-[56px] font-mono" value={kv(s.transport === 'stdio' ? s.env : s.headers)} onChange={e => set(s.transport === 'stdio' ? { env: parseKv(e.target.value) } : { headers: parseKv(e.target.value) })} />
+        <div className="mt-0.5 mb-2 text-xs text-muted">{tx('每行一个 KEY=VALUE；值可以写成 {0}，从本机服务的环境变量读。敏感值保存后显示为 {1}，保持不变即可保留原密钥。', '${NAME}', '••••••')}</div>
+        <Area className="min-h-[56px] font-mono" value={formatKeyValueLines(s.transport === 'stdio' ? s.env : s.headers)} onChange={e => set(s.transport === 'stdio' ? { env: parseKeyValueLines(e.target.value) } : { headers: parseKeyValueLines(e.target.value) })} />
       </Block>
       <Row label={tx('允许任务调用')}><Toggle label={tx('允许任务调用')} checked={s.roles.includes('worker')} onChange={on => role('worker', on)} /></Row>
       <Row label={tx('允许主聊调用')} sub={tx('可在主聊中直接调用')}><Toggle label={tx('允许主聊调用')} checked={s.roles.includes('router')} onChange={on => role('router', on)} /></Row>

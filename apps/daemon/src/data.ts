@@ -78,6 +78,8 @@ export function pruneChats(store: Store, main: string, open: (conversationId: st
 const TABLES: { name: string; drop?: string[] }[] = [
   { name: 'conversations' }, { name: 'messages' }, { name: 'memories', drop: ['embedding'] }, { name: 'goals' }, { name: 'goal_log' },
   { name: 'feed' }, { name: 'routines' }, { name: 'artifacts' }, { name: 'tickets' }, { name: 'reports' }, { name: 'audit_log' },
+  // Credential metadata only: secret values live in the SecretStore, and even the reference column is omitted.
+  { name: 'credentials', drop: ['secret_ref'] }, { name: 'credential_requests' },
 ]
 
 /** Everything that is the owner's, as plain rows. Model provider keys stay in the keychain and are not part of it. */

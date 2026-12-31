@@ -114,6 +114,20 @@ export interface IncomingTrigger {
   thread: { title: string; url?: string; meta?: Record<string, unknown> }
 }
 
+/** A saved user credential: an API key/token or a site login. Secrets live only in the SecretStore. */
+export type CredentialKind = 'api_key' | 'login'
+/** `ask` (default): ask before every use; `always`: remembered allow inside the exact bound hosts (never write/spending). */
+export type CredentialPolicy = 'ask' | 'always'
+export interface CredentialAuthConfig { scheme: 'bearer' | 'header' | 'basic'; headerName?: string }
+export type CredentialGrantScope = 'once' | 'always'
+
+/** The deterministic target of a credential input request (server-validated, rendered verbatim by the client card). */
+export type CredentialTarget =
+  | { type: 'vault'; kind: CredentialKind; name: string; service: string; hosts: string[]; authConfig?: CredentialAuthConfig; credentialId?: string }
+  | { type: 'source'; sourceId: string; sourceTitle: string; fieldKey: string; fieldLabel: string }
+  | { type: 'plugin'; pluginId: string; pluginName: string; fieldKey: string; fieldLabel: string }
+  | { type: 'mcp'; serverName: string; slot: 'env' | 'header'; key: string }
+
 /** What the engine needs from the source registry. */
 export interface SourcePort {
   /** May this actor ask for work on this source? (The owner's own identity there, or an allowlisted account.) */

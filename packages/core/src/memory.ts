@@ -37,7 +37,7 @@ export const WRITE_AT = 0.8
 export const REVIEW_AT = 0.5
 const EPISODIC_DAYS = 30
 const PROFILE_PROMPT_CHARS = 2_500
-const SECRET = /(sk-[\w-]{10,}|gh[pousr]_\w{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|xox[abp]-[\w-]{10,})/
+const SECRET = /(sk-[\w-]{10,}|gh[pousr]_\w{20,}|github_pat_[\w-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|ntn_[\w-]{20,}|glpat-[\w-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|xox[abpsr]-[\w-]{10,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|Basic\s+[A-Za-z0-9+/=]{16,})/
 /** Unmistakable high-arousal venting / rage: sweeping claims blurted out in anger wait in pending memory for confirmation. */
 const HEATED_OUTBURST = /(气死|烦死|受不了了|崩溃了|滚蛋|去死|妈的|卧槽|真垃圾|太垃圾|破玩意|废物|绝望了|tmd|wtf|fuck\s+(this|it|off)|pissed\s+off|furious)/i
 const LASTING_MARKER = /(以后|今后|往后|每次|一直|永远|长期|默认都|from\s+now\s+on|always)/i
