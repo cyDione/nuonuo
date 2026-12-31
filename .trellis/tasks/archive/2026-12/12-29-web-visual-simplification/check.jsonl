@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/web/frontend/index.md", "reason": "前端整体复核入口"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "构建、聊天自适应、性能与测试守卫"}
+{"file": ".trellis/spec/web/frontend/state-and-routing.md", "reason": "现有快捷键、深链、草稿和选中状态"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "检查高风险审批、浏览器只读与接管语义"}
+{"file": ".trellis/spec/web/frontend/network-and-auth.md", "reason": "登录、连接和受限媒体不回归"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "镜像、双语词条与占位符守卫"}
+{"file": ".trellis/tasks/12-29-web-visual-simplification/research/web-surfaces.md", "reason": "逐入口检查 AC01 至 AC08 的覆盖"}

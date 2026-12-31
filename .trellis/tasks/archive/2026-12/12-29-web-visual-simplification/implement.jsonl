@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/web/frontend/index.md", "reason": "全站 Web 开发前阅读和结构边界"}
+{"file": ".trellis/spec/web/frontend/directory-structure.md", "reason": "页面与共享组件归属，懒加载和桌面共用产物"}
+{"file": ".trellis/spec/web/frontend/state-and-routing.md", "reason": "分组开合状态、深链及搜索恢复"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "设置静态化、权限与预览、审批和生成式卡片隔离"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "保持设置镜像、中文词条与英文占位符一致"}
+{"file": ".trellis/spec/web/frontend/network-and-auth.md", "reason": "保持认证、会话、文件预览和传输约束"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "消息性能、视口预算、纯函数测试与按需拆包"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "核对跨层影响，保持协议与后端边界"}
+{"file": ".trellis/tasks/12-29-web-visual-simplification/research/web-surfaces.md", "reason": "全站页面盘点及改动证据"}

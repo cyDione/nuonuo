@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/web/frontend/index.md", "reason": "Web 端验收检查清单"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "校验纯逻辑测试覆盖、防卡顿护栏与禁用事项"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "校验 SurfaceView 与审批卡片隔离未受宽度调整破坏"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "校验 i18n 与单行镜像类型守卫"}
