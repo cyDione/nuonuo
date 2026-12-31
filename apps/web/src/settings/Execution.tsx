@@ -3,7 +3,7 @@
  * blocked commands, and the regex shortcuts the reviewer applies before thinking. The rules in your own words and who decides
  * live in the right pane's 权限; the record of every decision in 数据和隐私 · 原始记录.
  * 执行环境 (Figma 32): whether commands run on the cloud computer (default when one is connected) or on this machine, the
- * computer's state with 叫醒, and the browsers 糯糯 has open there. Provider settings (API key, machine) stay in 插件.
+ * computer's state with 唤醒, and the browsers 糯糯 has open there. Provider settings (API key, machine) stay in 插件.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
@@ -11,6 +11,9 @@ import { ChevronDown, ChevronRight, Cloud, Globe, Puzzle } from 'lucide-react'
 import { api, safeExternalUrl, type ComputerBrowser, type ComputerView, type ExecutionSettings, type ReviewSettings } from '../api'
 import { Area, Block, Btn, Choice, NumberInput, Page, Pill, Row, SaveBar, Section, TextInput } from './kit'
 import { tx } from '../i18n'
+
+const narrowRow = 'max-sm:flex-wrap max-sm:gap-y-2 max-sm:[&>*:last-child]:w-full max-sm:[&>*:last-child]:justify-start'
+const narrowChoice = 'max-sm:!w-full max-sm:[&>button]:!min-w-0 max-sm:[&>button]:!h-auto max-sm:[&>button]:!whitespace-normal max-sm:[&>button]:!px-1.5 max-sm:[&>button]:!py-1 max-sm:[&>button]:!leading-4'
 
 export function Execution() {
   const qc = useQueryClient()
@@ -26,19 +29,19 @@ export function Execution() {
   const sandbox = (patch: Partial<ExecutionSettings['sandbox']>) => setDraft({ ...draft, sandbox: { ...draft.sandbox, ...patch } })
   return <Page title={tx('安全和执行')}>
     <Environment value={draft.environment ?? 'auto'} onChange={environment => setDraft({ ...draft, environment })} />
-    <Section title={tx('任务')} foot={tx('每件事有自己的工作目录。它能碰哪些已有的文件夹，在右侧栏「权限」里管。')}>
-      <Row label={tx('同时执行的任务数')} sub={tx('另外总给你的消息留 1 个名额')}><NumberInput min={1} max={16} {...num('maxWorkers')} aria-label={tx('同时执行的任务数')} /></Row>
-      <Row label={tx('命令转到后台前等多久')} sub={tx('超过后命令在后台继续，任务先忙别的')}><NumberInput min={1} max={600} suffix={tx('秒')} className="w-[96px]" {...num('foregroundSeconds')} aria-label={tx('命令转到后台前等多久')} /></Row>
-      <Row label={tx('单条命令最多跑多久')}><NumberInput min={1} suffix={tx('分钟')} className="w-[108px]" {...num('timeoutMinutes')} aria-label={tx('单条命令最多跑多久')} /></Row>
+    <Section title={tx('任务')} foot={tx('每个任务使用独立工作目录。文件夹访问权限在右侧「权限」中设置。')}>
+      <Row label={tx('同时执行的任务数')} sub={tx('始终为消息保留 1 个并发名额')}><NumberInput min={1} max={16} {...num('maxWorkers')} aria-label={tx('同时执行的任务数')} /></Row>
+      <Row className={narrowRow} label={tx('命令转入后台等待时间')} sub={tx('超过后命令在后台继续，任务继续处理其他工作')}><NumberInput min={1} max={600} suffix={tx('秒')} className="w-[96px]" {...num('foregroundSeconds')} aria-label={tx('命令转入后台等待时间')} /></Row>
+      <Row className={narrowRow} label={tx('单条命令超时时间')}><NumberInput min={1} suffix={tx('分钟')} className="w-[108px]" {...num('timeoutMinutes')} aria-label={tx('单条命令超时时间')} /></Row>
     </Section>
-    <Section title={tx('Docker 沙箱')} foot={tx('在容器里跑任务的命令，容器只看得到任务自己的目录。')}>
-      <Row label={tx('在沙箱里跑')}>
-        <Choice label={tx('在沙箱里跑')} value={draft.sandbox.mode} onChange={mode => sandbox({ mode })} options={[{ id: 'off', label: tx('关闭') }, { id: 'external', label: tx('外部来的任务') }, { id: 'all', label: tx('所有任务') }]} />
+    <Section title={tx('Docker 沙箱')} foot={tx('沙箱可访问任务工作目录、已授权文件夹（按授权读写）和只读上传文件。')}>
+      <Row className={narrowRow} label={tx('适用范围')}>
+        <Choice label={tx('适用范围')} value={draft.sandbox.mode} onChange={mode => sandbox({ mode })} options={[{ id: 'off', label: tx('关闭') }, { id: 'external', label: tx('外部来源任务') }, { id: 'all', label: tx('所有任务') }]} className={narrowChoice} />
       </Row>
-      <Row label={tx('镜像')}><TextInput className="font-mono" value={draft.sandbox.image} onChange={e => sandbox({ image: e.target.value })} /></Row>
-      <Row label={tx('网络')}><Choice label={tx('网络')} value={draft.sandbox.network} onChange={network => sandbox({ network })} options={[{ id: 'bridge', label: tx('允许联网') }, { id: 'none', label: tx('断网') }]} /></Row>
+      <Row className={narrowRow} label={tx('镜像')}><TextInput className="font-mono max-sm:!w-full" value={draft.sandbox.image} onChange={e => sandbox({ image: e.target.value })} /></Row>
+      <Row className={narrowRow} label={tx('网络')}><Choice label={tx('网络')} value={draft.sandbox.network} onChange={network => sandbox({ network })} options={[{ id: 'bridge', label: tx('允许联网') }, { id: 'none', label: tx('断网') }]} className={narrowChoice} /></Row>
     </Section>
-    <Section title={tx('禁止的命令')} foot={tx('按命令名拦下，防明显的误操作；这不是安全边界，真正的把关在右侧栏「权限」的规则里。')}>
+    <Section title={tx('禁止的命令')} foot={tx('按命令名拦截明显误操作，不构成隔离边界；详细权限规则在右侧「权限」中设置。')}>
       <Block>
         <div className="mb-2.5 text-sm">{tx('每行一个命令名')}</div>
         <Area className="font-mono" value={blocked} onChange={e => setBlocked(e.target.value)} />
@@ -54,16 +57,16 @@ function Environment({ value, onChange }: { value: 'auto' | 'local'; onChange(v:
   const list = useQuery({ queryKey: ['computers'], queryFn: () => api.get<{ computers: ComputerView[] }>('/computers'), refetchInterval: 30_000 })
   if (!list.data) return null
   const computers = list.data.computers
-  if (!computers.length) return <Section title={tx('执行环境')} foot={tx('云电脑是糯糯自己的一台云端 Linux 机器：上网、装软件、跑 docker，同时开好几个浏览器都在那边做。')}>
-    <Row label={tx('命令在哪里跑')} sub={tx('还没有云电脑：装一个云电脑插件（比如 Instabox），糯糯就有自己的机器')}>
-      <Choice label={tx('命令在哪里跑')} value="local" onChange={() => {}} options={[{ id: 'auto', label: tx('云电脑') }, { id: 'local', label: tx('本机') }]} className="pointer-events-none opacity-60" />
+  if (!computers.length) return <Section title={tx('执行环境')} foot={tx('云电脑提供 Linux 环境，可联网、安装软件、运行 Docker，并支持多个浏览器。')}>
+    <Row className={narrowRow} label={tx('命令执行位置')} sub={tx('请先安装云电脑插件（如 Instabox）。')}>
+      <Choice label={tx('命令执行位置')} value="local" onChange={() => {}} options={[{ id: 'auto', label: tx('云电脑') }, { id: 'local', label: tx('本机') }]} className="pointer-events-none opacity-60 max-sm:w-full" />
     </Row>
-    <Row href="#/settings/plugins" icon={<Puzzle size={17} />} label={tx('装一个云电脑插件')} sub={<>{tx('在「插件 → 安装插件」里填')} <span className="font-mono">cyDione/nuonuo/tree/main/plugins/instabox</span></>} />
+    <Row href="#/settings/plugins" icon={<Puzzle size={17} />} label={tx('安装云电脑插件')} sub={<>{tx('在「插件 → 安装插件」里填')} <span className="font-mono">cyDione/nuonuo/tree/main/plugins/instabox</span></>} />
   </Section>
   const anyDesktop = computers.some(c => Boolean(c.capabilities?.desktop))
-  return <Section title={tx('执行环境')} foot={anyDesktop ? tx('云电脑空闲时会自己休眠，点「打开桌面」也会自动叫醒它。API key 在「插件」里对应插件的设置里改。') : tx('云电脑空闲时会自己休眠，用之前糯糯会先叫醒它。API key 和用哪台机器在「插件」里对应插件的设置里改。')}>
-    <Row label={tx('命令在哪里跑')} sub={value === 'local' ? tx('任务的命令在你的电脑上跑；需要上网、docker 时还能用云电脑') : tx('任务的命令默认在云电脑上跑：能上网、用 docker，碰不到你的文件夹')}>
-      <Choice label={tx('命令在哪里跑')} value={value} onChange={onChange} options={[{ id: 'auto', label: tx('云电脑') }, { id: 'local', label: tx('本机') }]} />
+  return <Section title={tx('执行环境')} foot={anyDesktop ? tx('空闲时休眠，打开桌面时唤醒。API key 在「插件」设置。') : tx('空闲时休眠，使用前唤醒。API key 和设备在「插件」设置。')}>
+    <Row className={narrowRow} label={tx('命令执行位置')} sub={value === 'local' ? tx('任务命令在本机运行；需要联网或 Docker 时可使用云电脑') : tx('任务命令默认在云电脑运行，可联网并使用 Docker，无法访问本机文件夹')}>
+      <Choice label={tx('命令执行位置')} value={value} onChange={onChange} options={[{ id: 'auto', label: tx('云电脑') }, { id: 'local', label: tx('本机') }]} className="max-sm:w-full" />
     </Row>
     {computers.map(c => <Computer key={c.id} computer={c} />)}
   </Section>
@@ -86,19 +89,19 @@ function Computer({ computer: c }: { computer: ComputerView }) {
   const browsers = useQuery({ queryKey: ['computer-browsers', c.id], queryFn: () => api.get<{ browsers: ComputerBrowser[]; asleep?: boolean }>(`/computers/${encodeURIComponent(c.id)}/browsers`), enabled: ready, refetchInterval: open ? 15_000 : false })
   const close = useMutation({ mutationFn: (name: string) => api.post(`/computers/${encodeURIComponent(c.id)}/browsers/${encodeURIComponent(name)}/close`, {}), onSettled: () => qc.invalidateQueries({ queryKey: ['computer-browsers', c.id] }) })
   const minutes = c.retryAfterSeconds ? Math.max(1, Math.ceil(c.retryAfterSeconds / 60)) : 0
-  const status = wake.isPending || c.state === 'waking' ? <Pill tone="warn">{tx('正在叫醒')}</Pill>
+  const status = wake.isPending || c.state === 'waking' ? <Pill tone="warn">{tx('正在唤醒')}</Pill>
     : ready ? <Pill tone="ok">{tx('在线')}</Pill>
-    : c.state === 'unconfigured' ? <><Pill tone="danger">{tx('还没设置好')}</Pill><a href="#/settings/plugins" className="inline-flex h-[28px] items-center rounded-[8px] border border-line bg-card px-3 text-[13px] font-medium hover:border-faint">{tx('去设置')}</a></>
+    : c.state === 'unconfigured' ? <><Pill tone="danger">{tx('未配置')}</Pill><a href="#/settings/plugins" className="inline-flex h-[28px] items-center rounded-[8px] border border-line bg-card px-3 text-[13px] font-medium hover:border-faint">{tx('去设置')}</a></>
     : minutes ? <Pill tone="warn">{tx('冷却中 · {0} 分钟后可用', minutes)}</Pill>
-    : c.state === 'error' ? <><Pill tone="danger">{tx('连不上')}</Pill><Btn onClick={() => wake.mutate()}>{tx('重试')}</Btn></>
-    : <><Pill>{c.state === 'off' ? tx('关机') : tx('休眠中')}</Pill><Btn onClick={() => wake.mutate()}>{tx('叫醒')}</Btn></>
+    : c.state === 'error' ? <><Pill tone="danger">{tx('连接失败')}</Pill><Btn onClick={() => wake.mutate()}>{tx('重试')}</Btn></>
+    : <><Pill>{c.state === 'off' ? tx('关机') : tx('休眠中')}</Pill><Btn onClick={() => wake.mutate()}>{tx('唤醒')}</Btn></>
   const actionError = (openDesktop.error as Error | null)?.message ?? (wake.error as Error | null)?.message
-  const sub = c.state === 'unconfigured' || c.state === 'error' ? actionError ?? c.detail ?? tx('在插件设置里填上 API key')
-    : actionError ?? [c.name, tx('糯糯的空间 {0}', c.workspace)].filter(Boolean).join(' · ')
+  const sub = c.state === 'unconfigured' || c.state === 'error' ? actionError ?? c.detail ?? tx('请在插件设置中配置 API Key')
+    : actionError ?? [c.name, tx('工作区 {0}', c.workspace)].filter(Boolean).join(' · ')
   const list = browsers.data?.browsers ?? []
   const tabs = list.reduce((n, b) => n + b.tabs.length, 0)
   return <>
-    <Row icon={<Cloud size={17} />} label={c.title} sub={<span className={openDesktop.error ? 'line-clamp-1 text-danger' : 'line-clamp-1'}>{sub}</span>}>
+    <Row className={narrowRow} icon={<Cloud size={17} />} label={c.title} sub={<span className={openDesktop.error ? 'line-clamp-1 text-danger' : 'line-clamp-1'}>{sub}</span>}>
       {status}
       {hasDesktop && c.state !== 'unconfigured' && (
         <Btn onClick={() => openDesktop.mutate()} disabled={openDesktop.isPending || Boolean(minutes)}>
@@ -110,8 +113,8 @@ function Computer({ computer: c }: { computer: ComputerView }) {
       <button type="button" onClick={() => ready && setOpen(o => !o)} aria-expanded={ready ? open : undefined} disabled={!ready}
         className="flex min-h-[52px] w-full items-center gap-3 py-2.5 text-left disabled:cursor-default">
         <span className="flex size-5 shrink-0 items-center justify-center"><Globe size={17} /></span>
-        <span className="min-w-0 flex-1"><span className="block text-sm">{tx('糯糯的浏览器')}</span><span className="mt-0.5 block text-xs text-muted">{hasDesktop ? tx('在云电脑桌面上打开，可在右侧栏「浏览器」查看或接管') : tx('无头运行，不会出现在你的桌面上')}</span></span>
-        <span className="shrink-0 text-[13px] text-muted">{!ready ? tx('机器醒着时才看得到') : browsers.isLoading ? '…' : list.length ? tx('{0} 个浏览器 · {1} 个标签页', list.length, tabs) : tx('没有开着的')}</span>
+        <span className="min-w-0 flex-1"><span className="block text-sm">{tx('浏览器')}</span><span className="mt-0.5 block text-xs text-muted">{hasDesktop ? tx('云桌面中打开，右侧「浏览器」可查看或接管') : tx('无头运行，不显示在本机桌面')}</span></span>
+        <span className="shrink-0 text-[13px] text-muted">{!ready ? tx('在线后可查看') : browsers.isLoading ? '…' : list.length ? tx('{0} 个浏览器 · {1} 个标签页', list.length, tabs) : tx('无打开的浏览器')}</span>
         {ready && (open ? <ChevronDown size={16} className="shrink-0 text-faint" /> : <ChevronRight size={16} className="shrink-0 text-faint" />)}
       </button>
       {open && ready && list.map(b => <Block key={b.name} className="pl-8">
@@ -153,7 +156,7 @@ function Patterns() {
       placeholder={key === 'allow' ? '^git push origin nuonuo/' : 'push .*\\b(main|master)\\b'} /></Block>}
   </>
   return <>
-    <Section title={tx('审核捷径')} foot={tx('命令对上这些正则时不再交给审核模型。读取密码和密钥的命令一律禁止，不能改。')}>
+    <Section title={tx('审核匹配规则')} foot={tx('匹配这些正则的命令将跳过模型审核。读取密码和密钥的命令始终禁止，无法修改。')}>
       {regex('allow', tx('直接放行'))}
       {regex('deny', tx('直接拦截'))}
     </Section>

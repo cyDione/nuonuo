@@ -30,7 +30,7 @@ const PAGES: { id: Page; label: string; icon: LucideIcon; path: string }[] = [
   { id: 'activity', label: tx('动态'), icon: Newspaper, path: '/activity' },
   { id: 'ideas', label: tx('点子'), icon: Lightbulb, path: '/ideas' },
   { id: 'goals', label: tx('目标'), icon: Target, path: '/goals' },
-  { id: 'library', label: tx('成果'), icon: Package, path: '/library' },
+  { id: 'library', label: tx('文件'), icon: Package, path: '/library' },
 ]
 
 export function More({ route }: { route: Route }) {
@@ -71,7 +71,7 @@ export function More({ route }: { route: Route }) {
         className="z-50 w-[216px] rounded-2xl border border-line bg-panel p-1.5 shadow-[0_12px_40px_-12px_rgb(0_0_0/0.22)] outline-none">
         <div ref={list} onKeyDown={onKeyDown} className="flex flex-col gap-0.5">
           {PAGES.map(p => <Row key={p.id} icon={p.icon} label={p.label} on={p.id === current} meta={news[p.id]} dot={!!news[p.id]} onClick={() => pick(p.path)} />)}
-          <div className="mx-1 my-1 h-px bg-line" />
+          <div className="h-1.5" aria-hidden />
           <Row icon={Settings} label={tx('设置')} meta={update?.available ? tx('有新版本') : shortcut} dot={!!update?.available}
             onClick={() => pick(update?.available ? '/settings/system' : '/settings/persona')} />
         </div>

@@ -1,7 +1,7 @@
 /**
  * 来源 (Figma 21 · 03): where it hears from and answers in. The list with each one's state; the open one's own settings
  * below it: on/off, 主动留意这里 (its events go through the proactive strategy), the account, its fields, and syncing.
- * Figma section 25, H2: 已经连上的 say only how syncing goes; 还能连 offer 连接. What each account may do (只能看 / 能操作)
+ * Figma section 25, H2: 已连接 say only how syncing goes; 可连接 offer 连接. What each account may do (只能看 / 能操作)
  * lives only in the right pane's 权限.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -15,15 +15,15 @@ import { locale, tx } from '../i18n'
 
 /** 「刚刚同步」, 「2 分钟前同步」, 「出错」…: how syncing goes, said in a few words. */
 function syncing(s: SourceInfo) {
-  if (s.health.status === 'error') return <span className="text-danger">{tx('出错了')}</span>
-  if (s.health.status === 'starting') return tx('在连…')
+  if (s.health.status === 'error') return <span className="text-danger">{tx('异常')}</span>
+  if (s.health.status === 'starting') return tx('连接中…')
   if (s.id === 'cron' || !s.health.at) return s.health.status === 'ok' ? tx('在线') : HEALTH[s.health.status].label
   const min = Math.floor((Date.now() - s.health.at) / 60_000)
   return min < 1 ? tx('刚刚同步') : min < 60 ? tx('{0} 分钟前同步', min) : min < 1440 ? tx('{0} 小时前同步', Math.floor(min / 60)) : tx('{0} 天前同步', Math.floor(min / 1440))
 }
 
 const HEALTH: Record<SourceInfo['health']['status'], { tone: 'neutral' | 'ok' | 'warn' | 'danger'; label: string }> = {
-  off: { tone: 'neutral', label: tx('没打开') }, starting: { tone: 'warn', label: tx('启动中') }, ok: { tone: 'ok', label: tx('运行中') }, error: { tone: 'danger', label: tx('出错') },
+  off: { tone: 'neutral', label: tx('已关闭') }, starting: { tone: 'warn', label: tx('启动中') }, ok: { tone: 'ok', label: tx('运行中') }, error: { tone: 'danger', label: tx('异常') },
 }
 
 export function Sources({ item }: { item?: string }) {
@@ -38,13 +38,13 @@ export function Sources({ item }: { item?: string }) {
   const on = list.filter(s => s.enabled), off = list.filter(s => !s.enabled)
   const href = (s: SourceInfo) => `#/settings/sources/${encodeURIComponent(s.id)}`
   return <Page title={tx('来源')}>
-    {on.length > 0 && <Section title={tx('已经连上的')} foot={off.length ? undefined : tx('连上以后，每个账号能做到哪一步（只能看 / 能操作）在右侧栏「权限」里改。')}>
+    {on.length > 0 && <Section title={tx('已连接')} foot={off.length ? undefined : tx('账号的读写权限在右侧「权限」中设置。')}>
       {on.map(s => <Row key={s.id} href={href(s)} icon={<SourceIcon source={s.id} size={18} />} label={s.title}
         sub={<span className="line-clamp-1">{s.health.status === 'error' && s.health.detail ? <span className="text-danger">{s.health.detail}</span> : s.description}</span>}>
         <span className="text-[13px] text-muted tabular-nums">{syncing(s)}</span>
       </Row>)}
     </Section>}
-    {off.length > 0 && <Section title={on.length ? tx('还能连') : undefined} foot={tx('连上以后，每个账号能做到哪一步（只能看 / 能操作）在右侧栏「权限」里改。')}>
+    {off.length > 0 && <Section title={on.length ? tx('可连接') : undefined} foot={tx('账号的读写权限在右侧「权限」中设置。')}>
       {off.map(s => <Row key={s.id} href={href(s)} icon={<SourceIcon source={s.id} size={18} />} label={s.title} sub={<span className="line-clamp-1">{s.description}</span>}>
         <span className="inline-flex h-[28px] shrink-0 items-center rounded-full border border-line bg-card px-4 text-[13px] font-medium">{tx('连接')}</span>
       </Row>)}
@@ -90,8 +90,8 @@ function SourceDetail({ s }: { s: SourceInfo }) {
     <p className="-mt-3 text-[13px] text-muted">{s.description}</p>
     <Section>
       <Row label={tx('启用')}><Toggle label={tx('启用')} checked={s.enabled} disabled={save.isPending} onChange={enabled => save.mutate({ enabled, config: s.config })} /></Row>
-      {s.id !== 'cron' && proactive && <Row label={tx('主动留意这里')} sub={tx('没人找它的事件，也按你的主动策略判断要不要做')}>
-        <Toggle label={tx('主动留意这里')} checked={watching} disabled={watch.isPending} onChange={on => watch.mutate(on)} />
+      {s.id !== 'cron' && proactive && <Row label={tx('主动监测此来源')} sub={tx('未直接发给你的事件也会按主动策略处理')}>
+        <Toggle label={tx('主动监测此来源')} checked={watching} disabled={watch.isPending} onChange={on => watch.mutate(on)} />
       </Row>}
       {s.authorized !== undefined && <Authorization s={s} onDone={() => { void refresh(); if (s.enabled) poll.mutate() }} />}
       {fields.map(f => <FieldRow key={f.key} f={f} value={config[f.key]} onChange={v => set(f.key, v)} />)}
@@ -103,7 +103,7 @@ function SourceDetail({ s }: { s: SourceInfo }) {
         if (safeUrl) location.href = safeUrl
         else void refresh()
       }}>{a.label}</Btn>)}</Row>}
-      {s.enabled && s.fields.length > 0 && <Row label={tx('上次同步')} sub={<>{s.health.at ? new Date(s.health.at).toLocaleString(locale) : tx('还没有')}{facts.length ? ` · ${facts.join(' · ')}` : ''}
+      {s.enabled && s.fields.length > 0 && <Row label={tx('上次同步')} sub={<>{s.health.at ? new Date(s.health.at).toLocaleString(locale) : tx('暂无')}{facts.length ? ` · ${facts.join(' · ')}` : ''}
         {s.health.detail && <span className={s.health.status === 'error' ? 'block text-danger' : 'block'}>{s.health.detail}</span>}</>}>
         <Btn onClick={() => poll.mutate()} disabled={poll.isPending || dirty}><RefreshCw size={13} className={poll.isPending ? 'animate-spin' : ''} />{tx('立即同步')}</Btn>
       </Row>}
@@ -140,7 +140,7 @@ function Authorization({ s, onDone }: { s: SourceInfo; onDone(): void }) {
   }, [device])
   const account = s.facts['账号']
   return <>
-    <Row label={tx('账号授权')} sub={<>{s.authorized ? tx('已授权{0}', account && account !== '未授权' ? ` · ${account}` : '') : tx('还没有授权，点「{0}」用你的 {1} 账号登录', s.actions.find(a => a.show === 'unauthorized')?.label ?? tx('授权'), s.title)}
+    <Row label={tx('账号授权')} sub={<>{s.authorized ? tx('已授权{0}', account && account !== '未授权' ? ` · ${account}` : '') : tx('未授权。点击「{0}」使用你的 {1} 账号登录', s.actions.find(a => a.show === 'unauthorized')?.label ?? tx('授权'), s.title)}
       {error && <span className="block text-danger">{error}</span>}</>}>
       {s.actions.map(a => <Btn key={a.id} tone={a.primary ? 'ink' : 'plain'} disabled={Boolean(device)} onClick={async () => {
         setError(undefined)
@@ -158,7 +158,7 @@ function Authorization({ s, onDone }: { s: SourceInfo; onDone(): void }) {
       <div className="mt-2.5 flex items-center gap-3">
         <span className="font-mono text-2xl tracking-widest select-all">{device.userCode}</span>
         <Btn onClick={() => { void navigator.clipboard?.writeText(device.userCode); setCopied(true) }}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? tx('已复制') : tx('复制')}</Btn>
-        <span className="ml-auto text-xs text-muted">{tx('等你在 {0} 上确认…', s.title)}</span>
+        <span className="ml-auto text-xs text-muted">{tx('等待在 {0} 中确认…', s.title)}</span>
         <Btn onClick={() => setDevice(undefined)}>{tx('取消')}</Btn>
       </div>
     </Block>}
@@ -167,7 +167,7 @@ function Authorization({ s, onDone }: { s: SourceInfo; onDone(): void }) {
 
 /** One field of a generated settings form (sources, plugins). */
 export function FieldRow({ f, value, onChange }: { f: FieldSpec; value: any; onChange(v: unknown): void }) {
-  const sub = <>{f.type === 'secret' && value === '••••••' ? tx('已存在钥匙串里；清空后保存会删除') : f.hint}
+  const sub = <>{f.type === 'secret' && value === '••••••' ? tx('已保存至钥匙串；清空并保存后将删除') : f.hint}
     {f.links?.map(l => {
       const href = safeExternalUrl(l.href, { allowMailto: true })
       return href ? <a key={l.href} href={href} target="_blank" rel="noopener noreferrer" className="ml-1.5 inline-flex items-center gap-0.5 text-accent">{l.label}<ExternalLink size={11} /></a> : null

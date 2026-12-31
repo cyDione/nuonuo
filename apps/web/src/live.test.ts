@@ -348,7 +348,7 @@ describe('PR2: ended ticket precedence, lightweight approvals fallback, Approval
 
   it('maps routerState === running to thinking mood/statusLine when no ticket is waiting or working', () => {
     const thinking = statusLine([], 'running')
-    expect(thinking).toEqual({ text: tx('在想…'), tone: 'thinking' })
+    expect(thinking).toEqual({ text: tx('思考中…'), tone: 'thinking' })
     expect(moodOf(thinking.tone)).toBe('thinking')
 
     expect(statusLine([], 'idle').tone).toBe('idle')

@@ -44,12 +44,12 @@ function reasoningLabel(level: ReasoningLevel, isDefaultAuto = false): string {
 
 function reasoningDesc(level: ReasoningLevel): string {
   switch (normalizeReasoning(level) ?? level) {
-    case 'auto': return tx('闲聊与派单直接秒回，复杂分析时自动开启思考')
-    case 'none': return tx('直接回答，最快最省 token')
+    case 'auto': return tx('对话与任务分派直接响应，复杂分析时自动启用思考')
+    case 'none': return tx('直接回答，延迟和 Token 消耗最低')
     case 'low': return tx('简短思考，适合日常快答与轻量判断')
     case 'medium': return tx('平衡思考深度与响应速度')
     case 'high': return tx('充分推演复杂逻辑、代码实现与多步规划')
-    case 'xhigh': return tx('全力深度推理')
+    case 'xhigh': return tx('最高强度推理')
     case 'provider-default': return tx('不传思考参数，交由模型默认行为决定')
     default: return ''
   }
@@ -72,15 +72,15 @@ function roleDefaultOptionLabel(id: RoleId): string {
 
 function roleDefaultDesc(id: RoleId): string {
   switch (id) {
-    case 'router': return tx('闲聊与派单直接秒回，复杂分析时自动开启思考')
-    case 'voice': return tx('纯感性口语续写，不开启思考推理以保证秒回与自然语感')
+    case 'router': return tx('对话与任务分派直接响应，复杂分析时自动启用思考')
+    case 'voice': return tx('生成自然口语回复，默认不启用思考以降低延迟')
     case 'worker': return tx('后台执行具体任务，默认全力深度思考减少重试')
     case 'subagent': return tx('Worker 派生的子任务，默认延续深度推理')
     case 'reviewer':
     case 'watchdog':
     case 'vision': return tx('简短思考，适合日常快答与轻量判断')
     case 'summarizer': return tx('上下文压缩不思考，长记忆提炼轻度思考，点子与目标标准思考')
-    case 'filter': return tx('直接回答，最快最省 token')
+    case 'filter': return tx('直接回答，延迟和 Token 消耗最低')
     default: return ''
   }
 }
@@ -113,8 +113,8 @@ function roleThinkingTag(s: RoleSpec, config: RoleConfig): string {
 
 function roleSubFallback(id: RoleId): string {
   switch (id) {
-    case 'voice': return tx('零思考秒出，可单配高语感模型')
-    case 'worker': return tx('后台干真活默认全力深想，减少翻车重试')
+    case 'voice': return tx('默认不启用思考，可单独配置对话模型')
+    case 'worker': return tx('后台执行任务，默认使用深度思考以减少重试')
     case 'subagent': return tx('延续深度推理')
     case 'watchdog': return tx('快速巡检不阻塞主流程')
     case 'summarizer': return tx('上下文压缩不思考，长记忆提炼轻度思考')
@@ -127,14 +127,14 @@ export function Roles({ item }: { item?: string }) {
   const providers = useProviders()
   const roles = useQuery({ queryKey: ['roles'], queryFn: () => api.get<RolesResponse>('/roles') })
   if (!catalog.data || !roles.data || !providers.data) return <Page title={tx('分层模型')}><div /></Page>
-  if (!providers.data.providers.length) return <Page title={tx('分层模型')}><Section><Row label={tx('还没有模型供应商')} sub={tx('先在「模型供应商」里加一个。')} href="#/settings/providers" /></Section></Page>
+  if (!providers.data.providers.length) return <Page title={tx('分层模型')}><Section><Row label={tx('暂无模型供应商')} sub={tx('请先在「模型供应商」中添加。')} href="#/settings/providers" /></Section></Page>
   const specs = catalog.data.roles
   const labelOf = (id: string) => specs.find(s => s.id === id)?.label ?? id
   const usable = (spec: RoleSpec) => providers.data!.providers.filter(p => p.kind !== 'typesafe' || spec.id === 'reviewer')
   const spec = item ? specs.find(s => s.id === item) : undefined
   if (spec) return <div className="space-y-4">
     <div className="flex items-center gap-2.5">
-      <a href="#/settings/roles" className="inline-flex items-center gap-0.5 rounded-full border border-line bg-card px-2.5 py-1 text-xs font-medium text-fg hover:border-faint"><ChevronLeft size={14} />{tx('分层模型')}</a>
+      <a href="#/settings/roles" className="press inline-flex items-center gap-0.5 rounded-full bg-card px-2.5 py-1 text-xs font-medium text-fg hover:opacity-80"><ChevronLeft size={14} />{tx('分层模型')}</a>
       <span className="text-xs text-faint">{tx('设置 / 模型 / 分层模型 / {0}', short(spec.label))}</span>
     </div>
     <RoleDetail key={spec.id} spec={spec} labelOf={labelOf} config={roles.data.configs[spec.id] ?? EMPTY} resolved={roles.data.resolved[spec.id]} providers={usable(spec)} />
@@ -188,26 +188,26 @@ function RoleList({ specs, labelOf, roles, providers }: { specs: RoleSpec[]; lab
     if (s.optional && (s.kind !== 'language' || s.id === 'voice') && !config.enabled) return <span className="text-[13px] text-faint">{tx('已关闭')}</span>
     if (model) {
       if (s.kind === 'language') {
-        return <span className="text-[13px] text-faint"><span className="font-mono font-medium text-fg">{model}</span>{config.chain.length > 1 ? ` +${config.chain.length - 1}` : ''} · {thinking}</span>
+        return <span className="inline-block max-w-[min(52vw,280px)] truncate text-[13px] text-faint"><span className="font-mono font-medium text-fg">{model}</span>{config.chain.length > 1 ? ` +${config.chain.length - 1}` : ''} · {thinking}</span>
       }
-      return <span className="font-mono text-[13px] font-medium">{model}{config.chain.length > 1 ? <span className="font-sans font-normal text-faint"> +{config.chain.length - 1}</span> : null}</span>
+      return <span className="inline-block max-w-[min(52vw,280px)] truncate font-mono text-[13px] font-medium">{model}{config.chain.length > 1 ? <span className="font-sans font-normal text-faint"> +{config.chain.length - 1}</span> : null}</span>
     }
-    if (s.optional && !s.inherits && s.kind === 'language') return <span className="text-[13px] text-faint">{`${tx('主 Agent 兼做')} · ${thinking}`}</span>
+    if (s.optional && !s.inherits && s.kind === 'language') return <span className="inline-block max-w-[min(52vw,280px)] truncate text-[13px] text-faint">{`${tx('由主 Agent 处理')} · ${thinking}`}</span>
     if (resolved) {
       const followId = s.inherits ?? resolved.source
-      const base = followId === 'router' ? tx('跟主 Agent') : tx('跟{0}', short(labelOf(followId)))
-      return <span className="text-[13px] text-faint">{s.kind === 'language' ? `${base} · ${thinking}` : base}</span>
+      const base = followId === 'router' ? tx('跟随主 Agent') : tx('跟随{0}', short(labelOf(followId)))
+      return <span className="inline-block max-w-[min(52vw,280px)] truncate text-[13px] text-faint">{s.kind === 'language' ? `${base} · ${thinking}` : base}</span>
     }
-    return <span className="text-[13px] text-faint">{s.optional ? tx('没开') : tx('还没选')}</span>
+    return <span className="text-[13px] text-faint">{s.optional ? tx('已关闭') : tx('未选择')}</span>
   }
   const layerSub = (s: RoleSpec) => {
     switch (s.id) {
-      case 'voice': return <span className="line-clamp-1">{tx('把回复草稿转译为鲜活口语短气泡 · 零思考秒出，可单配高语感模型')}</span>
-      case 'worker': return <span className="line-clamp-1">{tx('执行具体任务 · 后台干真活默认全力深想，减少翻车重试')}</span>
+      case 'voice': return <span className="line-clamp-1">{tx('将回复草稿转换为自然口语短消息 · 默认不启用思考，可单独配置对话模型')}</span>
+      case 'worker': return <span className="line-clamp-1">{tx('执行具体任务 · 默认使用深度思考以减少重试')}</span>
       case 'subagent': return <span className="line-clamp-1">{tx('Worker 内部派生的子任务 · 延续深度推理')}</span>
-      case 'filter': return <span className="line-clamp-1">{tx('外部事件值不值得处理 · 关着时主 Agent 兼做')}</span>
-      case 'reviewer': return <span className="line-clamp-1">{tx('审核高风险动作 · 建议和执行不同供应商')}</span>
-      case 'watchdog': return <span className="line-clamp-1">{tx('判断任务有无实质进展 · 快速巡检不阻塞主流程')}</span>
+      case 'filter': return <span className="line-clamp-1">{tx('筛选需要处理的外部事件 · 关闭时由主 Agent 处理')}</span>
+      case 'reviewer': return <span className="line-clamp-1">{tx('审核高风险操作 · 建议使用与执行层不同的供应商')}</span>
+      case 'watchdog': return <span className="line-clamp-1">{tx('检查任务是否有实质进展 · 快速巡检且不阻塞主流程')}</span>
       case 'summarizer': return <span className="line-clamp-1">{tx('上下文压缩不思考，长记忆提炼轻度思考')}</span>
       default: {
         const advice = s.advice || (!s.duty.includes('思考') ? roleSubFallback(s.id) : '')
@@ -231,8 +231,8 @@ function RoleList({ specs, labelOf, roles, providers }: { specs: RoleSpec[]; lab
             {routerLevels.map(l => <option key={l} value={l}>{reasoningLabel(l, true)}</option>)}
           </SelectInput>
         </Row>)}
-      <Row href="#/settings/roles/router" label={tx('备用模型、温度、每天上限')} sub={tx('主模型出错时换备用的；不设就不限')}>
-        <span className="text-[13px] text-faint">{extras || tx('没设')}</span>
+      <Row href="#/settings/roles/router" label={tx('备用模型、温度、每天上限')} sub={tx('主模型失败时依次使用备用模型；未设置上限则不限制')}>
+        <span className="inline-block max-w-[min(52vw,280px)] truncate text-[13px] text-faint">{extras || tx('未设置')}</span>
       </Row>
     </Section>
     <section>
@@ -243,14 +243,14 @@ function RoleList({ specs, labelOf, roles, providers }: { specs: RoleSpec[]; lab
             <span className="block text-sm">{tx('高级选项')}</span>
             <span className="mt-0.5 block text-xs text-muted">
               {advanced
-                ? (overridden.length ? tx('{0}单独设置了，其余跟主 Agent · 收起后照样生效', overriddenNames) : tx('收起后，单独设置的层照样生效'))
-                : overridden.length ? tx('{0}单独设置了，其余跟主 Agent', overriddenNames)
+                ? (overridden.length ? tx('{0}已单独设置，其余跟随主 Agent · 收起后仍然生效', overriddenNames) : tx('收起后，单独设置的模型层仍然生效'))
+                : overridden.length ? tx('{0}已单独设置，其余跟随主 Agent', overriddenNames)
                 : tx('给执行、审核、摘要等层单独选模型；开启向量、听写、朗读')}
             </span>
           </span>
           {overridden.length
-            ? <span className="shrink-0 rounded-full border border-line bg-panel px-2 py-0.5 text-[11px] text-muted">{tx('{0} 层单独设置', overridden.length)}</span>
-            : <span className="shrink-0 text-[13px] text-faint">{tx('都跟主 Agent')}</span>}
+            ? <span className="shrink-0 rounded-full bg-panel px-2 py-0.5 text-[11px] text-muted">{tx('{0} 层单独设置', overridden.length)}</span>
+            : <span className="shrink-0 text-[13px] text-faint">{tx('均跟随主 Agent')}</span>}
           {advanced ? <ChevronDown size={16} className="shrink-0 text-faint" /> : <ChevronRight size={16} className="shrink-0 text-faint" />}
         </button>
       </div>
@@ -262,10 +262,10 @@ function RoleList({ specs, labelOf, roles, providers }: { specs: RoleSpec[]; lab
           {language.some(own) && <button type="button" disabled={reset.isPending} onClick={() => reset.mutate()} className="inline-flex items-center gap-1 text-[13px] text-muted hover:text-fg disabled:opacity-50">
             <Undo2 size={13} />{tx('全部改回跟随主 Agent')}</button>}
         </div>
-        <div className="rounded-2xl bg-sunken px-4 [&>*+*]:border-t [&>*+*]:border-line">{language.map(layerRow)}</div>
-        <Foot>{tx('点进一层可以单独选模型，也能改思考强度、备用模型、温度、每天上限。')}</Foot>
+        <div className="rounded-2xl bg-sunken px-4">{language.map(layerRow)}</div>
+        <Foot>{tx('打开模型层可单独配置模型、思考强度、备用模型、温度和每日上限。')}</Foot>
       </section>
-      {special.length > 0 && <Section title={tx('要专门模型的层')} foot={tx('主 Agent 的聊天模型做不了这几件事，选上对应的模型才会开启。')}>{special.map(layerRow)}</Section>}
+      {special.length > 0 && <Section title={tx('需要独立模型的层')} foot={tx('这些功能需要配置对应的专用模型后才会启用。')}>{special.map(layerRow)}</Section>}
     </>}
   </Page>
 }
@@ -296,7 +296,7 @@ function MainModel({ config, providers }: { config: RoleConfig; providers: Provi
       <ModelPicker className="min-w-48 flex-1" value={ref.model} onChange={model => change({ ...ref, model })} models={options.models} loading={options.loading}
         error={options.error} onRefresh={options.refresh} tag={m => modelTag(options.types[m])} />
       <Btn disabled={!ref.model || test.isPending} onClick={() => test.mutate()}>
-        {test.isPending ? <Loader2 size={13} className="animate-spin" /> : test.data ? (test.data.ok ? <><CheckCircle2 size={13} className="text-ok" />{test.data.latencyMs}ms</> : <XCircle size={13} className="text-danger" />) : tx('试一下')}
+        {test.isPending ? <Loader2 size={13} className="animate-spin" /> : test.data ? (test.data.ok ? <><CheckCircle2 size={13} className="text-ok" />{test.data.latencyMs}ms</> : <XCircle size={13} className="text-danger" />) : tx('测试')}
       </Btn>
       {dirty && !save.isPending && <Btn onClick={() => save.mutate({ providerId: ref.providerId, model })}>{tx('保存')}</Btn>}
     </div>
@@ -346,7 +346,7 @@ function RoleDetail({ spec, labelOf, config, resolved, providers }: { spec: Role
     ? tx('未单独指定时默认跟随主 Agent 模型；也可单配高语感对话模型（如 deepseek-chat / claude-sonnet-4-5）。')
     : draft.chain.length > 1 ? tx('主模型出错或超出上限时，按顺序换备用的。') : undefined
   const paramFoot = spec.id === 'voice'
-    ? tx('声带层以原版多轮样本续写（Multi-turn Few-Shot）运行，默认强制「不思考」与微高温度（0.88）以兼顾秒回与活人感。')
+    ? tx('声带层使用多轮样本续写（Multi-turn Few-Shot），默认关闭思考并将温度设为 0.88，以降低延迟并保持自然表达。')
     : spec.kind === 'language' && spec.id !== 'router'
       ? tx('未单独选模型时继承主 Agent 模型，但思考强度按本层职责默认使用「{0}」；也可手动固定为自动 / 不思考 / 轻度 / 标准 / 深度 / 超高。', roleThinkingTag(spec, EMPTY))
       : undefined
@@ -357,11 +357,11 @@ function RoleDetail({ spec, labelOf, config, resolved, providers }: { spec: Role
     <Section title={tx('首选模型')} foot={modelFoot}>
       {draft.chain.map((ref, i) => <ChainRow key={i} index={i} value={ref} role={spec.id} kind={spec.kind} providers={providers}
         onChange={v => setChain(draft.chain.map((r, j) => (j === i ? v : r)))} onRemove={() => setChain(draft.chain.filter((_, j) => j !== i))} />)}
-      {!draft.chain.length && <Row label={spec.inherits ? (spec.inherits === 'router' && spec.id === 'voice' ? tx('跟主 Agent 一样') : tx('跟{0}一样', labelOf(spec.inherits))) : tx('还没选模型')} sub={spec.optional && !spec.inherits ? tx('配上模型才会启用这一层') : tx('想单独用一个模型就在下面选')}>
+      {!draft.chain.length && <Row label={spec.inherits ? (spec.inherits === 'router' && spec.id === 'voice' ? tx('跟随主 Agent') : tx('跟随{0}', labelOf(spec.inherits))) : tx('未选择模型')} sub={spec.optional && !spec.inherits ? tx('配置模型后启用此层') : tx('在下方选择独立模型')}>
         {(spec.inherits || !spec.optional) && resolved?.model.model && <span className="font-mono text-[13px] font-medium">{resolved.model.model}</span>}
       </Row>}
       {draft.chain.length < 5 && providers.length > 0 && <button type="button" onClick={() => setChain([...draft.chain, { providerId: providers[0]!.id, model: '' }])}
-        className="flex min-h-[44px] w-full items-center gap-2 text-left text-sm text-muted hover:text-fg"><Plus size={16} />{draft.chain.length ? tx('加一个备用模型') : tx('选一个模型')}</button>}
+        className="flex min-h-[44px] w-full items-center gap-2 text-left text-sm text-muted hover:text-fg"><Plus size={16} />{draft.chain.length ? tx('添加备用模型') : tx('选择模型')}</button>}
     </Section>
     <Section title={tx('参数和上限')} foot={paramFoot}>
       {spec.kind === 'language' && <>
@@ -376,11 +376,11 @@ function RoleDetail({ spec, labelOf, config, resolved, providers }: { spec: Role
               {detailLevels.map(l => <option key={l} value={l}>{reasoningLabel(l, false)}</option>)}
             </SelectInput>
           </Row>}
-        <Row label={tx('温度')} sub={spec.id === 'voice' ? tx('默认微高温度（0.88）让语气更灵动自然') : undefined}><NumberInput min={0} max={2} step={0.1} {...optNum('temperature')} aria-label={tx('温度')} /></Row>
+        <Row label={tx('温度')} sub={spec.id === 'voice' ? tx('默认温度 0.88，用于保持自然表达') : undefined}><NumberInput min={0} max={2} step={0.1} {...optNum('temperature')} aria-label={tx('温度')} /></Row>
         <Row label={tx('单次最大输出')} sub="token"><NumberInput min={1} className="w-[100px]" {...optNum('maxOutputTokens')} aria-label={tx('单次最大输出')} /></Row>
       </>}
       <Row label={tx('每天的 token 上限')}><NumberInput min={1} className="w-[120px]" {...optNum('dailyTokenLimit')} aria-label={tx('每天的 token 上限')} /></Row>
-      <Row label={tx('每天的费用上限')} sub={tx('美元；要在供应商里填了价格才算得出')}><NumberInput min={0} step="any" className="w-[100px]" {...optNum('dailyCostLimitUsd')} aria-label={tx('每天的费用上限')} /></Row>
+      <Row label={tx('每天的费用上限')} sub={tx('美元；需先在供应商中配置价格')}><NumberInput min={0} step="any" className="w-[100px]" {...optNum('dailyCostLimitUsd')} aria-label={tx('每天的费用上限')} /></Row>
     </Section>
     <SaveBar
       dirty={dirty}
@@ -407,7 +407,7 @@ function ChainRow({ index, value, role, kind, providers, onChange, onRemove }: {
       <ModelPicker className="min-w-48 flex-1" value={value.model} onChange={model => onChange({ ...value, model })} models={options.models} loading={options.loading}
         error={options.error} onRefresh={options.refresh} tag={m => modelTag(options.types[m])} />
       <Btn disabled={!value.model || test.isPending} onClick={() => test.mutate()}>
-        {test.isPending ? <Loader2 size={13} className="animate-spin" /> : test.data ? (test.data.ok ? <><CheckCircle2 size={13} className="text-ok" />{test.data.latencyMs}ms</> : <XCircle size={13} className="text-danger" />) : tx('试一下')}
+        {test.isPending ? <Loader2 size={13} className="animate-spin" /> : test.data ? (test.data.ok ? <><CheckCircle2 size={13} className="text-ok" />{test.data.latencyMs}ms</> : <XCircle size={13} className="text-danger" />) : tx('测试')}
       </Btn>
       <button type="button" onClick={onRemove} className="text-faint hover:text-danger" aria-label={tx('移除')}><Trash2 size={14} /></button>
     </div>

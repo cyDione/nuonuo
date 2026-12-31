@@ -147,7 +147,7 @@ function MobileBar({ onMenu }: { onMenu(): void }) {
       </span>
     </button>
     <SearchButton className="size-9" />
-    <button onClick={() => openActivity(true)} aria-label={tx('今天')} className={cx('press flex shrink-0 items-center justify-center gap-1 rounded-full text-[12px] font-semibold tabular-nums', waiting ? 'h-9 bg-warn-soft px-3 text-warn' : 'size-9 text-muted hover:bg-sunken hover:text-fg')}>
+    <button onClick={() => openActivity(true)} aria-label={tx('今天')} className={cx('press flex shrink-0 items-center justify-center gap-1 rounded-full text-[12px] font-semibold tabular-nums', waiting ? 'h-9 px-2.5 text-warn' : 'size-9 text-muted hover:bg-sunken hover:text-fg')}>
       <Inbox size={16} />{waiting > 0 && <span key={waiting} className="bump">{waiting}</span>}
     </button>
   </div>
@@ -176,7 +176,7 @@ function Splash() {
 function Centered({ children }: { children: React.ReactNode }) {
   return <div className="sky-stage relative flex h-dvh items-center justify-center p-6">
     <div className="dot-grid pointer-events-none absolute inset-0 opacity-60" aria-hidden />
-    <div className="anim-pop glass-strong relative w-full max-w-md space-y-4 rounded-[28px] p-8 text-center shadow-[var(--shadow-ceramic)]">{children}</div>
+    <div className="anim-pop glass-strong relative w-full max-w-md space-y-5 rounded-[28px] p-8 text-center shadow-[var(--shadow-ceramic)] sm:p-10">{children}</div>
   </div>
 }
 

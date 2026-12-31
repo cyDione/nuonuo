@@ -39,16 +39,16 @@ export function Shortcuts() {
   const isRec = (t: Target) => recording?.scope === t.scope && recording.key === t.key
   const changed = WINDOW.some(w => prefs.keys[w.key] !== DEFAULT_KEYS[w.key])
   return <Page title={tx('快捷键')}>
-    <Section title={tx('在哪都能用')} foot={desktop ? undefined : tx('这一组只有桌面版有：在别的应用里也能叫出它。')}>
+    <Section title={tx('全局快捷键')} foot={desktop ? undefined : tx('仅桌面版支持，可在其他应用中打开。')}>
       {(['summon', 'quick'] as const).map(key => { const t: Target = { scope: 'global', key }
         const value = app?.prefs?.[key] ?? ''
         const taken = app?.prefs && value && app.prefs.registered[key] === false
-        return <Row key={key} label={key === 'summon' ? tx('叫出{0}', persona.name) : tx('快速问一句')}
-          sub={taken ? <span className="text-danger">{tx('这个组合被别的应用占了，换一个')}</span> : key === 'summon' ? tx('打开主窗口') : tx('屏幕上方弹出一个小框，问完就收起')}>
+        return <Row key={key} label={key === 'summon' ? tx('打开{0}主窗口', persona.name) : tx('快问')}
+          sub={taken ? <span className="text-danger">{tx('此组合键已被其他应用占用，请更换')}</span> : key === 'summon' ? tx('打开主窗口') : tx('在屏幕上方打开快问窗口')}>
           <Keys keys={keyLabel(value)} active={isRec(t)} label={tx('修改：{0}', key)} {...(app ? { onClick: () => setRecording(t) } : {})} />
         </Row> })}
     </Section>
-    <Section title={tx('窗口里')} foot={<>{tx('点按键框，再按新的组合键就改好了；按 Delete 清掉，Esc 不改。浏览器自己占用的组合（比如 ⌘N）在网页版里可能不灵，换一个就好。')}{changed && <Btn className="ml-2 align-middle" onClick={() => setPrefs({ keys: DEFAULT_KEYS })}>{tx('恢复默认')}</Btn>}</>}>
+    <Section title={tx('窗口快捷键')} foot={<>{tx('点击按键框后按下新组合键；Delete 清除，Esc 取消。浏览器占用的组合键（如 ⌘N）在网页版可能不可用。')}{changed && <Btn className="ml-2 align-middle" onClick={() => setPrefs({ keys: DEFAULT_KEYS })}>{tx('恢复默认')}</Btn>}</>}>
       {WINDOW.map(w => { const t: Target = { scope: 'window', key: w.key }
         return <Row key={w.key} label={w.label}><Keys keys={keyLabel(prefs.keys[w.key])} active={isRec(t)} label={tx('修改：{0}', w.label)} onClick={() => setRecording(t)} /></Row> })}
     </Section>

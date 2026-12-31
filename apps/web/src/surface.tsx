@@ -6,7 +6,7 @@
  * (`count`, `sum`, `daysBetween`, `currency`), and atomic one-shot action submission (`POST /v1/surfaces/:id/action`).
  */
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowUpRight, CalendarDays, Check, CheckCircle2, Loader2, MapPin } from 'lucide-react'
+import { ArrowUpRight, CalendarDays, Check, Loader2, MapPin } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api, ApiError } from './api'
 import { locale, tx } from './i18n'
@@ -446,7 +446,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
           )
         }
         return (
-          <div key={comp.id} className="divide-y divide-line/70">
+          <div key={comp.id} className="space-y-1">
             {comp.items.map((item, idx) => (
               <div key={idx} className="flex gap-3 py-2 first:pt-0.5 last:pb-0.5">
                 <span className={cx('w-0.5 shrink-0 rounded-full', item.highlight || idx === 0 ? 'bg-accent' : 'bg-faint/45')} />
@@ -704,7 +704,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
       case 'ActionBar': {
         if (submitted) return null
         return (
-          <div key={comp.id} className="flex flex-wrap items-center gap-2 border-t border-line/70 pt-3">
+          <div key={comp.id} className="flex flex-wrap items-center gap-2 pt-1">
             {comp.actions.map((act, idx) => {
               const style = act.style ?? (idx === 0 ? 'primary' : 'secondary')
               const label = evaluateSurfaceText(act.label, effectiveModel)
@@ -742,8 +742,8 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
   const badge = root.badge ? evaluateSurfaceText(root.badge, effectiveModel) : undefined
 
   return (
-    <div className="ceramic-card mt-1.5 w-full max-w-[min(100%,580px)] overflow-hidden rounded-[22px]">
-      <div className="flex items-start justify-between gap-2.5 border-b border-line/70 px-4 py-3">
+    <div className="mt-1.5 w-full max-w-[min(100%,580px)] overflow-hidden rounded-[22px] bg-card">
+      <div className="flex items-start justify-between gap-2.5 px-4 pt-4 pb-1">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             {formattedTitle.isDate && <CalendarDays size={15} className="shrink-0 text-accent" />}
@@ -751,12 +751,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
           </div>
           {subtitle && <div className="mt-0.5 text-xs text-muted text-pretty">{subtitle}</div>}
         </div>
-        {submitted ? (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-ok-soft px-2.5 py-0.5 text-[11.5px] font-medium text-ok">
-            <Check size={11} strokeWidth={2.6} />
-            {tx('已确认')}
-          </span>
-        ) : badge ? (
+        {!submitted && badge ? (
           <span className={cx('shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium tabular-nums', toneBadgeClass(root.tone))}>
             {badge}
           </span>
@@ -767,8 +762,8 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
         {root.children.map(childId => renderNode(childId, 1, false))}
 
         {submitted && (
-          <div className="flex items-center gap-2 rounded-xl bg-ok-soft/65 px-3 py-2 text-[12.5px] text-fg">
-            <CheckCircle2 size={15} className="shrink-0 text-ok" />
+          <div className="flex items-center gap-2 rounded-xl bg-sunken px-3 py-2 text-[12.5px] text-fg">
+            <Check size={15} strokeWidth={2.4} className="shrink-0 text-ok" />
             <span className="min-w-0 flex-1 break-words font-medium">
               {effectiveResolution?.summary ?? effectiveResolution?.label ?? tx('已确认')}
             </span>

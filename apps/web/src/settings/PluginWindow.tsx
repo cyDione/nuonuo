@@ -47,7 +47,7 @@ export function PluginWindow({ plugin, onClose, onEnable }: { plugin: PluginInfo
   const latest = useRef(onClose)
   latest.current = onClose
   const close = () => {
-    if (dirty.current && !confirm(tx('改的还没保存，确定关掉？'))) return
+    if (dirty.current && !confirm(tx('有未保存的修改，确定关闭？'))) return
     const done = () => { latest.current(); (opener.current as HTMLElement | null)?.focus?.() }
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return done()
     setLeaving(true)
@@ -68,7 +68,7 @@ export function PluginWindow({ plugin, onClose, onEnable }: { plugin: PluginInfo
     onMouseDown={e => { if (e.target === e.currentTarget) close() }}>
     <div ref={box} tabIndex={-1} role="dialog" aria-modal="true" aria-label={plugin.name} style={size}
       className={cx('anim-pop flex max-h-[88dvh] flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-2xl outline-none max-sm:!h-dvh max-sm:max-h-none max-sm:!w-full max-sm:rounded-none max-sm:border-0', leaving && 'out-pop')}>
-      <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line pr-2.5 pl-4">
+      <header className="flex h-[52px] shrink-0 items-center gap-2.5 pr-2.5 pl-4">
         <Puzzle size={16} className="shrink-0" />
         <h2 className="truncate text-sm font-medium">{plugin.name}</h2>
         {tabs.length > 1
@@ -78,10 +78,10 @@ export function PluginWindow({ plugin, onClose, onEnable }: { plugin: PluginInfo
         <button type="button" onClick={close} aria-label={tx('关闭')} title={tx('关闭')}
           className="press flex size-8 items-center justify-center rounded-lg text-muted hover:bg-sunken hover:text-fg"><X size={16} /></button>
       </header>
-      {!plugin.enabled && <div className="flex shrink-0 items-center gap-2.5 border-b border-line bg-sunken py-2.5 pr-3 pl-4">
+      {!plugin.enabled && <div className="flex shrink-0 items-center gap-2.5 bg-sunken py-2.5 pr-3 pl-4">
         <Power size={14} className="shrink-0 text-muted" />
-        <p className="min-w-0 flex-1 text-xs text-muted">{tx('插件没开，页面能看，但里面的操作要打开后才能用')}</p>
-        <button type="button" onClick={onEnable} className="press h-7 shrink-0 rounded-lg bg-ink px-2.5 text-xs font-medium text-ink-fg">{tx('打开插件')}</button>
+        <p className="min-w-0 flex-1 text-xs text-muted">{tx('插件未启用。页面可预览，启用后才能执行其中的操作。')}</p>
+        <button type="button" onClick={onEnable} className="press h-7 shrink-0 rounded-lg bg-ink px-2.5 text-xs font-medium text-ink-fg">{tx('启用插件')}</button>
       </div>}
       {win && <PluginPage plugin={plugin} win={win} hidden={tab !== 'page'} onClose={close} />}
       {tab === 'settings' && <PluginSettings id={plugin.id} onDirty={d => { dirty.current = d }} />}
@@ -124,7 +124,7 @@ function PluginPage({ plugin, win, hidden, onClose }: { plugin: PluginInfo; win:
         const { value } = await api.post<{ value: unknown }>(`/plugins/${plugin.id}/call`, { name: m.name, input: m.input ?? null })
         target.postMessage({ nuonuo: 'answer', id: m.id, value }, '*')
       } catch (error) {
-        target.postMessage({ nuonuo: 'answer', id: m.id, error: (error as Error).message || tx('出错了') }, '*')
+        target.postMessage({ nuonuo: 'answer', id: m.id, error: (error as Error).message || tx('异常') }, '*')
       }
     }
     addEventListener('message', onMessage)
@@ -156,13 +156,13 @@ function PluginSettings({ id, onDirty }: { id: string; onDirty(dirty: boolean): 
   const fields = [...data.fields.filter(f => !f.advanced), ...data.fields.filter(f => f.advanced)]
   return <>
     <div className="min-h-0 flex-1 overflow-y-auto p-4">
-      <div className="divide-y divide-line rounded-xl bg-sunken px-4">
+      <div className="rounded-xl bg-sunken px-4">
         {fields.map(f => <FieldRow key={f.key} f={f} value={values[f.key]} onChange={v => setValues(s => ({ ...s, [f.key]: v }))} />)}
       </div>
-      <p className="mt-2 px-1 text-xs leading-5 text-faint">{tx('这些设置由插件声明，存在本机；密钥类的放进钥匙串。')}</p>
+      <p className="mt-2 px-1 text-xs leading-5 text-faint">{tx('这些设置由插件声明并保存在本机；密钥保存在系统钥匙串中。')}</p>
     </div>
-    {(changed > 0 || save.error) && <div className="flex shrink-0 items-center gap-2 border-t border-line px-4 py-3">
-      {changed > 0 && !save.error && <span className="mr-auto text-xs text-muted">{tx('改了 {0} 项', changed)}</span>}
+    {(changed > 0 || save.error) && <div className="flex shrink-0 items-center gap-2 px-4 pt-1 pb-3">
+      {changed > 0 && !save.error && <span className="mr-auto text-xs text-muted">{tx('已修改 {0} 项', changed)}</span>}
       <div className="flex-1"><SaveBar dirty={changed > 0} pending={save.isPending} error={save.error} onReset={() => setValues(data.values)} onSave={() => save.mutate(values)} /></div>
     </div>}
   </>

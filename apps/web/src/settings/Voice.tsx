@@ -25,21 +25,21 @@ export function Voice() {
   const canListen = Boolean((window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
   const canSpeak = typeof speechSynthesis !== 'undefined'
   return <Page title={tx('语音')}>
-    <Section title={tx('说话')} foot={canListen ? undefined : tx('这个浏览器没有语音识别，输入框里不会出现麦克风。')}>
+    <Section title={tx('语音输入')} foot={canListen ? undefined : tx('当前浏览器不支持语音识别，因此不显示麦克风按钮。')}>
       <Row label={tx('语音输入')}><Toggle label={tx('语音输入')} checked={prefs.voiceInput} onChange={voiceInput => setPrefs({ voiceInput })} /></Row>
       <Row label={tx('识别语言')}>
         <SelectInput value={prefs.voiceLang} onChange={e => setPrefs({ voiceLang: e.target.value })}>{LANGS.map(l => <option key={l.id} value={l.id}>{l.label}</option>)}</SelectInput>
       </Row>
-      <Row label={tx('说完自动发送')} sub={tx('停下 1.5 秒就发出去')}><Toggle label={tx('说完自动发送')} checked={prefs.autoSend} onChange={autoSend => setPrefs({ autoSend })} /></Row>
+      <Row label={tx('语音结束后自动发送')} sub={tx('停止说话 1.5 秒后自动发送')}><Toggle label={tx('语音结束后自动发送')} checked={prefs.autoSend} onChange={autoSend => setPrefs({ autoSend })} /></Row>
     </Section>
-    <Section title={tx('朗读')} foot={canSpeak ? tx('只读你正在看的那段聊天里它的新回复，窗口在后台时不读。') : tx('这个浏览器不能朗读。')}>
-      <Row label={tx('把回复读出来')}><Toggle label={tx('把回复读出来')} disabled={!canSpeak} checked={prefs.readAloud} onChange={readAloud => setPrefs({ readAloud })} /></Row>
+    <Section title={tx('朗读')} foot={canSpeak ? tx('只朗读当前聊天中的新回复，窗口在后台时不朗读。') : tx('当前浏览器不支持语音朗读。')}>
+      <Row label={tx('朗读新回复')}><Toggle label={tx('朗读新回复')} disabled={!canSpeak} checked={prefs.readAloud} onChange={readAloud => setPrefs({ readAloud })} /></Row>
       <Row label={tx('声音')}>
         <SelectInput value={prefs.voiceName} onChange={e => setPrefs({ voiceName: e.target.value })} className="w-[200px]" disabled={!canSpeak}>
           <option value="">{tx('系统默认')}</option>
           {list.map(v => <option key={v.name} value={v.name}>{v.name}</option>)}
         </SelectInput>
-        <Btn disabled={!canSpeak} onClick={() => speak(tx('你好，我是{0}。今天想先做哪件事？', persona.name))}>{tx('试听')}</Btn>
+        <Btn disabled={!canSpeak} onClick={() => speak(tx('你好，欢迎使用{0}。', persona.name))}>{tx('试听')}</Btn>
       </Row>
       <Row label={tx('语速')}><Choice<VoiceRate> label={tx('语速')} value={prefs.voiceRate} onChange={voiceRate => setPrefs({ voiceRate })} className="w-[220px]" options={[{ id: 'slow', label: tx('慢') }, { id: 'normal', label: tx('正常') }, { id: 'fast', label: tx('快') }]} /></Row>
     </Section>

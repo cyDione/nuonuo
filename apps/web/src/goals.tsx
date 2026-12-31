@@ -11,7 +11,6 @@ import { BookOpen, Check, Circle, Code, Dumbbell, Footprints, Globe, GripVertica
 import { useEffect, useRef, useState } from 'react'
 import { api, type Goal, type GoalIcon, type GoalLogEntry, type GoalStep } from './api'
 import { prefillComposer } from './Chat'
-import { usePersona } from './persona'
 import { go } from './route'
 import { cx } from './ui'
 import { locale, tx } from './i18n'
@@ -43,7 +42,6 @@ export function Bar({ value, className, tone = 'ink' }: { value: number; classNa
 export function GoalsPage() {
   const qc = useQueryClient()
   const data = useGoals().data
-  const persona = usePersona()
   const top = data?.goals.filter(g => !g.parentId) ?? []
   const steps = (g: Goal) => data?.goals.filter(c => c.parentId === g.id) ?? []
   const active = top.filter(g => g.status === 'active')
@@ -72,16 +70,16 @@ export function GoalsPage() {
           {g === featured ? <Featured g={g} steps={steps(g)} /> : <GoalCard g={g} steps={steps(g)} />}
         </div>)}
         <button onClick={newGoal} className="press flex w-full items-center gap-3 rounded-2xl border border-dashed border-line bg-card/70 px-5 py-4 text-left text-sm text-muted hover:border-faint hover:bg-card hover:text-fg">
-          <Plus size={17} />{tx('新目标：跟{0}说一句就行，比如「我想每周跑三次」', persona.name)} </button>
+          <Plus size={17} />{tx('新建目标：在主聊中描述目标，例如「我想每周跑三次」')} </button>
       </div>
       {data && data.week.length > 0 && <section className="mt-10">
-        <h2 className="mb-3 text-xs text-muted">{tx('这周它帮你做的')}</h2>
+        <h2 className="mb-3 text-xs text-muted">{tx('本周进展')}</h2>
         <ul className="space-y-2 text-sm">{data.week.slice(0, 8).map(e => <li key={e.id} className="flex gap-3">
           <span className="mt-2 size-1 shrink-0 rounded-full bg-faint" /><span className="min-w-0 flex-1">{e.text}<span className="ml-2 text-xs text-faint">{e.goal}</span></span>
         </li>)}</ul>
       </section>}
       {done.length > 0 && <section className="mt-10">
-        <h2 className="mb-3 text-xs text-muted">{tx('完成了')}</h2>
+        <h2 className="mb-3 text-xs text-muted">{tx('已完成')}</h2>
         <div className="space-y-1">{done.map(g => <div key={g.id} className="flex items-center gap-3 py-1.5 text-sm">
           <Check size={15} className="text-ok" /><span className="flex-1">{g.title}</span><span className="text-xs text-faint tabular-nums">{amount(g)}</span>
         </div>)}</div>
@@ -118,13 +116,13 @@ function Featured({ g, steps }: { g: Goal; steps: Goal[] }) {
       </div> : <Bar value={share(g)} tone="white" />}
     </div>
     {steps.length > 0 && <Steps steps={steps} light />}
-    <button onClick={() => { go('/'); prefillComposer(tx('聊聊「{0}」的进度', g.title)) }} className="press relative mt-4 h-8 rounded-full bg-white px-3.5 text-[13px] font-medium text-[#0b3d3a]">{tx('跟它聊聊')}</button>
+    <button onClick={() => { go('/'); prefillComposer(tx('更新「{0}」的进度', g.title)) }} className="press relative mt-4 h-8 rounded-full bg-white px-3.5 text-[13px] font-medium text-[#0b3d3a]">{tx('查看进展')}</button>
   </div>
 }
 
 function GoalCard({ g, steps }: { g: Goal; steps: Goal[] }) {
   const Icon = ICONS[g.icon] ?? Target
-  return <div className="ceramic-card anim-rise group rounded-[22px] px-5 pt-4 pb-5">
+  return <div className="anim-rise group rounded-[22px] bg-card px-5 pt-4 pb-5">
     <div className="flex items-start gap-3">
       <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-sunken"><Icon size={17} /></span>
       <span className="min-w-0 flex-1">
@@ -142,7 +140,7 @@ function GoalCard({ g, steps }: { g: Goal; steps: Goal[] }) {
 
 /** What is left of a small goal, said plainly: 「还差 ¥1,600」, 「还差 3 天」. */
 function left(g: Goal) {
-  if (g.status === 'done') return tx('做到了')
+  if (g.status === 'done') return tx('已完成')
   const rest = Math.max(0, g.target - g.current)
   if (g.style === 'days') return tx('还差 {0} 天', num(rest))
   return money(g.unit) ? tx('还差 ¥{0}', num(rest)) : tx('还差 {0}{1}', num(rest), g.unit ? ` ${g.unit}` : '')
@@ -152,7 +150,7 @@ function left(g: Goal) {
 function Steps({ steps, light }: { steps: Goal[]; light?: boolean }) {
   const qc = useQueryClient()
   const patch = useMutation({ mutationFn: (v: { id: string; status: Goal['status'] }) => api.patch(`/goals/${v.id}`, { status: v.status }), onSettled: () => qc.invalidateQueries({ queryKey: ['goals'] }) })
-  return <ul className={cx('mt-4 space-y-0.5 border-t pt-3', light ? 'border-white/20' : 'border-line')}>{steps.map(s => {
+  return <ul className="mt-4 space-y-0.5">{steps.map(s => {
     const done = s.status === 'done'
     return <li key={s.id} className="flex min-h-8 items-center gap-2.5 text-sm">
       <button onClick={() => patch.mutate({ id: s.id, status: done ? 'active' : 'done' })} role="checkbox" aria-checked={done} aria-label={s.title}
@@ -168,7 +166,6 @@ function Steps({ steps, light }: { steps: Goal[]; light?: boolean }) {
 /** 糯糯建议加一个小目标: asked for when the owner wants it, shown one at a time, 加上 or 不用了. */
 function Suggest({ g }: { g: Goal }) {
   const qc = useQueryClient()
-  const persona = usePersona()
   const [ideas, setIdeas] = useState<GoalStep[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const ask = useMutation({ mutationFn: () => api.post<{ steps: GoalStep[] }>(`/goals/${g.id}/suggest`), onSuccess: r => { setError(null); setIdeas(r.steps) }, onError: e => setError((e as Error).message) })
@@ -176,18 +173,18 @@ function Suggest({ g }: { g: Goal }) {
   const idea = ideas?.[0]
   if (!idea) return <div className="mt-3 flex items-center gap-2">
     <button onClick={() => ask.mutate()} disabled={ask.isPending} className="press flex h-7 items-center gap-1.5 rounded-full px-2 -ml-2 text-xs text-muted hover:bg-panel hover:text-fg disabled:opacity-60">
-      {ask.isPending ? <LoaderCircle size={13} className="animate-spin" /> : <Sparkles size={13} />}{ideas ? tx('再想几个小目标') : tx('拆成几个小目标')}</button>
+      {ask.isPending ? <LoaderCircle size={13} className="animate-spin" /> : <Sparkles size={13} />}{ideas ? tx('重新生成子目标') : tx('生成子目标')}</button>
     {error && <span className="text-xs text-danger">{error}</span>}
   </div>
   return <div className="anim-rise mt-3 flex flex-wrap items-center gap-3 rounded-xl bg-panel px-3.5 py-3">
     <Sparkles size={15} className="shrink-0 self-start text-accent mt-0.5" />
     <span className="min-w-0 flex-1">
-      <span className="block text-xs text-accent">{tx('{0}建议加一个小目标', persona.name)}</span>
+      <span className="block text-xs text-accent">{tx('建议添加子目标')}</span>
       <span className="mt-0.5 block text-sm">{idea.title}</span>
     </span>
     <span className="flex shrink-0 gap-1.5">
       <button onClick={() => add.mutate(idea)} disabled={add.isPending} className="press h-8 rounded-full bg-ink px-3.5 text-[13px] font-medium text-ink-fg disabled:opacity-60">{tx('加上')}</button>
-      <button onClick={() => setIdeas(v => v?.slice(1) ?? null)} className="press h-8 rounded-full border border-line px-3.5 text-[13px] hover:border-faint">{tx('不用了')}</button>
+      <button onClick={() => setIdeas(v => v?.slice(1) ?? null)} className="press h-8 rounded-full border border-line px-3.5 text-[13px] hover:border-faint">{tx('忽略')}</button>
     </span>
   </div>
 }
@@ -211,9 +208,9 @@ function Menu({ g, light }: { g: Goal; light?: boolean }) {
       className={cx('press flex size-8 items-center justify-center rounded-full', light ? 'text-white/80 hover:bg-white/15' : 'text-faint opacity-0 group-hover:opacity-100 hover:bg-panel hover:text-fg focus-visible:opacity-100', open && 'opacity-100')}>
       <MoreHorizontal size={16} /></button>
     {open && <div role="menu" className="anim-menu absolute top-9 right-0 z-20 w-36 rounded-2xl border border-line bg-panel p-1 shadow-xl">
-      {!g.pinned && item(<Pin size={14} />, tx('放到最上面'), { pinned: true })}
-      {item(<Check size={14} />, tx('完成了'), { status: 'done' })}
-      {item(<X size={14} />, tx('不做了'), { status: 'dropped' })}
+      {!g.pinned && item(<Pin size={14} />, tx('置顶'), { pinned: true })}
+      {item(<Check size={14} />, tx('已完成'), { status: 'done' })}
+      {item(<X size={14} />, tx('放弃'), { status: 'dropped' })}
     </div>}
   </div>
 }

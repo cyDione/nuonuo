@@ -74,7 +74,7 @@ export function QuoteBar({ m, name, onClear }: { m: Message; name: string; onCle
   return <div className="mx-1 mt-0.5 mb-1 flex items-center gap-2 rounded-xl bg-sunken py-1.5 pr-1.5 pl-2.5 text-[12px] text-muted">
     <span className="h-4 w-0.5 shrink-0 rounded-full bg-accent" />
     <span className="min-w-0 flex-1 truncate">{tx('回复')} {m.role === 'user' ? tx('自己') : name}：{m.content}</span>
-    <button onClick={onClear} aria-label={tx('不回复这条了')} className="press flex size-6 shrink-0 items-center justify-center rounded-full hover:bg-hero-2 hover:text-fg"><X size={13} /></button>
+    <button onClick={onClear} aria-label={tx('取消回复')} className="press flex size-6 shrink-0 items-center justify-center rounded-full hover:bg-hero-2 hover:text-fg"><X size={13} /></button>
   </div>
 }
 
@@ -105,16 +105,16 @@ const PRIVACY: Record<string, string> = { calendar: 'Privacy_Calendars', reminde
 export function ChatCard({ card }: { card: Card }) {
   const [gone, setGone] = useState(false)
   if (card.type !== 'mac_permission' || gone) return null
-  const shell = 'mt-1.5 w-full max-w-[min(100%,520px)] overflow-hidden rounded-2xl border border-line bg-card'
+  const shell = 'mt-1.5 w-full max-w-[min(100%,520px)] overflow-hidden rounded-2xl bg-card'
   const app = APP_LABEL[card.app] ?? card.app
   return <div className={shell}>
-    <div className="flex items-center gap-2 border-b border-line px-4 py-3 text-[13px] font-semibold">
-      <CalendarDays size={15} /><span className="min-w-0 flex-1 truncate">{tx('要看你的{0}，macOS 得先同意', app)}</span>
+    <div className="flex items-center gap-2 px-4 pt-4 pb-1 text-[13px] font-semibold">
+      <CalendarDays size={15} /><span className="min-w-0 flex-1 truncate">{tx('访问{0}需要 macOS 权限', app)}</span>
     </div>
-    <p className="px-4 pt-3 text-sm leading-6 text-pretty">{tx('点下面的按钮会打开「系统设置 › 隐私与安全性 › {0}」，把 nuonuo 打开就行，回到这里不用重启。', app)}</p>
+    <p className="px-4 pt-3 text-sm leading-6 text-pretty">{tx('点击按钮打开「系统设置 › 隐私与安全性 › {0}」。启用 nuonuo 后返回即可，无需重启。', app)}</p>
     <div className="flex flex-wrap items-center gap-2 px-4 pt-3 pb-4">
-      <a href={`x-apple.systempreferences:com.apple.preference.security?${PRIVACY[card.app]}`} className="press h-9 rounded-full bg-ink px-4 text-[13px] leading-9 font-medium text-ink-fg">{tx('去系统设置打开')}</a>
-      <button onClick={() => setGone(true)} className="press h-9 rounded-full border border-line px-4 text-[13px] hover:border-faint">{tx('先不用')}</button>
+      <a href={`x-apple.systempreferences:com.apple.preference.security?${PRIVACY[card.app]}`} className="press h-9 rounded-full bg-ink px-4 text-[13px] leading-9 font-medium text-ink-fg">{tx('打开系统设置')}</a>
+      <button onClick={() => setGone(true)} className="press h-9 rounded-full border border-line px-4 text-[13px] hover:border-faint">{tx('暂不')}</button>
     </div>
   </div>
 }
@@ -123,13 +123,11 @@ export function ChatCard({ card }: { card: Card }) {
 export function Compacted({ m }: { m: Message }) {
   const [open, setOpen] = useState(false)
   const summary = String(m.meta.summary ?? '')
-  return <div className="py-2">
-    <div className="flex items-center gap-3 text-xs text-faint">
-      <span className="h-px flex-1 bg-line" />
-      <button onClick={() => summary && setOpen(v => !v)} className="press flex items-center gap-1.5 rounded-full border border-line px-3 py-1 hover:text-fg">
-        <Layers size={12} />{tx('前面')} {m.meta.count ?? ''} {tx('条整理好了')}{summary && <> · {open ? tx('收起') : tx('看摘要')}</>}
+  return <div className="py-2.5">
+    <div className="flex items-center justify-center text-xs text-faint">
+      <button onClick={() => summary && setOpen(v => !v)} className="press flex items-center gap-1.5 rounded-full px-3 py-1 hover:text-fg">
+        <Layers size={12} />{tx('已整理前')} {m.meta.count ?? ''} {tx('条消息')}{summary && <> · {open ? tx('收起') : tx('查看摘要')}</>}
       </button>
-      <span className="h-px flex-1 bg-line" />
     </div>
     {open && <div className="anim-rise mx-auto mt-2 max-w-[min(100%,600px)] rounded-2xl bg-sunken px-4 py-3 text-[13px] leading-6 whitespace-pre-wrap text-muted">{summary}</div>}
   </div>
@@ -211,8 +209,8 @@ export function FollowupCard({ m }: { m: Message }) {
   }
   const btn = 'press inline-flex h-8 items-center gap-1 rounded-full border border-line px-3 text-[12.5px] hover:border-faint disabled:opacity-50'
   const primary = 'press inline-flex h-8 items-center gap-1 rounded-full bg-ink px-3 text-[12.5px] font-medium text-ink-fg disabled:opacity-50'
-  const shell = 'mt-1.5 w-full max-w-[min(100%,560px)] overflow-hidden rounded-2xl border border-line bg-card'
-  const head = (text: string) => <div className="flex items-start gap-2 border-b border-line px-4 py-3 text-[13px] font-semibold">
+  const shell = 'mt-1.5 w-full max-w-[min(100%,560px)] overflow-hidden rounded-2xl bg-card'
+  const head = (text: string) => <div className="flex items-start gap-2 px-4 pt-4 pb-1 text-[13px] font-semibold">
     <Mail size={15} className="mt-0.5 shrink-0" /><span className="min-w-0 flex-1 break-words leading-5">{text}</span>
   </div>
   const actions = (children: React.ReactNode) => <div className="flex flex-wrap items-center gap-2 px-4 pt-3 pb-4">{children}</div>
@@ -220,7 +218,7 @@ export function FollowupCard({ m }: { m: Message }) {
     ? <a href={threadUrl} target="_blank" rel="noopener noreferrer" className={btn}><ExternalLink size={13} />{tx('查看原邮件')}</a>
     : null
   const editor = editing
-    ? <div className="flex flex-wrap items-center gap-1.5 border-t border-line px-4 py-3">
+    ? <div className="flex flex-wrap items-center gap-1.5 px-4 pt-1 pb-3">
         <input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} aria-label={tx('新的检查时间')}
           className="h-8 min-w-0 rounded-full border border-line bg-panel px-3 text-[13px] outline-none focus:border-faint" />
         <span className="text-[11px] text-faint">{meta.timezone}</span>
@@ -302,7 +300,7 @@ export function FollowupCard({ m }: { m: Message }) {
 
   if (branch === 'owner_resent') {
     return <div className={shell}>
-      {head(tx('主人已在原线程补发邮件'))}
+      {head(tx('用户已在原线程补发邮件'))}
       <div className="px-4 pt-3 text-sm leading-6 text-muted break-words">{meta.detail ?? tx('旧约定已停用，可以按补发的那封邮件重新计时。')}</div>
       {actions(<>
         <button onClick={() => openEditor('restart')} disabled={action.isPending} className={primary}>{tx('按补发重新计时')}</button>
@@ -318,7 +316,7 @@ export function FollowupCard({ m }: { m: Message }) {
     const rec = meta.outcomeReason === 'vacation' && meta.recommendedDueAt && meta.recommendedReason
       ? { dueAt: meta.recommendedDueAt, reason: meta.recommendedReason } : undefined
     return <div className={shell}>
-      {head(tx('需要你决定'))}
+      {head(tx('待决定'))}
       <div className="px-4 pt-3 text-sm leading-6 text-muted break-words">{meta.detail ?? tx('线程里有新变化，暂不拟催信。')}</div>
       {rec && <div className="mx-4 mt-2 rounded-xl border border-accent/40 bg-accent-soft/40 px-3 py-2.5">
         <div className="text-xs leading-5 text-muted break-words">{tx('建议：{0}', rec.reason)}</div>
@@ -397,7 +395,6 @@ export function FindBar({ root, deps, onClose }: { root: React.RefObject<HTMLEle
     {q && <span className="shrink-0 px-1 text-xs text-faint tabular-nums">{ranges.length ? `${at + 1} / ${ranges.length}` : tx('没有')}</span>}
     <button onClick={() => step(-1)} aria-label={tx('上一个')} className="press flex size-7 items-center justify-center rounded-full text-muted hover:bg-sunken hover:text-fg"><ChevronUp size={15} /></button>
     <button onClick={() => step(1)} aria-label={tx('下一个')} className="press flex size-7 items-center justify-center rounded-full text-muted hover:bg-sunken hover:text-fg"><ChevronDown size={15} /></button>
-    <span className="mx-0.5 h-4 w-px bg-line" />
     <button onClick={onClose} aria-label={tx('关闭查找')} className="press flex size-7 items-center justify-center rounded-full text-muted hover:bg-sunken hover:text-fg"><X size={15} /></button>
   </div>
 }

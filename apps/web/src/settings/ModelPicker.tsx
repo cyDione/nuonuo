@@ -49,7 +49,7 @@ export function ModelPicker({ value, onChange, models, loading, error, onRefresh
         <ChevronDown size={14} className={cx('transition-transform duration-200', open && 'rotate-180')} />
       </button>
       <button type="button" aria-label={tx('重新拉取模型列表')} title={error ? tx('读取失败：{0}\n点击重试', error) : tx('重新拉取模型列表')} onClick={onRefresh} disabled={loading}
-        className={cx('grid h-full w-7 place-items-center border-l border-line hover:text-fg', error ? 'text-danger' : 'text-faint')}>
+        className={cx('grid h-full w-7 place-items-center hover:text-fg', error ? 'text-danger' : 'text-faint')}>
         <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
       </button>
     </div>
@@ -63,7 +63,7 @@ export function ModelPicker({ value, onChange, models, loading, error, onRefresh
           {m === value && <Check size={12} className="shrink-0 text-accent" />}
         </li> })}
       </ul>}
-      <div className="flex items-center gap-2 border-t border-line px-3 py-1.5 text-[11px] text-faint">
+      <div className="flex items-center gap-2 bg-sunken/50 px-3 py-1.5 text-[11px] text-faint">
         {loading ? tx('正在读取模型列表…')
           : error ? <span className="truncate text-danger" title={error}>{tx('未能读取模型列表：{0}', error)}</span>
           : shown.length === 0 ? (models.length ? tx('没有匹配的模型，可直接使用输入的 id') : tx('供应商没有返回模型，可直接输入 id'))

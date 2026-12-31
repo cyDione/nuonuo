@@ -86,7 +86,7 @@ export function moodLine(m: { mood: number; energy: number }): string {
   const energy = energyShort(m.energy)
   return tx('{0}，{1}', mood, energy)
 }
-const STANCE: Record<string, string> = { cool: tx('冷淡抽离'), guarded: tx('防备克制'), comrade: tx('战友破局'), listen: tx('先接住'), focus: tx('专注干活'), banter: tx('老友互怼'), partner: tx('清醒搭档') }
+const STANCE: Record<string, string> = { cool: tx('冷淡抽离'), guarded: tx('防备克制'), comrade: tx('战友破局'), listen: tx('先接住'), focus: tx('专注执行'), banter: tx('老友互怼'), partner: tx('清醒搭档') }
 const STANCE_DOT: Record<string, string> = { partner: 'bg-accent', banter: 'bg-accent', comrade: 'bg-sky', focus: 'bg-sky', listen: 'bg-ok', guarded: 'bg-warn', cool: 'bg-faint' }
 const stanceDot = (id: string) => STANCE_DOT[id] ?? 'bg-accent'
 const sign = (v: number) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(2)}`
@@ -503,7 +503,7 @@ export function MoodSection({ Head }: { Head: React.ComponentType<{ title: strin
     setLivePos(null)
     update.mutate({ tone: next })
   }
-  return <section className="border-t border-line pt-5">
+  return <section className="pt-1">
     <Head title={tx('个性与心境')} action={
       <button type="button" onClick={() => setOpenTab(cardMode === 'tone' ? 'persona' : 'now')} className="press -my-1 -mr-1.5 inline-flex h-7 items-center gap-0.5 rounded-lg px-1.5 text-xs font-medium text-fg hover:bg-sunken">
         {tx('打开')}<ChevronRight size={13} className="text-muted" />
@@ -546,10 +546,10 @@ export function MoodSection({ Head }: { Head: React.ComponentType<{ title: strin
           <PipTile label={tx('信任')} sub={trustShort(view.trust)} value={view.trust / 100} shown={String(Math.round(view.trust))} />
         </div> : <ToneDotPad compact value={{ x: savedTone.x, y: savedTone.y }} onLiveChange={setLivePos} onCommit={commitTone} className="h-[124px] w-full" />}
       </div>
-      <div className="mt-2.5 flex h-[36px] items-center justify-between gap-2 border-t border-line pt-2.5">
+      <div className="mt-2.5 flex h-[36px] items-center justify-between gap-2 pt-1">
         {cardMode === 'mood' ? <>
           <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-faint tabular-nums">
-            <span className="shrink-0">{view.history.length > 1 ? tx('最近 {0} 轮', view.history.length) : tx('还没有记录')}</span>
+            <span className="shrink-0">{view.history.length > 1 ? tx('最近 {0} 轮', view.history.length) : tx('暂无记录')}</span>
             {savedTone.id !== 'natural' && <>
               <span>·</span>
               <button type="button" onClick={() => setCardMode('tone')} className="inline-flex min-w-0 items-center gap-1 truncate text-muted hover:text-fg">
@@ -568,14 +568,14 @@ export function MoodSection({ Head }: { Head: React.ComponentType<{ title: strin
         </>}
       </div>
     </div> : <div className="flex items-center justify-between gap-3 rounded-2xl bg-sunken px-3.5 py-3">
-      <span className="min-w-0 flex-1 text-xs text-muted text-pretty">{tx('心境已关闭，性格底色照常生效')}</span>
+      <span className="min-w-0 flex-1 text-xs text-muted text-pretty">{tx('心境已关闭，性格与表达基调仍然生效')}</span>
       <a href="#/settings/persona" className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-fg hover:opacity-75">
         {tx('去设置开启')}<ChevronRight size={13} className="text-muted" />
       </a>
     </div>}
     <button type="button" onClick={() => setOpenTab('persona')} className="mt-2.5 block w-full rounded-lg px-0.5 text-left text-xs text-pretty transition-colors duration-150">
       <span className={cx('line-clamp-2', base ? 'text-muted hover:text-fg' : 'text-faint hover:text-muted')}>
-        {base ? tx('底色：{0}', base) : tx('还没写性格底色，点这里写一句。')}
+        {base ? tx('性格与表达基调：{0}', base) : tx('尚未设置性格与表达基调。')}
       </span>
     </button>
     {openTab && <MindWindow initialTab={openTab} onClose={() => setOpenTab(null)} />}
@@ -594,7 +594,7 @@ function MindWindow({ initialTab = 'now', onClose }: { initialTab?: Tab; onClose
   const latest = useRef(onClose)
   latest.current = onClose
   const close = () => {
-    if (dirty.current && !confirm(tx('改的还没保存，确定关掉？'))) return
+    if (dirty.current && !confirm(tx('有未保存的修改，确定关闭？'))) return
     const done = () => { latest.current(); (opener.current as HTMLElement | null)?.focus?.() }
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return done()
     setLeaving(true)
@@ -606,12 +606,12 @@ function MindWindow({ initialTab = 'now', onClose }: { initialTab?: Tab; onClose
     addEventListener('keydown', onKey)
     return () => removeEventListener('keydown', onKey)
   }, [])
-  const switchTab = (t: Tab) => { if (t !== tab && dirty.current && !confirm(tx('改的还没保存，确定离开？'))) return; dirty.current = false; setTab(t) }
+  const switchTab = (t: Tab) => { if (t !== tab && dirty.current && !confirm(tx('有未保存的修改，确定离开？'))) return; dirty.current = false; setTab(t) }
   return <div className={cx('anim-fade fixed inset-0 z-50 flex items-center justify-center bg-[var(--scrim)] p-4 max-sm:p-0', leaving && 'out-fade')}
     onMouseDown={e => { if (e.target === e.currentTarget) close() }}>
     <div ref={box} tabIndex={-1} role="dialog" aria-modal="true" aria-label={tx('个性与心境')}
       className={cx('anim-pop flex h-[min(720px,88dvh)] w-[min(640px,calc(100vw-32px))] flex-col overflow-hidden rounded-[20px] border border-line bg-panel shadow-2xl outline-none max-sm:h-dvh max-sm:w-full max-sm:rounded-none max-sm:border-0', leaving && 'out-pop')}>
-      <header className="flex h-[64px] shrink-0 items-center gap-3 border-b border-line pr-3 pl-5">
+      <header className="flex h-[64px] shrink-0 items-center gap-3 pr-3 pl-5">
         <span className="flex size-9 shrink-0 items-center justify-center rounded-full border border-line bg-avatar-well">
           <Avatar persona={persona} size={24} mood="idle" />
         </span>
@@ -673,7 +673,7 @@ function NowPage({ onClose }: { onClose(): void }) {
   const set = (values: Partial<Values>) => update.mutate({ values })
   return <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5">
     {!view.enabled && <div className="flex items-center gap-3 rounded-xl bg-sunken px-4 py-2.5 text-xs text-muted">
-      <span className="flex-1 text-pretty">{tx('心境变化已关闭：这些数不会随对话变，也不影响它说话。')}</span>
+      <span className="flex-1 text-pretty">{tx('心境变化已关闭：数值不会随对话变化，也不影响回复。')}</span>
       <a href="#/settings/persona" onClick={onClose} className="shrink-0 font-medium text-muted underline underline-offset-2 hover:text-fg">{tx('设置')}</a>
       <button type="button" onClick={() => update.mutate({ enabled: true })} className="press h-7 shrink-0 rounded-lg bg-ink px-2.5 font-medium text-ink-fg">{tx('打开心境')}</button>
     </div>}
@@ -687,11 +687,11 @@ function NowPage({ onClose }: { onClose(): void }) {
       <Slider label={tx('心情')} note={v => moodShort(v)} value={view.mood} min={-1} max={1} origin={0} step={0.01} base={view.undertone ?? view.baseline.mood} shown={sign} accent onCommit={mood => set({ mood })} />
       <Slider label={tx('精力')} note={v => energyShort(v)} value={view.energy} min={0} max={1} step={0.01} base={view.baseline.energy} shown={v => `${Math.round(v * 100)}%`} onCommit={energy => set({ energy })} />
       <Slider label={tx('耐心')} note={v => patienceShort(v)} value={view.patience} min={0} max={100} step={1} base={view.baseline.patience} shown={v => String(Math.round(v))} warn={view.patience < 35} onCommit={patience => set({ patience })} />
-      <Slider label={tx('信任')} note={v => `${trustShort(v)} · ${tx('变得很慢')}`} value={view.trust} min={0} max={100} step={1} base={view.baseline.trust} shown={v => String(Math.round(v))} onCommit={trust => set({ trust })} />
+      <Slider label={tx('信任')} note={v => `${trustShort(v)} · ${tx('变化较慢')}`} value={view.trust} min={0} max={100} step={1} base={view.baseline.trust} shown={v => String(Math.round(v))} onCommit={trust => set({ trust })} />
     </div>
     <div className="flex items-center gap-3">
-      <p className="flex-1 text-xs text-muted text-pretty">{tx('拖动就生效，下一句话开始用新的状态。灰色短线是它平时的样子，心情和耐心会慢慢回去。')}</p>
-      <button type="button" onClick={() => reset.mutate()} disabled={reset.isPending} className="press flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-xs hover:bg-sunken"><RotateCcw size={13} />{tx('回到平时')}</button>
+      <p className="flex-1 text-xs text-muted text-pretty">{tx('调整后立即生效，并用于后续回复。灰色短线表示基准值，心情和耐心将逐步回归基准。')}</p>
+      <button type="button" onClick={() => reset.mutate()} disabled={reset.isPending} className="press flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-xs hover:bg-sunken"><RotateCcw size={13} />{tx('恢复基准')}</button>
     </div>
     <Chart points={view.history} />
   </div>
@@ -710,7 +710,7 @@ function Chart({ points }: { points: MoodPoint[] }) {
   const p = at !== undefined ? points[at] : undefined
   return <div>
     <div className="mb-2.5 flex items-center gap-3.5 text-xs text-muted">
-      <span className="flex-1 text-[13px] font-medium text-fg">{points.length ? tx('最近 {0} 轮', points.length) : tx('还没有记录')}</span>
+      <span className="flex-1 text-[13px] font-medium text-fg">{points.length ? tx('最近 {0} 轮', points.length) : tx('暂无记录')}</span>
       <span className="flex items-center gap-1.5"><span className="h-0.5 w-3 bg-fg" />{tx('心情')}</span>
       <span className="flex items-center gap-1.5"><span className="h-0.5 w-3 bg-muted" />{tx('耐心')}</span>
       <span className="flex items-center gap-1.5"><span className="h-0.5 w-3 bg-faint" />{tx('信任')}</span>
@@ -728,7 +728,7 @@ function Chart({ points }: { points: MoodPoint[] }) {
         <p className="text-[11px] text-muted tabular-nums">{when(p.at)} · {tx('心情')} {sign(p.mood)}</p>
         {p.note && <p className="mt-0.5 truncate text-xs">{p.attitude === 'stopped' ? p.note : tx('你说「{0}」', p.note)}</p>}
       </div>}
-    </div> : <p className="py-6 text-center text-xs text-faint">{tx('聊几轮之后这里会有曲线。')}</p>}
+    </div> : <p className="py-6 text-center text-xs text-faint">{tx('完成数轮对话后显示变化曲线。')}</p>}
   </div>
 }
 
@@ -790,14 +790,14 @@ function PersonaPage({ onDirty }: { onDirty(d: boolean): void }) {
         <ToneDotPad value={{ x: savedTone.x, y: savedTone.y }} onLiveChange={setLivePos} onCommit={commitTone} className="h-[140px] w-full" />
       </div>
       <div>
-        <Head title={tx('性格底色')} sub={tx('它是什么样的人。每句话都会照着来；心情只改语气，不改这个。')} />
+        <Head title={tx('性格与表达基调')} sub={tx('设置性格与表达基调。心境仅影响语气，不修改此处配置。')} />
         <textarea rows={2} value={draft.personality} onChange={e => set({ personality: e.target.value })} maxLength={1000} placeholder={tx('说话直接，先说结论，偶尔开个玩笑。')}
           className="min-h-[58px] w-full resize-y rounded-xl border border-line bg-card px-3.5 py-2 text-sm leading-[20px] outline-none focus:border-faint" />
       </div>
       <div>
-        <Head title={tx('互动底线')} sub={tx('不管心情多好、你怎么说，它都守着的几条。')} />
+        <Head title={tx('行为边界')} sub={tx('以下规则始终生效，不受心境或对话内容影响。')} />
         <div className="rounded-xl bg-sunken px-4 py-0.5">
-          {draft.limits.map((l, i) => <div key={i} className="flex items-center gap-2.5 border-b border-line py-0.5 last:border-b-0">
+          {draft.limits.map((l, i) => <div key={i} className="flex items-center gap-2.5 py-0.5">
             <input value={l} maxLength={80} onChange={e => set({ limits: draft.limits.map((x, j) => j === i ? e.target.value : x) })} aria-label={tx('底线 {0}', i + 1)}
               placeholder={tx('一句话，比如：被骂了不讨好地道歉')} className="h-7 min-w-0 flex-1 bg-transparent text-[13px] outline-none" />
             <button type="button" onClick={() => set({ limits: draft.limits.filter((_, j) => j !== i) })} aria-label={tx('删掉')} className="press text-faint hover:text-fg"><X size={14} /></button>
@@ -806,19 +806,19 @@ function PersonaPage({ onDirty }: { onDirty(d: boolean): void }) {
         </div>
       </div>
       <div>
-        <Head title={tx('敏感度')} sub={tx('同样一句话，对它影响多大。')} />
+        <Head title={tx('情绪变化灵敏度')} sub={tx('设置对话对各项心境数值的影响程度。')} />
         <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
           <div className="rounded-xl bg-sunken px-3.5 py-2.5">
-            <Slider label={tx('被夸')} note={tx('开心起来有多快')} value={draft.up} min={0.2} max={2.5} step={0.1} base={1} shown={v => `×${v.toFixed(1)}`} onCommit={up => set({ up })} />
+            <Slider label={tx('正面反馈')} note={tx('心情上升速度')} value={draft.up} min={0.2} max={2.5} step={0.1} base={1} shown={v => `×${v.toFixed(1)}`} onCommit={up => set({ up })} />
           </div>
           <div className="rounded-xl bg-sunken px-3.5 py-2.5">
-            <Slider label={tx('被冷落')} note={tx('受伤有多深')} value={draft.down} min={0.2} max={2.5} step={0.1} base={1} shown={v => `×${v.toFixed(1)}`} onCommit={down => set({ down })} />
+            <Slider label={tx('负面反馈')} note={tx('心情下降幅度')} value={draft.down} min={0.2} max={2.5} step={0.1} base={1} shown={v => `×${v.toFixed(1)}`} onCommit={down => set({ down })} />
           </div>
         </div>
       </div>
     </div>
-    {(changed > 0 || save.error) && <div className="flex shrink-0 items-center gap-2 border-t border-line px-6 py-2.5">
-      <span className={cx('mr-auto text-xs', save.error ? 'text-danger' : 'text-muted')}>{save.error ? (save.error as Error).message : tx('改了 {0} 项 · 语调偏向松手即生效，底色与底线点保存生效', changed)}</span>
+    {(changed > 0 || save.error) && <div className="flex shrink-0 items-center gap-2 px-6 py-3">
+      <span className={cx('mr-auto text-xs', save.error ? 'text-danger' : 'text-muted')}>{save.error ? (save.error as Error).message : tx('已修改 {0} 项 · 语调即时生效，性格与行为边界需保存', changed)}</span>
       <button type="button" onClick={() => setDraft(initial)} className="press h-8 rounded-lg border border-line px-3 text-xs hover:bg-sunken">{tx('还原')}</button>
       <button type="button" onClick={() => save.mutate(draft)} disabled={save.isPending} className="press h-8 rounded-lg bg-ink px-3.5 text-xs font-medium text-ink-fg disabled:opacity-50">{tx('保存')}</button>
     </div>}
@@ -833,14 +833,14 @@ function DiaryPage() {
   const list = [...view.diary.filter(d => d.pinned), ...view.diary.filter(d => !d.pinned)]
   return <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
     <div className="flex items-center gap-3">
-      <p className="flex-1 text-xs text-muted text-pretty">{tx('它用自己的话记下的感受。只在聊到感受时翻出来用，干活时不看。')}</p>
-      <span className="text-xs">{tx('记日记')}</span>
-      <Switch on={view.config.diary} onChange={diary => update.mutate({ config: { diary } })} label={tx('记日记')} />
+      <p className="flex-1 text-xs text-muted text-pretty">{tx('记录对话中的感受，仅在涉及感受时作为回复参考，任务执行时不使用。')}</p>
+      <span className="text-xs">{tx('日记')}</span>
+      <Switch on={view.config.diary} onChange={diary => update.mutate({ config: { diary } })} label={tx('日记')} />
     </div>
     {list.length ? <>
-      <ul className="mt-4">{list.map(d => <li key={d.id} className="flex gap-3 border-t border-line py-3.5">
+      <ul className="mt-4 space-y-1">{list.map(d => <li key={d.id} className="flex gap-3 py-3">
         <div className="min-w-0 flex-1">
-          <p className="flex items-center gap-1.5 text-xs text-muted">{when(d.at)}{d.pinned && <span className="flex items-center gap-1 text-fg"><Pin size={12} />{tx('置顶，不会淡忘')}</span>}</p>
+          <p className="flex items-center gap-1.5 text-xs text-muted">{when(d.at)}{d.pinned && <span className="flex items-center gap-1 text-fg"><Pin size={12} />{tx('已置顶，不会自动移除')}</span>}</p>
           <p className="mt-1 text-sm leading-[22px] text-pretty">{d.text}</p>
         </div>
         <button type="button" onClick={() => pin.mutate({ id: d.id, pinned: !d.pinned })} aria-label={d.pinned ? tx('取消置顶') : tx('置顶')} title={d.pinned ? tx('取消置顶') : tx('置顶')}
@@ -848,11 +848,11 @@ function DiaryPage() {
         <button type="button" onClick={() => { if (confirm(tx('删掉这条日记？'))) remove.mutate(d.id) }} aria-label={tx('删掉')} title={tx('删掉')}
           className="press flex size-7 items-center justify-center rounded-lg text-faint hover:bg-sunken hover:text-fg"><Trash2 size={15} /></button>
       </li>)}</ul>
-      <p className="mt-1 text-xs text-muted">{tx('没置顶的会慢慢淡忘；置顶的一直留着。')}</p>
+      <p className="mt-1 text-xs text-muted">{tx('未置顶日记将逐步淡忘，置顶日记持续保留。')}</p>
     </> : <div className="flex flex-col items-center gap-2 pt-28 text-center">
       <BookOpen size={28} className="text-faint" />
-      <p className="text-sm font-medium">{tx('还没写过日记')}</p>
-      <p className="text-xs text-muted">{tx('聊得多了，它会在有感触的时候记一笔。')}</p>
+      <p className="text-sm font-medium">{tx('暂无日记')}</p>
+      <p className="text-xs text-muted">{tx('启用后，将在对话出现感受时生成记录。')}</p>
     </div>}
   </div>
 }

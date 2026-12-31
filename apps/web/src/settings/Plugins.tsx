@@ -90,7 +90,7 @@ function MoreMenu({ plugin, onError }: { plugin: PluginInfo; onError(message: st
     {open && <div role="menu" className="absolute top-[calc(100%+6px)] right-0 z-20 w-[168px] space-y-0.5 rounded-[12px] border border-line bg-card p-1.5 shadow-[0_10px_28px_rgb(0_0_0/0.12)]">
       {item(tx('更新'), <RefreshCw size={15} />, () => run.mutate('update'), false, !plugin.origin)}
       {item(tx('重新加载'), <RotateCcw size={15} />, () => run.mutate('reload'), false, !plugin.enabled)}
-      <div className="mx-1 my-1 h-px bg-line" />
+      <div className="my-1" />
       {item(tx('卸载'), <Trash2 size={15} />, () => { if (confirm(tx('卸载「{0}」？\n\n会删除插件文件，以及它提供的来源的设置。', plugin.name))) run.mutate('uninstall') }, true)}
     </div>}
   </div>
@@ -119,19 +119,19 @@ export function Plugins() {
   }
   const error = (toggle.error as Error | null)?.message ?? actionError
   return <Page title={tx('插件')} action={<InstallButton onInstalled={setFresh} />}>
-    <Section title={tx('第三方插件')} foot={<>{tx('打开开关才会运行插件代码。内置的 Telegram、飞书、Discord、企业微信、钉钉、Slack 和 Gmail 在「来源」里。')}{error && <span className="block text-danger">{error}</span>}</>}>
+    <Section title={tx('第三方插件')} foot={<>{tx('启用后才会运行插件代码。内置的 Telegram、飞书、Discord、企业微信、钉钉、Slack 和 Gmail 位于「来源」。')}{error && <span className="block text-danger">{error}</span>}</>}>
       {external.map(p => { const failed = p.enabled && !p.loaded
         const sub = [p.version && `v${p.version}`, failed ? tx('加载失败：{0}', p.error ?? tx('原因不明')) : originLabel(p.origin) ?? p.description,
           p.sources.length ? tx('提供来源：{0}', p.sources.join('、')) : '', p.mcpServers.length ? tx('MCP：{0}', p.mcpServers.join('、')) : '',
-          p.tools.length ? tx('{0} 个工具', p.tools.length) : '', p.skills.length ? tx('{0} 件会做的事', p.skills.length) : '', ...(p.notes ?? [])].filter(Boolean).join(' · ')
+          p.tools.length ? tx('{0} 个工具', p.tools.length) : '', p.skills.length ? tx('{0} 个技能', p.skills.length) : '', ...(p.notes ?? [])].filter(Boolean).join(' · ')
         return <Row key={p.id} icon={<Puzzle size={18} />} label={p.name} sub={<span className="line-clamp-2">{sub}</span>}>
-          {failed ? <Pill tone="danger">{tx('加载失败')}</Pill> : fresh === p.id && !p.enabled && <Pill tone="accent">{tx('刚装好')}</Pill>}
+          {failed ? <Pill tone="danger">{tx('加载失败')}</Pill> : fresh === p.id && !p.enabled && <Pill tone="accent">{tx('已安装')}</Pill>}
           {(p.window || p.settings?.length) && <Btn onClick={() => setOpened(p.id)} aria-label={tx('打开 {0}', p.name)}><AppWindow size={14} />{tx('打开')}</Btn>}
           <Toggle label={tx('启用 {0}', p.name)} checked={p.enabled} disabled={toggle.isPending}
             onChange={() => { if (p.enabled || confirm(warning(p.name))) { setFresh(undefined); toggle.mutate(p) } }} />
           <MoreMenu plugin={p} onError={setActionError} />
         </Row> })}
-      {plugins.isSuccess && !external.length && <Row label={tx('还没有第三方插件')} sub={tx('写法见仓库里的 docs/04-plugin-sdk.md 和 examples/plugins/rss-watch。')} />}
+      {plugins.isSuccess && !external.length && <Row label={tx('暂无第三方插件')} sub={tx('开发说明见 docs/04-plugin-sdk.md 和 examples/plugins/rss-watch。')} />}
       {dir && <button type="button" onClick={openFolder} className="flex min-h-[44px] w-full items-center gap-3 text-left text-sm text-muted hover:text-fg">
         <FolderOpen size={18} />{desktop?.reveal ? tx('打开插件文件夹') : copied ? tx('已复制路径：{0}', dir) : tx('复制插件文件夹的路径')}
       </button>}

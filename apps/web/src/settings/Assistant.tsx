@@ -12,9 +12,9 @@ import { Area, Block, Btn, Choice, Foot, NumberInput, Page, Row, SaveBar, Sectio
 import { useNotify } from './hooks'
 import { locale, tx } from '../i18n'
 
-const MODES: { id: ProactiveSettings['mode']; label: string }[] = [{ id: 'off', label: tx('关') }, { id: 'observe', label: tx('只留意') }, { id: 'auto', label: tx('主动去做') }]
-const CADENCES: { id: IdeaSettings['cadence']; label: string }[] = [{ id: 'daily', label: tx('每天早上') }, { id: 'weekly', label: tx('每周一次') }, { id: 'off', label: tx('不要') }]
-const BY: Record<string, string> = { owner: tx('你改的'), router: tx('按你说的话改的'), watchdog: tx('看门狗改的') }
+const MODES: { id: ProactiveSettings['mode']; label: string }[] = [{ id: 'off', label: tx('关闭') }, { id: 'observe', label: tx('仅观察') }, { id: 'auto', label: tx('主动执行') }]
+const CADENCES: { id: IdeaSettings['cadence']; label: string }[] = [{ id: 'daily', label: tx('每天早上') }, { id: 'weekly', label: tx('每周一次') }, { id: 'off', label: tx('关闭') }]
+const BY: Record<string, string> = { owner: tx('手动修改'), router: tx('按对话修改'), watchdog: tx('巡检修正') }
 
 export function AssistantPage() {
   const qc = useQueryClient()
@@ -42,8 +42,8 @@ export function AssistantPage() {
   const quiet = notify.data?.settings.quiet
   const setQuiet = (patch: Partial<NotifySettings['quiet']>) => quiet && notify.save({ quiet: { ...quiet, ...patch } })
   return <Page title={tx('主动')}>
-    <Section title={tx('多主动')}>
-      <Row label={tx('主动程度')} sub={tx('关：不主动找事 · 只留意：看到了告诉你 · 主动去做：能做的先做')}>
+    <Section title={tx('主动模式')}>
+      <Row label={tx('主动程度')} sub={tx('关闭：不主动处理 · 仅观察：发现变化时通知 · 主动执行：自动处理可执行事项')}>
         <Choice label={tx('主动程度')} value={s.mode} onChange={mode => saveProactive.mutate({ mode })} options={MODES} className="w-[260px]" />
       </Row>
       {ideas && <Row label={tx('点子')}>
@@ -51,44 +51,41 @@ export function AssistantPage() {
       </Row>}
     </Section>
 
-    {mood && <Section title={tx('个性与心境')} foot={tx('关掉后性格底色照常生效，心情不再随对话起伏，也不写日记。')}>
-      <Row label={tx('心境变化')} sub={tx('让糯糯的心情、精力、耐心和信任随你们相处自然波动')}>
+    {mood && <Section title={tx('个性与心境')} foot={tx('关闭后仍应用性格与表达基调；心境不再随对话变化，也不生成日记。')}>
+      <Row label={tx('心境变化')} sub={tx('调节心境、精力、耐心和信任的变化')}>
         <Toggle label={tx('心境变化')} checked={mood.enabled} disabled={toggleMood.isPending} onChange={enabled => toggleMood.mutate({ enabled })} />
       </Row>
-      <Row label={tx('心境日记')} sub={tx('有感触时用第一人称记一笔，只在聊到感受时翻出来')} className={cx(!mood.enabled && 'opacity-50')}>
+      <Row label={tx('心境日记')} sub={tx('记录对话中的感受，仅在涉及感受时作为回复参考')} className={cx(!mood.enabled && 'opacity-50')}>
         <Toggle label={tx('心境日记')} checked={mood.enabled && mood.config.diary} disabled={!mood.enabled || toggleMood.isPending} onChange={diary => toggleMood.mutate({ config: { diary } })} />
       </Row>
     </Section>}
 
-    <section>
-      <h2 className="mb-2 text-[13px] text-muted">{tx('主动的策略')}</h2>
-      <div className="rounded-2xl bg-sunken px-4">
-        <Block>
-          <div className="mb-2.5 flex items-center gap-3">
-            <span className="min-w-0 flex-1 text-sm">{tx('用你自己的话写：什么值得做、什么别管')}</span>
-            <Btn onClick={() => setStrategy(proactive.defaults.strategy)}>{tx('用示例')}</Btn>
-          </div>
-          <Area value={strategy} onChange={e => setStrategy(e.target.value)} className="min-h-[92px]" />
-        </Block>
-      </div>
-      <div className="mt-2 flex flex-wrap items-center gap-2 px-1">
-        <span className="mr-auto text-xs text-faint">{s.version ? tx('第 {0} 版{1}{2}', s.version, s.by ? ` · ${BY[s.by] ?? s.by}` : '', s.at ? ` · ${new Date(s.at).toLocaleString(locale, { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '') : tx('还没改过')}</span>
+    <Section title={tx('主动策略')}>
+      <Block>
+        <div className="mb-2.5 flex flex-wrap items-center gap-3">
+          <span className="min-w-0 flex-1 text-sm">{tx('描述需要主动处理和忽略的事项')}</span>
+          <Btn onClick={() => setStrategy(proactive.defaults.strategy)}>{tx('填入示例')}</Btn>
+        </div>
+        <Area value={strategy} onChange={e => setStrategy(e.target.value)} className="min-h-[92px]" />
+      </Block>
+      <div className="flex flex-wrap items-center gap-2 px-1 pb-3">
+        <span className="mr-auto text-xs text-faint">{s.version ? tx('第 {0} 版{1}{2}', s.version, s.by ? ` · ${BY[s.by] ?? s.by}` : '', s.at ? ` · ${new Date(s.at).toLocaleString(locale, { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '') : tx('暂无修改')}</span>
         <SaveBar dirty={strategy !== s.strategy} pending={saveProactive.isPending} error={saveProactive.error} onReset={() => setStrategy(s.strategy)} onSave={() => saveProactive.mutate({ strategy })} />
       </div>
-    </section>
+    </Section>
 
-    <Section title={tx('节奏')} foot={tx('要它留意哪些来源，在每个来源自己的页里打开「主动留意」。')}>
-      <Row label={tx('同时悄悄做的事')}>
-        <NumberInput key={`c${s.budget.concurrent}`} min={1} max={10} defaultValue={s.budget.concurrent} onBlur={e => budget('concurrent', e.target.value)} aria-label={tx('同时悄悄做的事')} />
+    <Section title={tx('节奏')} foot={tx('各来源的「主动监测」开关在来源设置中单独管理。')}>
+      <Row label={tx('最大并发任务数')}>
+        <NumberInput key={`c${s.budget.concurrent}`} min={1} max={10} defaultValue={s.budget.concurrent} onBlur={e => budget('concurrent', e.target.value)} aria-label={tx('最大并发任务数')} />
       </Row>
-      <Row label={tx('每天最多开始')}>
-        <NumberInput key={`d${s.budget.daily}`} min={1} max={200} defaultValue={s.budget.daily} onBlur={e => budget('daily', e.target.value)} aria-label={tx('每天最多开始')} />
+      <Row label={tx('每日最大启动任务数')}>
+        <NumberInput key={`d${s.budget.daily}`} min={1} max={200} defaultValue={s.budget.daily} onBlur={e => budget('daily', e.target.value)} aria-label={tx('每日最大启动任务数')} />
       </Row>
-      <Row label={tx('不理会的账号')} sub={tx('逗号分隔，比如机器人账号')}>
+      <Row label={tx('忽略的账号')} sub={tx('使用逗号分隔，例如机器人账号')}>
         <TextInput value={ignore} placeholder="dependabot, renovate" onChange={e => setIgnore(e.target.value)}
           onBlur={() => { const list = ignore.split(/[,，]/).map(x => x.trim()).filter(Boolean); if (list.join() !== s.ignoreActors.join()) saveProactive.mutate({ ignoreActors: list }) }} />
       </Row>
-      {quiet && <Row label={tx('安静时间')} sub={tx('这段时间它不弹通知，等你确认的事除外')}>
+      {quiet && <Row label={tx('安静时间')} sub={tx('这段时间暂停通知，待确认事项除外')}>
         <span className={cx('flex items-center gap-1 text-[13px]', !quiet.on && 'text-faint')}>
           <input type="time" aria-label={tx('从')} value={quiet.from} onChange={e => e.target.value && setQuiet({ from: e.target.value })} className="h-[30px] rounded-[8px] border border-line bg-card px-1.5 text-[13px] outline-none" />
           –

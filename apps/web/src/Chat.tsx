@@ -201,7 +201,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
 
   async function send(content: string, replyTo?: string) {
     setError(null)
-    if (files.some(f => !f.upload && !f.error)) { setError(tx('附件还在传，等一下再发')); return }
+    if (files.some(f => !f.upload && !f.error)) { setError(tx('附件仍在上传，完成后可发送')); return }
     const attachments = files.filter(f => f.upload).map(f => f.upload!.id)
     const payload = {
       content,
@@ -284,7 +284,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     setError(null)
     try {
       const r = await api.post<{ compacted: boolean; note?: string }>(`/conversations/${id}/compact`)
-      if (!r.compacted) { setNote(r.note ?? tx('前面的还不多，不用整理')); setTimeout(() => setNote(null), 2_500) }
+      if (!r.compacted) { setNote(r.note ?? tx('消息较少，无需整理')); setTimeout(() => setNote(null), 2_500) }
       await refresh()
     } catch (e) { setError((e as Error).message) }
   }
@@ -360,7 +360,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
   }, [main])
 
   const empty = !id || (thread.isSuccess && said.length === 0)
-  const sideStatus = asks.length ? tx('等你点头') : working.length ? tx('在做') : ended?.ended ? tx('{0}.{1} 做完', new Date(ended.ended.at).getMonth() + 1, new Date(ended.ended.at).getDate()) : ''
+  const sideStatus = asks.length ? tx('待确认') : working.length ? tx('进行中') : ended?.ended ? tx('{0}.{1} 已完成', new Date(ended.ended.at).getMonth() + 1, new Date(ended.ended.at).getDate()) : ''
   const artifactsQuery = useQuery({ queryKey: ['artifacts'], queryFn: () => api.get<{ artifacts: Artifact[] }>('/artifacts'), enabled: Boolean(id) && !main })
   const made = useMemo(() => (artifactsQuery.data?.artifacts ?? []).filter(a => a.conversationId === id).length, [artifactsQuery.data?.artifacts, id])
   const external = current && current.source !== 'webchat'
@@ -373,9 +373,9 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     onDragLeave={e => { if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false) }}
     onDrop={e => { if (!hasFiles(e)) return; e.preventDefault(); setDragging(false); if (!noRouter) addFiles(e.dataTransfer.files) }}>
     {dragging && <div className="anim-fade pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-[28px] border-2 border-dashed border-accent bg-accent-soft/80 text-sm font-medium text-accent">
-      <UploadIcon size={22} />{tx('松手就发给{0}看', persona.name)}</div>}
-    {main && <div className="chat-column px-3.5 pt-1 pb-2 sm:px-6 lg:px-8 max-md:hidden">
-      <div className="flex h-11 items-center gap-3 border-b border-line/70 pb-2">
+      <UploadIcon size={22} />{tx('松开即可发送给{0}', persona.name)}</div>}
+    {main && <div className="chat-column px-3.5 pt-1 pb-1 sm:px-6 lg:px-8 max-md:hidden">
+      <div className="flex h-11 items-center gap-3 pb-1">
         <button
           type="button"
           onClick={() => togglePane('left')}
@@ -395,26 +395,26 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
         </button>
       </div>
     </div>}
-    {!main && thread.data && <div className="chat-column px-3.5 pt-1 pb-2 sm:px-6 lg:px-8">
-      <div className="flex h-11 items-center gap-2 border-b border-line/70 pb-2">
+    {!main && thread.data && <div className="chat-column px-3.5 pt-1 pb-1 sm:px-6 lg:px-8">
+      <div className="flex h-11 items-center gap-2 pb-1">
         <button onClick={() => go('/')} aria-label={tx('回主聊')} title={tx('回主聊')} className="press flex size-8 shrink-0 items-center justify-center rounded-full text-muted hover:bg-card/80 hover:text-fg md:-ml-1.5"><ChevronLeft size={18} /></button>
         {external && <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-card text-muted shadow-2xs"><SourceIcon source={current!.source} size={13} /></span>}
         <h1 className="min-w-0 shrink truncate font-display text-[15px] font-semibold">{title}</h1>
         <span className="min-w-0 flex-1 truncate text-xs text-faint">{external ? <SourceName source={current!.source} /> : [tx('侧聊'), sideStatus].filter(Boolean).join(' · ')}</span>
         {safeExternalUrl(current?.meta.url) ? <a href={safeExternalUrl(current?.meta.url)!} target="_blank" rel="noopener noreferrer" className="press flex shrink-0 items-center gap-1 rounded-full border border-line bg-card/90 px-3 py-1 text-xs text-muted hover:text-fg"> {tx('在')} <SourceName source={current!.source} /> {tx('打开')} <ExternalLink size={12} /></a>
-          : !external && made > 0 && <a href="#/library" className="shrink-0 text-xs text-muted hover:text-fg">{tx('{0} 个成果 ›', made)}</a>}
+          : !external && made > 0 && <a href="#/library" className="shrink-0 text-xs text-muted hover:text-fg">{tx('{0} 个文件 ›', made)}</a>}
       </div>
     </div>}
     {noRouter && !(main && empty && onboarding.step) && <div className="chat-column mt-4 px-3.5 sm:px-6 lg:px-8"><div className="anim-rise flex items-center gap-3 rounded-2xl bg-sunken px-4 py-3 text-sm">
       <AlertTriangle size={16} className="shrink-0 text-warn" />
-      <span className="flex-1">{tx('还没有配置模型')}</span>
+      <span className="flex-1">{tx('未配置模型')}</span>
       <a className="press shrink-0 rounded-full bg-ink px-3 py-1.5 text-xs font-medium text-ink-fg" href="#/settings/providers">{tx('去设置')}</a>
     </div></div>}
     <div className="relative min-h-0 flex-1">
     {finding && <FindBar root={scrollRef} deps={msgWindow.visible.length} onClose={() => setFinding(false)} />}
     <div ref={scrollRef} data-chat-scroll onScroll={onScroll} className="h-full overflow-y-auto">
       {main && empty && onboarding.step ? <Onboarding step={onboarding.step} next={onboarding.next} /> : empty ? <Welcome onSend={t => void send(t)} disabled={Boolean(noRouter)} main={Boolean(main)} /> :
-        <div className="chat-column px-3.5 pt-4 pb-4 sm:px-6 lg:px-8">
+        <div className="chat-column px-3.5 pt-5 pb-5 sm:px-6 lg:px-8">
           {msgWindow.hiddenCount > 0 && <div className="mb-3 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
@@ -468,7 +468,7 @@ export function Chat({ id, main }: { id?: string; main?: boolean }) {
     </div>
     {error && <div className="chat-column px-3.5 sm:px-6 lg:px-8"><div className="anim-rise rounded-2xl bg-danger/10 px-4 py-2.5 text-sm text-danger">{error}</div></div>}
     {note && <div className="chat-column px-3.5 sm:px-6 lg:px-8"><div className="anim-rise rounded-2xl bg-sunken px-4 py-2.5 text-sm text-muted">{note}</div></div>}
-    <Composer ref={composerRef} onSend={value => send(value)} disabled={Boolean(noRouter)} placeholder={files.length ? tx('再说点什么…') : tx('跟{0}说…', persona.name)}
+    <Composer ref={composerRef} onSend={value => send(value)} disabled={Boolean(noRouter)} placeholder={files.length ? tx('添加补充说明…') : tx('输入消息…')}
       files={files} onFiles={addFiles} onRemoveFile={removeFile} onCompact={id && said.length ? () => void compact() : undefined}
       top={quote ? <QuoteBar m={quote} name={persona.name} onClear={() => setQuote(null)} /> : undefined} />
   </div>
@@ -491,7 +491,7 @@ function When({ m, prevCreatedAt, name }: { m: Message; prevCreatedAt?: number |
   const days = Math.round((new Date(now.toDateString()).getTime() - new Date(d.toDateString()).getTime()) / 86_400_000)
   const date = days === 0 ? tx('今天') : days === 1 ? tx('昨天') : d.getFullYear() === now.getFullYear() ? tx('{0} 月 {1} 日', d.getMonth() + 1, d.getDate()) : d.toLocaleDateString(locale)
   const first = prevCreatedAt !== undefined && m.role === 'assistant' && !m.meta.source
-  return <div className="pt-2 pb-3 text-center text-[11px] text-faint tabular-nums">{date} {time}{first && tx(' · {0}先开口', name)}</div>
+  return <div className="pt-2 pb-3 text-center text-[11px] text-faint tabular-nums">{date} {time}{first && tx(' · 由{0}发起', name)}</div>
 }
 
 const FIRST: [LucideIcon, string][] = [[Tag, tx('帮我盯一个东西的价格')], [Bell, tx('每周五提醒我写周报')], [Plane, tx('帮我规划一次旅行')]]
@@ -506,12 +506,12 @@ function Welcome({ onSend, disabled, main }: { onSend(text: string): void; disab
   return <div className="flex min-h-full flex-col items-center justify-center px-4 py-10 text-center md:px-6">
     <Avatar persona={persona} size={main ? 96 : 76} mood="idle" track className="welcome-hop text-fg" />
     <h2 className="mt-5 font-display text-[clamp(26px,4vw,32px)] leading-tight font-semibold">
-      <SplittingText type="chars" text={main ? tx('你好，我是{0}', persona.name) : tx('新侧聊')} stagger={0.06} delay={250}
+      <SplittingText type="chars" text={main ? tx('欢迎使用{0}', persona.name) : tx('新侧聊')} stagger={0.06} delay={250}
         initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3, ease: [0.23, 1, 0.32, 1] }} />
     </h2>
     <div className="mt-7 flex max-w-xl flex-wrap justify-center gap-2.5">
       {(main ? FIRST : SIDE).map(([Icon, t], i) => <button key={t} disabled={disabled} onClick={() => onSend(t)} style={{ animationDelay: `${800 + i * 90}ms` }}
-        className="feed-in press flex items-center gap-2 rounded-full border border-[var(--ceramic-border)] bg-card/92 px-4 py-2 text-sm shadow-[var(--shadow-bubble)] hover:bg-card disabled:opacity-50">
+        className="feed-in press flex items-center gap-2 rounded-full border border-[var(--ceramic-border)] bg-card/92 px-4 py-2 text-sm hover:bg-card disabled:opacity-50">
         <Icon size={15} className="text-muted" />{t}</button>)}
     </div>
   </div>
@@ -521,7 +521,7 @@ function Welcome({ onSend, disabled, main }: { onSend(text: string): void; disab
 /** 糯糯's messages: crisp porcelain pillows floating directly on the daylight sky. */
 function Bubble({ fresh, aside, children }: { fresh?: boolean; aside?: React.ReactNode; children: React.ReactNode }) {
   return <div className={cx('flex items-center gap-2', fresh && 'anim-rise')}>
-    <div className="selectable min-w-0 max-w-[88%] rounded-[22px] border border-[var(--ceramic-border)] bg-bubble px-4 py-2.5 shadow-[var(--shadow-bubble)] sm:max-w-[82%]">{children}</div>
+    <div className="selectable min-w-0 max-w-[88%] rounded-[22px] bg-bubble px-4 py-2.5 shadow-[var(--shadow-bubble)] sm:max-w-[82%]">{children}</div>
     {aside}
   </div>
 }
@@ -626,7 +626,7 @@ const MessageRow = memo(function MessageRow({
 }: MessageRowProps) {
   if (m.role === 'system') return <Compacted m={m} />
   const tapback = m.role !== 'user' || (m.meta.source && m.meta.source !== 'webchat') ? undefined : m.meta.tapback
-  return <div className={cx(prevRole !== undefined && (prevRole === m.role ? 'mt-1.5' : 'mt-4'))}>
+  return <div className={cx(prevRole !== undefined && (prevRole === m.role ? 'mt-2' : 'mt-6'))}>
     <When m={m} prevCreatedAt={prevCreatedAt} name={name} />
     {isEditing
       ? <EditBox m={m} onCancel={onCancelEdit} onSave={content => onSaveEdit(m, content)} />
@@ -684,12 +684,12 @@ function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { 
 
   const external = m.role === 'user' && m.meta.source && m.meta.source !== 'webchat'
   // A routine firing is the owner's own standing request: a quiet line, not a message from someone.
-  if (external && m.meta.source === 'cron') return <div className={cx('flex items-center gap-3 py-2 text-xs text-faint', fresh && 'anim-fade')}>
-    <span className="h-px flex-1 bg-line" /><span className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1"><AlarmClock size={12} />{m.content.split('\n')[0]!.replace(/^⏰\s*/, '').replace(/（.*?）：?$/, '')}</span><span className="h-px flex-1 bg-line" />
+  if (external && m.meta.source === 'cron') return <div className={cx('flex items-center justify-center gap-1.5 py-2.5 text-xs text-faint', fresh && 'anim-fade')}>
+    <AlarmClock size={12} />{m.content.split('\n')[0]!.replace(/^⏰\s*/, '').replace(/（.*?）：?$/, '')}
   </div>
   if (external) return <div className={cx('flex gap-2.5', fresh && 'anim-rise')}>
     <div className="mt-0.5 flex size-[30px] shrink-0 items-center justify-center rounded-xl bg-sunken text-muted"><SourceIcon source={m.meta.source} size={14} /></div>
-    <div className="min-w-0 flex-1 rounded-[22px] rounded-tl-md border border-line bg-card px-4 py-2.5">
+    <div className="min-w-0 flex-1 rounded-[22px] rounded-tl-md bg-card px-4 py-2.5">
       <div className="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-muted">
         <span className="font-medium text-fg">{m.meta.source === 'cron' ? tx('定时任务') : m.meta.actor}</span>
         {m.meta.human === false && <span className="rounded-full bg-sunken px-1.5 text-[10px]">bot</span>}
@@ -729,7 +729,7 @@ function Item({ m, fresh, tapback, name, canReedit, onAction, onBubbleStep }: { 
       <SourceIcon source={m.meta.via} size={11} />
       {m.meta.delivery === 'sent' ? <>{tx('已发到')} <SourceName source={m.meta.via} />{safeExternalUrl(m.meta.url) && <a href={safeExternalUrl(m.meta.url)!} target="_blank" rel="noopener noreferrer" className="text-accent" aria-label={tx('打开')}><ArrowUpRight size={11} /></a>}</>
         : m.meta.delivery === 'pending' ? tx('发送中…')
-        : <span className="text-danger">{m.meta.delivery === 'dropped' ? tx('没能发出去') : tx('发送失败，稍后重试')}{m.meta.deliveryError ? `：${m.meta.deliveryError}` : ''}</span>}
+        : <span className="text-danger">{m.meta.delivery === 'dropped' ? tx('发送失败') : tx('发送失败，稍后重试')}{m.meta.deliveryError ? `：${m.meta.deliveryError}` : ''}</span>}
     </div>}
   </div>
 }
@@ -783,7 +783,7 @@ function EditBox({ m, onCancel, onSave }: { m: Message; onCancel(): void; onSave
         className="w-full min-w-[260px] resize-none bg-transparent text-[15px] outline-none" />
       <div className="mt-1 flex justify-end gap-1.5">
         <button onClick={onCancel} className="press h-8 rounded-full border border-line px-3.5 text-[13px] hover:border-faint">{tx('取消')}</button>
-        <button onClick={() => ok && onSave(value.trim())} disabled={!ok} className="press h-8 rounded-full bg-ink px-3.5 text-[13px] font-medium text-ink-fg disabled:opacity-40">{tx('改好了，发')}</button>
+        <button onClick={() => ok && onSave(value.trim())} disabled={!ok} className="press h-8 rounded-full bg-ink px-3.5 text-[13px] font-medium text-ink-fg disabled:opacity-40">{tx('保存')}</button>
       </div>
     </div>
   </div>
@@ -895,7 +895,7 @@ function Composer({ ref, onSend, disabled, placeholder, files, onFiles, onRemove
   const ready = (Boolean(text.trim()) || sendable) && !disabled
   const picker = useRef<HTMLInputElement>(null)
   const prefill = (t: string) => { setText(t); requestAnimationFrame(() => { const el = inputRef.current; if (el) { el.focus(); el.setSelectionRange(t.length, t.length) } }) }
-  return <div className="chat-column px-3 pt-2 pb-[max(14px,env(safe-area-inset-bottom))] sm:px-6 md:pb-6 lg:px-8">
+  return <div className="chat-column px-3 pt-3 pb-[max(14px,env(safe-area-inset-bottom))] sm:px-6 md:pb-6 lg:px-8">
     <input ref={picker} type="file" multiple hidden onChange={e => { if (e.target.files?.length) onFiles(e.target.files); e.target.value = '' }} />
     <div className={cx('rounded-[28px] border bg-card/95 p-1.5 shadow-[var(--shadow-composer)] backdrop-blur-xl transition-[border-color] duration-200',
       voice.listening ? 'border-accent' : 'border-[var(--ceramic-border)] focus-within:border-faint/60')}>
@@ -903,7 +903,7 @@ function Composer({ ref, onSend, disabled, placeholder, files, onFiles, onRemove
       <PendingFiles files={files} onRemove={onRemoveFile} />
     <div className="flex items-end gap-1.5">
       {voice.listening ? <Wave /> : <PlusMenu onPick={prefill} onFile={() => picker.current?.click()} onCompact={onCompact} />}
-      <textarea ref={inputRef} value={text} rows={1} autoFocus placeholder={disabled ? tx('先接上一个模型，才能聊') : voice.listening ? tx('在听…') : placeholder}
+      <textarea ref={inputRef} value={text} rows={1} autoFocus placeholder={disabled ? tx('请先配置模型') : voice.listening ? tx('在听…') : placeholder}
         disabled={disabled} onChange={e => setText(e.target.value)} aria-label={tx('消息')}
         onPaste={e => { const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); onFiles(pasted) } }}
         onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit() } }}
@@ -912,8 +912,8 @@ function Composer({ ref, onSend, disabled, placeholder, files, onFiles, onRemove
       {voice.listening ? <button onClick={voice.stop} aria-label={tx('停止')} title={tx('停止')} className="anim-pop press flex size-9 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg"><Square size={13} fill="currentColor" /></button>
         : ready ? <button onClick={submit} aria-label={tx('发送')} className="anim-pop press flex size-9 shrink-0 items-center justify-center rounded-full bg-ink text-ink-fg shadow-xs"><ArrowUp size={18} /></button>
         : !prefs.voiceInput ? <button disabled aria-label={tx('发送')} className="flex size-9 shrink-0 items-center justify-center rounded-full bg-sunken text-faint opacity-70"><ArrowUp size={18} /></button>
-        : <button onClick={voice.toggle} disabled={disabled || !voice.supported} aria-label={voice.listening ? tx('停止') : tx('说话')} aria-pressed={voice.listening}
-          title={voice.supported ? (voice.listening ? tx('停止') : tx('说话')) : tx('这里用不了语音输入')}
+        : <button onClick={voice.toggle} disabled={disabled || !voice.supported} aria-label={voice.listening ? tx('停止') : tx('语音输入')} aria-pressed={voice.listening}
+          title={voice.supported ? (voice.listening ? tx('停止') : tx('语音输入')) : tx('当前环境不支持语音输入')}
           className={cx('press relative flex h-9 shrink-0 items-center justify-center gap-1 rounded-full px-3 text-xs font-medium disabled:opacity-40', voice.listening ? 'bg-accent text-accent-fg' : 'bg-sunken text-muted hover:text-fg')}>
           {voice.listening && <span className="ping-soft absolute inset-0 rounded-full bg-accent" aria-hidden />}
           <Mic size={15} className="relative" /><span className="relative max-sm:hidden">{tx('语音')}</span></button>}
@@ -957,9 +957,9 @@ function PlusMenu({ onPick, onFile, onCompact }: { onPick(text: string): void; o
       <Plus size={19} className={cx('transition-transform duration-200 ease-out', open && 'rotate-45')} /></button>
     {open && <div role="menu" className="anim-menu absolute bottom-11 left-0 z-20 w-48 rounded-2xl border border-line bg-panel p-1 shadow-xl [transform-origin:bottom_left]">
       {item(<Paperclip size={15} className="text-muted" />, tx('添加文件…'), onFile)}
-      {item(<AlarmClock size={15} className="text-muted" />, tx('定时提醒我…'), () => onPick(tx('每天早上 9 点提醒我')))}
+      {item(<AlarmClock size={15} className="text-muted" />, tx('创建定时提醒…'), () => onPick(tx('每天早上 9 点提醒我')))}
       {item(<ArrowUpRight size={15} className="text-muted" />, tx('帮我盯着…'), () => onPick(tx('帮我盯着')))}
-      {onCompact && <><div className="mx-2 my-1 h-px bg-line" />{item(<Layers size={15} className="text-muted" />, tx('整理一下前面的'), onCompact)}</>}
+      {onCompact && <><div className="mx-2 my-1 h-px bg-line" />{item(<Layers size={15} className="text-muted" />, tx('整理早期消息'), onCompact)}</>}
     </div>}
   </div>
 }

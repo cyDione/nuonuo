@@ -571,7 +571,7 @@ function BrowserDialog({ session, view, reason, onClose }: {
       >
         {preview ? (
           <>
-            <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line px-3.5">
+            <header className="flex h-[52px] shrink-0 items-center gap-2.5 px-3.5">
               <span className="shrink-0 text-xs font-medium text-muted">{tx('只读预览')}</span>
               <span className="min-w-0 flex-1 truncate rounded-lg bg-sunken px-3 py-2 text-xs text-muted">
                 {displayUrl(target.url ?? '') || (target.key.endsWith(':desktop:root') ? tx('云电脑桌面') : tx('新标签页'))}
@@ -595,7 +595,7 @@ function BrowserDialog({ session, view, reason, onClose }: {
                 className="block size-full object-contain select-none"
               />
             </div>
-            <footer className="shrink-0 border-t border-line bg-sunken/50 px-4 py-2 text-xs text-muted">
+            <footer className="shrink-0 bg-sunken/50 px-4 py-2 text-xs text-muted">
               {view.error && <div role="alert" className="text-danger">{view.error}</div>}
               {reason || tx('点击「接管」后即可操作')}
             </footer>
@@ -870,7 +870,7 @@ function InteractiveBrowser({ session, view, reason, finishClose, closeButton }:
   return (
     <>
       {/* Single Unified 52px Header Bar */}
-      <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line px-3.5">
+      <header className="flex h-[52px] shrink-0 items-center gap-2.5 px-3.5">
         <button
           type="button"
           onClick={() => void handleReload()}
@@ -946,14 +946,14 @@ function InteractiveBrowser({ session, view, reason, finishClose, closeButton }:
           disabled={returning || confirmingReturn}
           className="press h-[30px] shrink-0 rounded-lg bg-ink px-3 text-xs font-medium text-ink-fg transition-transform duration-150 active:scale-[0.96] disabled:opacity-50"
         >
-          {tx('交还给糯糯')}
+          {tx('交还控制')}
         </button>
 
         {closeButton}
       </header>
 
       {confirmingReturn && (
-        <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sunken/70 px-3.5 py-2 text-xs text-fg">
+        <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 bg-sunken/70 px-3.5 py-2 text-xs text-fg">
           <span className="min-w-0 flex-1">{tx('交还前请检查页面是否残留未提交的密码、验证码、卡号或草稿内容。')}</span>
           <button
             type="button"
@@ -1040,15 +1040,15 @@ function InteractiveBrowser({ session, view, reason, finishClose, closeButton }:
       </div>
 
       {/* Quiet 32px Bottom Status Strip */}
-      <footer className="flex h-8 shrink-0 items-center gap-2 border-t border-line bg-sunken/50 px-4 text-[11px] text-muted">
+      <footer className="flex h-8 shrink-0 items-center gap-2 bg-sunken/50 px-4 text-[11px] text-muted">
         <span
           aria-hidden
           className="size-1.5 shrink-0 rounded-full bg-ok"
         />
         <span className="min-w-0 flex-1 truncate">
           {reason || (useStreamIframe
-            ? tx('实时交互连接 · 糯糯已暂停操作这一页，登录状态会自动留存')
-            : tx('糯糯已暂停操作这一页 · 登录状态会自动留存'))}
+            ? tx('实时交互连接 · 当前页面已由你接管，登录状态会自动留存')
+            : tx('当前页面已由你接管 · 登录状态会自动留存'))}
         </span>
         {(error || view.error) && <span role="alert" className="max-w-[45%] shrink-0 truncate text-danger">{error || view.error}</span>}
       </footer>

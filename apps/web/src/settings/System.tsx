@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, type AccessStatus, type Check, type Health, type UpdatePrefs, type UpdateStatus } from '../api'
 import { disconnectCurrent, isPasskeyBrowserSupported, openConnectionCenter, registerPasskey, useConnection } from '../connection'
 import { BRAND, Mascot } from '../persona'
-import { Btn, Choice, Foot, NumberInput, Page, Row, Section, TextInput, Toggle } from './kit'
+import { Block, Btn, Choice, Foot, NumberInput, Page, Row, Section, TextInput, Toggle } from './kit'
 import { tx } from '../i18n'
 
 const REPO = 'https://github.com/cyDione/nuonuo'
@@ -109,10 +109,13 @@ function AuthSecuritySection() {
         <Choice label={tx('权限级别')} value={pairAdmin ? 'admin' : 'client'} onChange={v => setPairAdmin(v === 'admin')}
           options={[{ id: 'admin', label: tx('管理端') }, { id: 'client', label: tx('轻量设备') }]} />
       </Row>
-      <Row label={tx('设备备注（可选）')}>
-        <TextInput value={pairName} onChange={e => setPairName(e.target.value)} placeholder={tx('例如：iPad / 手机')} />
-        <Btn tone="ink" onClick={() => makePair.mutate()} disabled={makePair.isPending}><QrCode size={13} />{tx('生成配对码')}</Btn>
-      </Row>
+      <Block>
+        <div className="mb-2 text-sm">{tx('设备备注（可选）')}</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <TextInput className="min-w-0 flex-1 sm:flex-none sm:w-[220px]" value={pairName} onChange={e => setPairName(e.target.value)} placeholder={tx('例如：iPad / 手机')} />
+          <Btn tone="ink" onClick={() => makePair.mutate()} disabled={makePair.isPending}><QrCode size={13} />{tx('生成配对码')}</Btn>
+        </div>
+      </Block>
       {pairResult && <div className="flex flex-col items-center gap-3 px-4 py-4 sm:flex-row sm:items-start">
         <div className="shrink-0 overflow-hidden rounded-2xl border border-line bg-white p-2">
           {qrDataUrl
@@ -147,10 +150,14 @@ function AuthSecuritySection() {
           {status?.hasPassword && <Btn type="button" onClick={() => clearPw.mutate()} disabled={!curPw || clearPw.isPending}>{tx('关闭')}</Btn>}
         </form>
       </div>
-      <Row label="Passkey" sub={isPasskeyBrowserSupported() ? tx('使用指纹、面容或安全密钥无密码登录（需 HTTPS 或 localhost）') : tx('当前来源不支持 WebAuthn Passkey')}>
-        <TextInput id="nuonuo-passkey-name" name="passkey-name" value={pkName} onChange={e => setPkName(e.target.value)} placeholder={tx('例如：Mac Touch ID')} className="w-36" />
-        <Btn disabled={!isPasskeyBrowserSupported()} onClick={() => void addPasskey()}><Fingerprint size={13} />{tx('添加 Passkey')}</Btn>
-      </Row>
+      <Block>
+        <div className="text-sm">Passkey</div>
+        <div className="mt-0.5 text-xs text-muted">{isPasskeyBrowserSupported() ? tx('使用指纹、面容或安全密钥无密码登录（需 HTTPS 或 localhost）') : tx('当前来源不支持 WebAuthn Passkey')}</div>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <TextInput id="nuonuo-passkey-name" name="passkey-name" value={pkName} onChange={e => setPkName(e.target.value)} placeholder={tx('例如：Mac Touch ID')} className="min-w-0 flex-1 sm:flex-none sm:w-[220px]" />
+          <Btn disabled={!isPasskeyBrowserSupported()} onClick={() => void addPasskey()}><Fingerprint size={13} />{tx('添加 Passkey')}</Btn>
+        </div>
+      </Block>
       {passkeys.map(k => <Row key={k.id} label={k.name} sub={tx('绑定于 {0}', new Date(k.createdAt).toLocaleDateString())}>
         <Btn onClick={() => delPasskey.mutate(k.id)}><Trash2 size={13} />{tx('移除')}</Btn>
       </Row>)}
@@ -199,8 +206,8 @@ function Updates() {
   if (!s) return null
   const running = Boolean(updating) || s.run?.state === 'running'
   const stuck = running && slow && Boolean(updating)
-  const state = running ? (stuck ? (lost ? tx('服务没有回来：在终端运行 nuonuo start 看看') : tx('装好了，但服务没有重启：请手动重启')) : lost ? tx('正在重启服务…') : tx('正在安装 {0}…', updating?.target || s.run?.target))
-    : s.checkError ? tx('检查失败') : s.available ? tx('{0} 可以更新了', s.latest?.tag) : s.latest ? tx('已是最新') : tx('还没检查过')
+  const state = running ? (stuck ? (lost ? tx('服务未恢复：请在终端运行 nuonuo start 检查') : tx('更新已安装，但服务未重启：请手动重启')) : lost ? tx('正在重启服务…') : tx('正在安装 {0}…', updating?.target || s.run?.target))
+    : s.checkError ? tx('检查失败') : s.available ? tx('发现新版本 {0}', s.latest?.tag) : s.latest ? tx('已是最新') : tx('尚未检查')
   const prefs = s.prefs
   return <>
     <div className="flex items-center gap-4 rounded-2xl bg-sunken px-5 py-4">
@@ -225,11 +232,11 @@ function Updates() {
     </Foot>}
     {(running || s.run?.state === 'failed') && s.run?.log && <pre className="max-h-48 overflow-y-auto rounded-2xl bg-sunken p-3 font-mono text-[11px] whitespace-pre-wrap text-muted">{s.run.log}</pre>}
     {prefs && <Section title={tx('更新')} foot={setPrefs.error ? <span className="text-danger">{(setPrefs.error as Error).message}</span> : !s.canUpdate ? s.hint : undefined}>
-      <Row label={tx('自动检查更新')} sub={tx('每天看两次有没有新版')}><Toggle label={tx('自动检查更新')} checked={prefs.auto} onChange={auto => setPrefs.mutate({ auto })} /></Row>
-      <Row label={tx('更新渠道')} sub={prefs.channel === 'beta' ? tx('测试版更早拿到新东西，也可能不太稳') : undefined}>
+      <Row label={tx('自动检查更新')} sub={tx('每天自动检查两次')}><Toggle label={tx('自动检查更新')} checked={prefs.auto} onChange={auto => setPrefs.mutate({ auto })} /></Row>
+      <Row label={tx('更新渠道')} sub={prefs.channel === 'beta' ? tx('测试版更早提供新功能，稳定性可能较低') : undefined}>
         <Choice label={tx('更新渠道')} value={prefs.channel} onChange={channel => setPrefs.mutate({ channel })} options={[{ id: 'stable', label: tx('正式版') }, { id: 'beta', label: tx('测试版') }]} />
       </Row>
-      {s.canUpdate && <Row label={tx('自动下载并安装')} sub={tx('找到新版就装好，服务自己重启')}><Toggle label={tx('自动下载并安装')} checked={prefs.install} disabled={!prefs.auto} onChange={install => setPrefs.mutate({ install })} /></Row>}
+      {s.canUpdate && <Row label={tx('自动下载并安装')} sub={tx('找到新版后自动安装并重启服务')}><Toggle label={tx('自动下载并安装')} checked={prefs.install} disabled={!prefs.auto} onChange={install => setPrefs.mutate({ install })} /></Row>}
     </Section>}
   </>
 }
@@ -281,7 +288,7 @@ function Access() {
   const overridden = (['host', 'port', 'web'] as const).filter(k => s.sources[k] === 'flag' || s.sources[k] === 'env')
   return <Section title={tx('服务端网络与 WebUI')} foot={<>
     {tx('服务端默认以纯 API 模式运行；可通过 nuonuo start --web 或开启上方开关托管内置网页界面。公网访问请配合 HTTPS 反向代理或 Tailscale。')}
-    {overridden.length > 0 && <span className="block text-warn">{tx('{0}，这里存的值要去掉它之后才生效。', overridden.map(k => tx('{0}由{1}指定', k === 'host' ? tx('地址') : k === 'port' ? tx('端口') : 'WebUI', SOURCE[s.sources[k]])).join('，'))}</span>}
+    {overridden.length > 0 && <span className="block text-warn">{tx('{0}，移除该来源的配置后才生效。', overridden.map(k => tx('{0}由{1}指定', k === 'host' ? tx('地址') : k === 'port' ? tx('端口') : 'WebUI', SOURCE[s.sources[k]])).join('，'))}</span>}
     {(save.error || restart.error) && <span className="block text-danger">{((save.error ?? restart.error) as Error).message}</span>}
   </>}>
     <Row label={tx('开启服务端 WebUI')} sub={tx('关闭时仅提供 /v1 API（默认关闭）')}><Toggle label={tx('开启服务端 WebUI')} checked={form.web} onChange={web => setForm({ ...form, web })} /></Row>
@@ -290,7 +297,7 @@ function Access() {
     </Row>
     {form.mode === 'custom' && <Row label={tx('IP 地址')}><TextInput className="font-mono" value={form.host} placeholder="192.168.1.20" onChange={e => setForm({ ...form, host: e.target.value })} /></Row>}
     <Row label={tx('端口')}><NumberInput value={form.port} onChange={e => setForm({ ...form, port: e.target.value.replace(/\D/g, '') })} aria-label={tx('端口')} className="w-[90px] font-mono" /></Row>
-    {(dirty || s.restartNeeded) && <Row label={dirty ? tx('还没保存') : restarting ? tx('正在重启…') : tx('已保存，重启服务后生效')}>
+    {(dirty || s.restartNeeded) && <Row label={dirty ? tx('未保存') : restarting ? tx('正在重启…') : tx('已保存，重启服务后生效')}>
       {dirty && <Btn tone="ink" onClick={() => save.mutate()} disabled={save.isPending || !form.port || (form.mode === 'custom' && !form.host.trim())}>{tx('保存')}</Btn>}
       {!dirty && s.restartNeeded && (s.canRestart ? <Btn onClick={() => restart.mutate()} disabled={restart.isPending || restarting}>{tx('重启服务')}</Btn> : <span className="text-xs text-faint">nuonuo restart</span>)}
     </Row>}
@@ -316,11 +323,11 @@ function Healthy() {
   const notes = checks.filter(c => c.status !== 'ok')
   const open = async () => { const { conversationId } = await api.get<{ conversationId: string }>('/watchdog'); location.hash = `/c/${conversationId}` }
   return <Section title={tx('健康')}>
-    <Row label={tx('看门狗')} sub={run.data ? (run.data.findings.length ? run.data.findings.map(f => `${f.kind}：${f.detail}`).join('；') : tx('这次没发现问题')) : tx('每分钟看一眼有没有卡住的任务、出错的来源，发现了会告诉你')}>
+    <Row label={tx('看门狗')} sub={run.data ? (run.data.findings.length ? run.data.findings.map(f => `${f.kind}：${f.detail}`).join('；') : tx('本次未发现问题')) : tx('每分钟检查阻塞任务和异常来源，并生成提醒')}>
       <Btn onClick={() => run.mutate()} disabled={run.isPending}>{tx('立即巡检')}</Btn>
-      <Btn onClick={open}>{tx('和它聊')}</Btn>
+      <Btn onClick={open}>{tx('打开巡检对话')}</Btn>
     </Row>
-    <Row label={tx('环境检查')} sub={doctor.data ? tx('{0} 项正常{1}', ok, notes.length ? tx(' · {0} 项提醒：{1}', notes.length, notes.map(n => n.label).join('、')) : '') : tx('在检查…')}>
+    <Row label={tx('环境检查')} sub={doctor.data ? tx('{0} 项正常{1}', ok, notes.length ? tx(' · {0} 项提醒：{1}', notes.length, notes.map(n => n.label).join('、')) : '') : tx('检查中…')}>
       <Btn onClick={() => setAll(v => !v)} disabled={!checks.length}>{all ? tx('收起') : tx('查看')}</Btn>
       <Btn onClick={() => doctor.refetch()} disabled={doctor.isFetching}><RefreshCw size={13} className={doctor.isFetching ? 'animate-spin' : ''} />{tx('重新检查')}</Btn>
     </Row>

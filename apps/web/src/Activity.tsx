@@ -71,7 +71,7 @@ export function Activity() {
       <header className="anim-rise flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <h1 className="font-display text-3xl font-semibold">{tx('动态')}</h1>
-          {onlySaved && <p className="mt-1.5 text-sm text-muted">{tx('你收藏的，不会过期')}</p>}
+          {onlySaved && <p className="mt-1.5 text-sm text-muted">{tx('已收藏')}</p>}
         </div>
         {(savedCount > 0 || onlySaved) && <button onClick={() => setOnlySaved(v => !v)} aria-pressed={onlySaved}
           className={cx('press mt-1.5 flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-[13px] shadow-2xs', onlySaved ? 'border-ink bg-ink text-ink-fg' : 'border-[var(--ceramic-border)] bg-card text-muted hover:text-fg')}>
@@ -80,9 +80,9 @@ export function Activity() {
 
       {digest.data && (digest.data.count > 0 || digestNotice) && <DigestPanel matters={digest.data.matters} notice={digestNotice} onNotice={setDigestNotice} />}
 
-      {groups.map((g, gi) => <section key={g.day} className="mt-8">
-        <h2 className="mb-2.5 text-xs text-muted">{g.day}</h2>
-        <div className="space-y-3">
+      {groups.map((g, gi) => <section key={g.day} className="mt-10">
+        <h2 className="mb-3 text-xs text-muted">{g.day}</h2>
+        <div className="space-y-2">
           {g.hero && !onlySaved && <Hero item={g.hero} />}
           {g.entries.map((e, i) => <div key={e.key} className="feed-in" style={{ animationDelay: `${Math.min(gi * 3 + i + (g.hero ? 1 : 0), 8) * 60}ms` }}>
             {e.item ? <Row item={e.item} onDown={setUndo} /> : <Noticed e={e.noticed!} />}
@@ -92,11 +92,11 @@ export function Activity() {
 
       {loaded && empty && <div className="mt-8 flex items-center gap-3 text-sm text-muted">
         <Avatar persona={persona} size={28} mood="idle" />
-        {onlySaved ? tx('还没收藏过。把鼠标放到一条上，点书签就能留下它。') : tx('还没有变化。想让{0}帮你盯着什么，在聊天里说一声，比如「XM6 降到 2000 以下告诉我」。', persona.name)}
+        {onlySaved ? tx('暂无收藏。可通过动态项的书签按钮收藏。') : tx('暂无动态。可在聊天中创建关注任务，例如「XM6 降到 2000 以下时通知我」。')}
       </div>}
 
     </div>
-    {undo && <Toast key={undo.id} text={tx('好，「{0}」这类以后少告诉你一些', undo.title.length > 12 ? undo.title.slice(0, 12) + '…' : undo.title)}
+    {undo && <Toast key={undo.id} text={tx('已减少「{0}」类动态', undo.title.length > 12 ? undo.title.slice(0, 12) + '…' : undo.title)}
       onUndo={() => { void api.post(`/feed/${undo.id}/react`, { reaction: null }).then(() => qc.invalidateQueries({ queryKey: ['feed'] })); setUndo(null) }} />}
   </div>
 }
@@ -124,7 +124,7 @@ function DigestPanel({ matters, notice, onNotice }: { matters: DigestMatter[]; n
     },
     onError: error => onNotice(error instanceof Error ? error.message : tx('操作失败')),
   })
-  return <section className="mt-6 rounded-[20px] border border-[var(--ceramic-border)] bg-card px-4 py-3.5 shadow-[var(--shadow-bubble)]">
+  return <section className="mt-7 rounded-[20px] bg-sunken px-4 py-3.5">
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-[14px] font-medium">{tx('待汇总变化')}</span>
       <span className="text-xs text-faint tabular-nums">{tx('{0} 条待汇总', matters.length)}</span>
@@ -132,8 +132,8 @@ function DigestPanel({ matters, notice, onNotice }: { matters: DigestMatter[]; n
       {canWrite && <button type="button" onClick={() => consume.mutate()} disabled={consume.isPending}
         className="press shrink-0 rounded-full bg-panel px-3 py-1.5 text-[12px] font-medium shadow-[0_0_0_1px_var(--line)] hover:shadow-[0_0_0_1px_var(--faint)] disabled:opacity-50">{tx('现在汇总')}</button>}
     </div>
-    <div className="mt-2 space-y-2">
-      {matters.map(m => <div key={m.id} className="min-w-0 rounded-xl bg-sunken px-3 py-2">
+    <div className="mt-2.5 space-y-2.5">
+      {matters.map(m => <div key={m.id} className="min-w-0 px-0.5">
         <div className="truncate text-[13px] font-medium">{m.title}</div>
         <div className="mt-0.5 break-words text-[12px] text-muted">{digestFact(m)}</div>
         <div className="mt-0.5 text-[11px] text-faint tabular-nums">{tx('核实于 {0}', digestChecked(m.checkedAt))}</div>
@@ -163,7 +163,7 @@ function Hero({ item }: { item: FeedItem }) {
   const down = card.was !== undefined && card.value < card.was
   const Trend = down ? TrendingDown : TrendingUp
   const decimals = String(card.value).split('.')[1]?.length ?? 0
-  return <div className="feed-in relative overflow-hidden rounded-[24px] bg-gradient-to-br from-[#0e1e38] via-[#102646] to-[#0b334e] px-6 pt-5 pb-5 text-white shadow-[var(--shadow-ceramic)]">
+  return <div className="feed-in relative overflow-hidden rounded-[24px] bg-gradient-to-br from-[#0e1e38] via-[#102646] to-[#0b334e] px-6 pt-5 pb-5 text-white">
     <div className="relative flex items-start gap-4">
       <div className="min-w-0 flex-1">
         <div className="truncate text-xs opacity-85">{[card.label ?? item.title, hm(item.at)].join(' · ')}</div>
@@ -182,7 +182,7 @@ function Hero({ item }: { item: FeedItem }) {
     </div>
     {item.action && <div className="relative mt-4 flex items-center gap-2">
       <ActionButton item={item} variant="white" />
-      <button onClick={() => dismiss.mutate()} className="press rounded-full px-3 py-1.5 text-[13px] opacity-90 hover:bg-white/15">{tx('先不要')}</button>
+      <button onClick={() => dismiss.mutate()} className="press rounded-full px-3 py-1.5 text-[13px] opacity-90 hover:bg-white/15">{tx('暂不')}</button>
     </div>}
   </div>
 }
@@ -208,7 +208,7 @@ function Row({ item, onDown }: { item: FeedItem; onDown(item: FeedItem): void })
   const react = useMutation({ mutationFn: (reaction: 'up' | 'down' | null) => api.post(`/feed/${item.id}/react`, { reaction }), onMutate: reaction => { set({ reaction }); if (reaction === 'down') onDown(item) }, onSettled: done })
   const save = useMutation({ mutationFn: (saved: boolean) => api.post(`/feed/${item.id}/save`, { saved }), onMutate: saved => set({ saved }), onSettled: done })
   const tool = 'press flex size-7 items-center justify-center rounded-full hover:bg-sunken'
-  return <div className="group flex items-center gap-3.5 rounded-[20px] border border-[var(--ceramic-border)] bg-card px-4 py-3.5 shadow-[var(--shadow-bubble)]">
+  return <div className="group flex items-center gap-3.5 rounded-[20px] bg-card px-4 py-3.5">
     <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-sunken"><Icon size={17} /></span>
     <button onClick={open} disabled={!open} className="min-w-0 flex-1 text-left">
       <span className="block truncate text-[15px] font-medium">{item.title}</span>
@@ -217,7 +217,7 @@ function Row({ item, onDown }: { item: FeedItem; onDown(item: FeedItem): void })
     {item.saved && <Bookmark size={14} fill="currentColor" className="shrink-0 text-accent group-hover:hidden group-focus-within:hidden" aria-label={tx('收藏了')} />}
     <div className="anim-fade hidden shrink-0 items-center gap-0.5 rounded-full border border-line bg-panel p-0.5 group-hover:flex group-focus-within:flex max-md:flex">
       <button onClick={() => react.mutate(item.reaction === 'up' ? null : 'up')} aria-pressed={item.reaction === 'up'} aria-label={tx('有用')} title={tx('有用')} className={cx(tool, item.reaction === 'up' ? 'text-accent' : 'text-muted hover:text-fg')}><ThumbsUp size={14} fill={item.reaction === 'up' ? 'currentColor' : 'none'} /></button>
-      <button onClick={() => react.mutate('down')} aria-label={tx('这类少告诉我')} title={tx('这类少告诉我')} className={cx(tool, 'text-muted hover:text-fg')}><ThumbsDown size={14} /></button>
+      <button onClick={() => react.mutate('down')} aria-label={tx('减少此类动态')} title={tx('减少此类动态')} className={cx(tool, 'text-muted hover:text-fg')}><ThumbsDown size={14} /></button>
       <button onClick={() => save.mutate(!item.saved)} aria-pressed={item.saved} aria-label={item.saved ? tx('取消收藏') : tx('收藏')} title={item.saved ? tx('取消收藏') : tx('收藏')} className={cx(tool, item.saved ? 'text-accent' : 'text-muted hover:text-fg')}><Bookmark size={14} fill={item.saved ? 'currentColor' : 'none'} /></button>
     </div>
     {item.action ? <ActionButton item={item} /> : <span className="flex shrink-0 items-center gap-2 text-xs text-faint tabular-nums group-hover:hidden group-focus-within:hidden max-md:hidden">
@@ -249,14 +249,14 @@ function Noticed({ e }: { e: ActivityEvent }) {
   const refresh = () => { qc.invalidateQueries({ queryKey: ['activity'] }); qc.invalidateQueries({ queryKey: ['tickets'] }) }
   const act = useMutation({ mutationFn: () => api.post(`/triggers/${e.id}/act`), onSuccess: refresh })
   const ignore = useMutation({ mutationFn: () => api.post(`/triggers/${e.id}/feedback`, { useful: false }), onSuccess: () => { refresh(); qc.invalidateQueries({ queryKey: ['proactive'] }) } })
-  return <div className="group flex items-center gap-3.5 rounded-[20px] border border-[var(--ceramic-border)] bg-card px-4 py-3.5 shadow-[var(--shadow-bubble)]">
+  return <div className="group flex items-center gap-3.5 rounded-[20px] bg-card px-4 py-3.5">
     <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-sunken"><SourceIcon source={e.source} size={16} /></span>
     <div className="min-w-0 flex-1">
       <div className="truncate text-[15px] font-medium">{e.proactive?.title ?? e.text.slice(0, 60)}</div>
       <div className="mt-0.5 truncate text-[13px] text-muted">{e.proactive?.reason || <><SourceName source={e.source} /> · {e.actor}</>}</div>
     </div>
-    <button onClick={() => ignore.mutate()} disabled={ignore.isPending} title={tx('以后不管这类')} aria-label={tx('以后不管这类')}
+    <button onClick={() => ignore.mutate()} disabled={ignore.isPending} title={tx('忽略此类动态')} aria-label={tx('忽略此类动态')}
       className="press flex size-7 shrink-0 items-center justify-center rounded-full text-faint opacity-0 group-hover:opacity-100 hover:bg-panel hover:text-fg focus-visible:opacity-100 max-md:opacity-100"><X size={14} /></button>
-    <button onClick={() => act.mutate()} disabled={act.isPending} className="press shrink-0 rounded-full bg-panel px-3.5 py-1.5 text-[13px] font-medium shadow-[0_0_0_1px_var(--line)] hover:shadow-[0_0_0_1px_var(--faint)]">{tx('帮我处理')}</button>
+    <button onClick={() => act.mutate()} disabled={act.isPending} className="press shrink-0 rounded-full bg-panel px-3.5 py-1.5 text-[13px] font-medium shadow-[0_0_0_1px_var(--line)] hover:shadow-[0_0_0_1px_var(--faint)]">{tx('处理')}</button>
   </div>
 }

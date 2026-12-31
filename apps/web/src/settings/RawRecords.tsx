@@ -12,8 +12,8 @@ import { cx } from '../ui'
 import { Block, Btn, Row, Section } from './kit'
 import { locale, tx } from '../i18n'
 
-const DECISION: Record<string, { label: string; cls: string }> = { allow: { label: tx('放行'), cls: 'text-ok' }, block: { label: tx('拦截'), cls: 'text-danger' }, escalate: { label: tx('问你'), cls: 'text-warn' } }
-const ACTOR: Record<string, string> = { reviewer: tx('审核模型'), rule: tx('规则'), owner: tx('你'), system: tx('系统') }
+const DECISION: Record<string, { label: string; cls: string }> = { allow: { label: tx('放行'), cls: 'text-ok' }, block: { label: tx('拦截'), cls: 'text-danger' }, escalate: { label: tx('需确认'), cls: 'text-warn' } }
+const ACTOR: Record<string, string> = { reviewer: tx('审核模型'), rule: tx('规则'), owner: tx('用户'), system: tx('系统') }
 const stamp = (at: number) => new Date(at).toLocaleString(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 export function RawRecords() {
@@ -22,9 +22,9 @@ export function RawRecords() {
   const audit = useQuery({ queryKey: ['audit'], queryFn: () => api.get<{ entries: AuditEntry[] }>('/audit'), enabled: open === 'audit' }).data?.entries ?? []
   const toggle = (k: 'events' | 'audit') => setOpen(o => (o === k ? null : k))
   return <Section title={tx('原始记录')}>
-    <Row label={tx('外面进来的事件')} sub={tx('来源推来的每一条，包括它没理会的 · {0} 条', events.length)}><Btn onClick={() => toggle('events')}>{open === 'events' ? tx('收起') : tx('查看')}</Btn></Row>
-    {open === 'events' && <Block className="max-h-[420px] overflow-y-auto">
-      {!events.length ? <p className="py-4 text-center text-[13px] text-faint">{tx('还没有事件')}</p> : events.map(e => <div key={e.id} className="flex items-start gap-2.5 border-t border-line py-2 text-[13px] first:border-0">
+    <Row label={tx('外部事件')} sub={tx('来源推送的全部事件，包括未处理的 · {0} 条', events.length)}><Btn onClick={() => toggle('events')}>{open === 'events' ? tx('收起') : tx('查看')}</Btn></Row>
+    {open === 'events' && <Block className="max-h-[420px] space-y-1 overflow-y-auto">
+      {!events.length ? <p className="py-4 text-center text-[13px] text-faint">{tx('暂无事件')}</p> : events.map(e => <div key={e.id} className="flex items-start gap-2.5 py-2 text-[13px]">
         <SourceIcon source={e.source} size={14} className="mt-0.5 shrink-0 text-muted" />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5 text-xs text-muted">
@@ -39,9 +39,9 @@ export function RawRecords() {
       </div>)}
     </Block>}
     <Row label={tx('审核记录')}><Btn onClick={() => toggle('audit')}>{open === 'audit' ? tx('收起') : tx('查看')}</Btn></Row>
-    {open === 'audit' && <Block className="max-h-[420px] overflow-y-auto">
-      {!audit.length ? <p className="py-4 text-center text-[13px] text-faint">{tx('还没有需要审核的动作')}</p>
-        : audit.map(e => <div key={e.id} className="flex gap-3 border-t border-line py-2 text-[13px] first:border-0">
+    {open === 'audit' && <Block className="max-h-[420px] space-y-1 overflow-y-auto">
+      {!audit.length ? <p className="py-4 text-center text-[13px] text-faint">{tx('暂无审核记录')}</p>
+        : audit.map(e => <div key={e.id} className="flex gap-3 py-2 text-[13px]">
           <span className="w-[92px] shrink-0 text-xs text-faint">{stamp(e.at)}</span>
           <span className={cx('w-8 shrink-0 font-medium', DECISION[e.decision]?.cls)}>{DECISION[e.decision]?.label ?? e.decision}</span>
           <span className="min-w-0 flex-1">

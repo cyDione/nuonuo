@@ -24,10 +24,10 @@ export function IconButton({ label, onClick, children, className }: { label: str
 }
 
 export function Empty({ icon, title, children, action }: { icon?: ReactNode; title: string; children?: ReactNode; action?: ReactNode }) {
-  return <div className="anim-rise flex flex-col items-center justify-center gap-2 py-14 text-center">
-    {icon && <div className="mb-1 flex size-14 items-center justify-center rounded-2xl bg-accent-soft text-accent">{icon}</div>}
+  return <div className="anim-rise flex flex-col items-center justify-center gap-3 px-4 py-16 text-center sm:py-20">
+    {icon && <div className="mb-1 flex size-12 items-center justify-center rounded-2xl bg-sunken text-muted">{icon}</div>}
     <div className="font-display text-base font-semibold">{title}</div>
-    {children && <div className="max-w-xs text-xs text-muted">{children}</div>}
+    {children && <div className="max-w-xs text-[13px] leading-5 text-muted">{children}</div>}
     {action && <div className="mt-2">{action}</div>}
   </div>
 }
@@ -51,9 +51,9 @@ export class ErrorBoundary extends Component<{ children: ReactNode; resetKey?: s
 
   render() {
     if (!this.state.error) return this.props.children
-    return <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-3 p-6 text-center">
+    return <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-4 p-8 text-center">
       <div className="font-display text-base font-semibold text-fg">{tx('页面加载遇到问题')}</div>
-      <p className="max-w-md text-xs break-words text-muted">{this.state.error.message || tx('可能是网络波动导致模块加载失败')}</p>
+      <p className="max-w-md text-[13px] leading-5 break-words text-muted">{this.state.error.message || tx('可能是网络波动导致模块加载失败')}</p>
       <div className="flex gap-2">
         <Button size="sm" onClick={() => this.setState({ error: null })}>{tx('重试')}</Button>
         <Button size="sm" variant="ink" onClick={() => location.reload()}>{tx('刷新页面')}</Button>

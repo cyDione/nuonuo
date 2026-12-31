@@ -33,6 +33,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, type Conversation, type Ticket, type UpdateStatus } from './api'
 import { useFeed, useIdeas } from './queries'
 import { SourceIcon } from './icons'
+import { returnFocusIfInside, useCollapsibleGroup, useGroupSelection } from './group-collapse'
 import { tx } from './i18n'
 import { getActivityOpen, openActivity, useActivityOpen, useLive } from './live'
 import { More } from './More'
@@ -132,7 +133,7 @@ function FloatingRail({ route }: { route: Route }) {
     },
     {
       id: 'library',
-      label: tx('成果'),
+      label: tx('文件'),
       icon: Package,
       onClick: () => { togglePane('left', false); go('/library') },
     },
@@ -144,7 +145,7 @@ function FloatingRail({ route }: { route: Route }) {
         type="button"
         onClick={() => openPane()}
         aria-expanded={companionOpen}
-        aria-label={tx('看看它在做什么')}
+        aria-label={tx('打开右侧栏')}
         title={`${persona.name} · ${connected ? status.text : tx('重连中…')}`}
         className={cx(
           'squish press relative flex size-[44px] items-center justify-center rounded-full border transition-colors duration-150',
@@ -159,7 +160,7 @@ function FloatingRail({ route }: { route: Route }) {
         </span>
       </button>
 
-      <div className="my-0.5 h-px w-6 bg-line" aria-hidden />
+      <div className="my-1 h-1" aria-hidden />
 
       {pages.map(p => {
         const active = route.page === p.id
@@ -184,7 +185,7 @@ function FloatingRail({ route }: { route: Route }) {
         </button>
       })}
 
-      <div className="my-0.5 h-px w-6 bg-line" aria-hidden />
+      <div className="my-1 h-1" aria-hidden />
 
       <button
         type="button"
@@ -217,7 +218,7 @@ export function ThreadPanel({ route, onClose, closeOnNavigate = false }: { route
     aria-label={tx('对话列表')}
     className="glass-strong flex h-full w-full flex-col overflow-hidden rounded-[26px] shadow-[var(--shadow-ceramic)]"
   >
-    <div className="flex h-13 shrink-0 items-center gap-2 border-b border-line/70 px-4">
+    <div className="flex h-13 shrink-0 items-center gap-2 px-4">
       <span className="min-w-0 flex-1 text-[14px] font-semibold text-fg">{tx('对话列表')}</span>
       <button
         type="button"
@@ -292,6 +293,27 @@ function ThreadList({ route, onNavigate }: { route: Route; onNavigate?: () => vo
   const ticketsOf = (cnv: string) => tickets.filter(t => t.conversationId === cnv)
   const mainWaits = main ? ticketsOf(main.id).some(needsOwner) || (activeId !== main.id && (main.unread ?? 0) > 0) : false
 
+  const ready = data != null
+  const activeGroup = !ready ? undefined : side.some(c => c.id === activeId) ? 'threads:side' : outside.some(c => c.id === activeId) ? 'threads:outside' : null
+  useGroupSelection('threads', activeId, activeGroup)
+
+  const sideGroup = useCollapsibleGroup('threads:side', true)
+  const outsideGroup = useCollapsibleGroup('threads:outside', false)
+  const sidePanel = useRef<HTMLDivElement>(null)
+  const sideHead = useRef<HTMLButtonElement>(null)
+  const outsidePanel = useRef<HTMLDivElement>(null)
+  const outsideHead = useRef<HTMLButtonElement>(null)
+  const hints = (list: Conversation[]) => ({
+    waiting: list.filter(c => ticketsOf(c.id).some(needsOwner)).length,
+    unread: list.filter(c => c.id !== activeId && (c.unread ?? 0) > 0).length,
+  })
+  const sideHints = hints(side)
+  const outsideHints = hints(outside)
+  const toggleGroup = (open: boolean, panel: HTMLElement | null, head: HTMLElement | null, toggle: () => void) => {
+    if (open) returnFocusIfInside(panel, head)
+    toggle()
+  }
+
   return <nav className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-3">
     {main && <a href="#/" onClick={onNavigate} aria-current={activeId === main.id ? 'page' : undefined}
       className={cx(
@@ -308,12 +330,36 @@ function ThreadList({ route, onNavigate }: { route: Route; onNavigate?: () => vo
       {mainWaits && <span className="mt-1.5 size-2 shrink-0 self-start rounded-full bg-accent" aria-label={tx('有新消息')} />}
     </a>}
 
-    <div className="px-2.5 pt-5 pb-1.5 text-xs font-medium text-muted">{tx('侧聊')}</div>
-    {side.length === 0 && <button onClick={() => { onNavigate?.(); go('/new') }} className="w-full rounded-xl px-2.5 py-2 text-left text-xs text-faint hover:text-muted">{tx('暂无侧聊')}</button>}
-    {side.map(c => <Item key={c.id} c={c} active={c.id === activeId} tickets={ticketsOf(c.id)} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />)}
+    <button ref={sideHead} {...sideGroup.headerProps} onClick={() => toggleGroup(sideGroup.open, sidePanel.current, sideHead.current, sideGroup.toggle)}
+      className="flex w-full items-center gap-1.5 px-2.5 pt-5 pb-1.5 text-left text-xs font-medium text-muted hover:text-fg">
+      <ChevronRight size={13} className={cx('shrink-0 transition-transform duration-150', sideGroup.open && 'rotate-90')} />
+      <span>{tx('侧聊')}</span>
+      {side.length > 0 && <span className="text-faint tabular-nums">{side.length}</span>}
+      <span className="flex-1" />
+      {sideHints.waiting > 0 && <span className="flex shrink-0 items-center gap-1 text-[11px] font-normal text-accent"><span className="size-1.5 rounded-full bg-accent" />{tx('{0} 项待确认', sideHints.waiting)}</span>}
+      {sideHints.waiting === 0 && sideHints.unread > 0 && <span className="flex shrink-0 items-center gap-1 text-[11px] font-normal text-accent"><span className="size-1.5 rounded-full bg-accent" />{tx('{0} 条未读', sideHints.unread)}</span>}
+      {!sideGroup.open && activeGroup === 'threads:side' && <span className="shrink-0 text-[11px] font-normal text-fg">{tx('当前')}</span>}
+    </button>
+    <div ref={sidePanel} id={sideGroup.panelId} hidden={!sideGroup.open} className="space-y-0.5">
+      {side.length === 0 && <button onClick={() => { onNavigate?.(); go('/new') }} className="w-full rounded-xl px-2.5 py-2 text-left text-xs text-faint hover:text-muted">{tx('暂无侧聊')}</button>}
+      {side.map(c => <Item key={c.id} c={c} active={c.id === activeId} tickets={ticketsOf(c.id)} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />)}
+    </div>
     <Archived activeId={activeId} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />
-    {outside.length > 0 && <div className="px-2.5 pt-5 pb-1.5 text-xs font-medium text-muted">{tx('来自外部')}</div>}
-    {outside.map(c => <Item key={c.id} c={c} active={c.id === activeId} tickets={ticketsOf(c.id)} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />)}
+    {outside.length > 0 && <>
+      <button ref={outsideHead} {...outsideGroup.headerProps} onClick={() => toggleGroup(outsideGroup.open, outsidePanel.current, outsideHead.current, outsideGroup.toggle)}
+        className="flex w-full items-center gap-1.5 px-2.5 pt-5 pb-1.5 text-left text-xs font-medium text-muted hover:text-fg">
+        <ChevronRight size={13} className={cx('shrink-0 transition-transform duration-150', outsideGroup.open && 'rotate-90')} />
+        <span>{tx('来自外部')}</span>
+        <span className="text-faint tabular-nums">{outside.length}</span>
+        <span className="flex-1" />
+        {outsideHints.waiting > 0 && <span className="flex shrink-0 items-center gap-1 text-[11px] font-normal text-accent"><span className="size-1.5 rounded-full bg-accent" />{tx('{0} 项待确认', outsideHints.waiting)}</span>}
+        {outsideHints.waiting === 0 && outsideHints.unread > 0 && <span className="flex shrink-0 items-center gap-1 text-[11px] font-normal text-accent"><span className="size-1.5 rounded-full bg-accent" />{tx('{0} 条未读', outsideHints.unread)}</span>}
+        {!outsideGroup.open && activeGroup === 'threads:outside' && <span className="shrink-0 text-[11px] font-normal text-fg">{tx('当前')}</span>}
+      </button>
+      <div ref={outsidePanel} id={outsideGroup.panelId} hidden={!outsideGroup.open} className="space-y-0.5">
+        {outside.map(c => <Item key={c.id} c={c} active={c.id === activeId} tickets={ticketsOf(c.id)} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />)}
+      </div>
+    </>}
   </nav>
 }
 
@@ -332,7 +378,7 @@ function MobileSidebarBody({ route }: { route: Route }) {
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <div className="px-3 pt-1">
-      <button onClick={() => openPane()} aria-expanded={paneOpen} title={tx('看看它在做什么')}
+      <button onClick={() => openPane()} aria-expanded={paneOpen} title={tx('打开右侧栏')}
         className="squish press flex w-full min-w-0 items-center gap-3 rounded-2xl border border-[var(--ceramic-border)] bg-card/85 p-2.5 text-left transition-colors duration-150 hover:bg-card">
         <span className="flex size-10 shrink-0 items-center justify-center rounded-full border border-line bg-sunken/80">
           <Avatar persona={persona} size={26} mood={mood} />
@@ -346,7 +392,7 @@ function MobileSidebarBody({ route }: { route: Route }) {
 
     <ThreadList route={route} />
 
-    <div className="flex items-center justify-between border-t border-line/70 px-3 pt-2.5 pb-3">
+    <div className="flex items-center justify-between px-3 pt-3 pb-3">
       <More route={route} />
       <button onClick={() => go('/new')} className="press flex items-center gap-1.5 rounded-full border border-line bg-card px-3 py-1.5 text-[13px] text-fg shadow-2xs hover:border-faint"><SquarePen size={14} />{tx('新侧聊')}</button>
     </div>
@@ -356,14 +402,27 @@ function MobileSidebarBody({ route }: { route: Route }) {
 /** 已归档 N ›: side chats put away; they open in place and can go back with 放回侧聊. */
 function Archived({ activeId, onChanged, onNavigate }: { activeId: string | undefined; onChanged(): void; onNavigate?: () => void }) {
   const qc = useQueryClient()
-  const [open, setOpen] = useState(false)
-  const list = useQuery({ queryKey: ['conversations', 'archived'], queryFn: () => api.get<{ conversations: Conversation[] }>('/conversations?archived=1') }).data?.conversations ?? []
+  const archivedQuery = useQuery({ queryKey: ['conversations', 'archived'], queryFn: () => api.get<{ conversations: Conversation[] }>('/conversations?archived=1') })
+  const list = archivedQuery.data?.conversations ?? []
+  const ready = archivedQuery.data != null
   const changed = () => { onChanged(); qc.invalidateQueries({ queryKey: ['conversations', 'archived'] }) }
+  const group = useCollapsibleGroup('threads:archived', false)
+  const panel = useRef<HTMLDivElement>(null)
+  const head = useRef<HTMLButtonElement>(null)
+  const containsActive = list.some(c => c.id === activeId)
+  useGroupSelection('threads-archived', activeId, !ready ? undefined : containsActive ? 'threads:archived' : null)
   if (!list.length) return null
   return <>
-    <button onClick={() => setOpen(v => !v)} aria-expanded={open} className="flex items-center gap-1 px-2.5 pt-3 pb-1 text-xs text-faint hover:text-muted"> {tx('已归档 {0}', list.length)}<ChevronRight size={13} className={cx('transition-transform duration-150', open && 'rotate-90')} />
+    <button ref={head} {...group.headerProps} onClick={() => { if (group.open) returnFocusIfInside(panel.current, head.current); group.toggle() }}
+      className="flex w-full items-center gap-1.5 px-2.5 pt-3 pb-1 text-left text-xs text-muted hover:text-fg">
+      <ChevronRight size={13} className={cx('shrink-0 transition-transform duration-150', group.open && 'rotate-90')} />
+      <span>{tx('已归档 {0}', list.length)}</span>
+      <span className="flex-1" />
+      {!group.open && containsActive && <span className="text-[11px] text-fg">{tx('当前')}</span>}
     </button>
-    {open && list.map(c => <Item key={c.id} c={c} active={c.id === activeId} tickets={[]} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />)}
+    <div ref={panel} id={group.panelId} hidden={!group.open} className="space-y-0.5">
+      {list.map(c => <Item key={c.id} c={c} active={c.id === activeId} tickets={[]} onChanged={changed} {...(onNavigate ? { onNavigate } : {})} />)}
+    </div>
   </>
 }
 
@@ -404,7 +463,7 @@ function Item({ c, active, tickets, onChanged, onNavigate }: { c: Conversation; 
   const done = !live.length && tickets.length > 0 && tickets.every(t => t.ended?.outcome === 'completed')
   const unread = !active && (c.unread ?? 0) > 0
   const latest = [...tickets].sort((a, b) => b.updatedAt - a.updatedAt)[0]
-  const sub = waiting ? tx('等你点头') : working ? (latest?.latestReport?.summary || latest?.title || tx('在做')) : done ? tx('{0} 做完', day(c.updatedAt)) : c.lastMessage?.replace(/\s+/g, ' ') || day(c.updatedAt)
+  const sub = waiting ? tx('待确认') : working ? (latest?.latestReport?.summary || latest?.title || tx('进行中')) : done ? tx('{0} 已完成', day(c.updatedAt)) : c.lastMessage?.replace(/\s+/g, ' ') || day(c.updatedAt)
   return <div ref={ref} className="group relative">
     <a href={`#/c/${c.id}`} onClick={onNavigate} aria-current={active ? 'page' : undefined} className={cx('press relative flex items-center gap-2.5 rounded-xl py-2 pr-9 pl-2.5 transition-colors',
       active ? 'bg-card shadow-2xs ring-1 ring-[var(--ceramic-border)]' : 'hover:bg-sunken/70')}>

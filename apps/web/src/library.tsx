@@ -50,25 +50,27 @@ export function Library() {
   return <div className="h-full overflow-y-auto">
     <div className="mx-auto max-w-[56rem] px-4 pt-8 pb-16 md:px-6">
       <header className="anim-rise">
-        <h1 className="font-display text-3xl font-semibold">{tx('成果')}</h1>
+        <h1 className="font-display text-3xl font-semibold">{tx('文件')}</h1>
       </header>
 
-      {items && !items.length && <div className="mt-10"><Empty icon={<FolderOpen size={26} />} title={tx('还没有东西')} action={<Button size="sm" variant="ink" onClick={() => go('/')}>{tx('去主聊交代一件事')}</Button>}> {tx('糯糯做完的事如果有文件（报告、表格、图片……），会跟着回复一起发给你，也会放在这里。')}</Empty></div>}
+      {items && !items.length && <div className="mt-10"><Empty icon={<FolderOpen size={26} />} title={tx('暂无文件')} action={<Button size="sm" variant="ink" onClick={() => go('/')}>{tx('新建任务')}</Button>}> {tx('任务生成的报告、表格、图片等文件会显示在这里，并随回复发送。')}</Empty></div>}
 
       {!!all.length && <div className="mt-7 flex items-center justify-between gap-3">
-        {kinds.length > 1 ? <Seg<'all' | Kind> label={tx('筛选成果')} value={filter} onChange={setFilter} className="w-fit"
+        {kinds.length > 1 ? <Seg<'all' | Kind> label={tx('筛选文件')} value={filter} onChange={setFilter} className="w-fit"
           options={[{ id: 'all', label: tx('全部') }, ...kinds.map(k => ({ id: k, label: KIND_LABEL[k] }))]} /> : <span />}
         <button onClick={() => setByName(v => !v)} className="press flex items-center gap-1 rounded-full px-2 py-1 text-[13px] text-muted hover:text-fg">
-          {byName ? tx('按名字') : tx('最近')}<ArrowDownUp size={13} />
+          {byName ? tx('按名称') : tx('最近')}<ArrowDownUp size={13} />
         </button>
       </div>}
 
-      <div key={filter + byName} className="mt-5 grid grid-cols-1 gap-x-5 gap-y-6 sm:grid-cols-2 lg:grid-cols-3">
-        {shown.map((a, i) => <button key={a.id} onClick={() => setOpen(a)} className="card-in press group text-left" style={{ animationDelay: `${Math.min(i, 8) * 50}ms` }}>
-          <Thumb a={a} kind={a.kind} />
-          <div className="mt-2.5 truncate px-0.5 text-sm font-medium">{stem(a.name)}</div>
-          <div className="mt-0.5 truncate px-0.5 text-xs text-faint">{[KIND_LABEL[a.kind], day(a.createdAt), where(a)].filter(Boolean).join(' · ')}</div>
-        </button>)}
+      <div key={filter + byName} className="content-container mt-6">
+        <div className="grid grid-cols-1 items-start gap-x-5 gap-y-6 @min-[460px]:grid-cols-2 @min-[700px]:grid-cols-3">
+          {shown.map((a, i) => <button key={a.id} onClick={() => setOpen(a)} className="card-in press group min-w-0 text-left" style={{ animationDelay: `${Math.min(i, 8) * 50}ms` }}>
+            <Thumb a={a} kind={a.kind} />
+            <div className="mt-2.5 line-clamp-2 px-0.5 text-sm leading-5 font-medium break-words">{stem(a.name)}</div>
+            <div className="mt-0.5 truncate px-0.5 text-xs text-faint">{[KIND_LABEL[a.kind], day(a.createdAt), where(a)].filter(Boolean).join(' · ')}</div>
+          </button>)}
+        </div>
       </div>
     </div>
     {open && <ArtifactModal id={open.id} name={open.name} onClose={() => setOpen(null)} />}
@@ -77,7 +79,7 @@ export function Library() {
 
 /** The card's top half: the shape of what is inside. */
 function Thumb({ a, kind }: { a: Artifact; kind: Kind }) {
-  const frame = 'relative h-40 overflow-hidden rounded-[20px] border border-[var(--ceramic-border)] bg-card/85 shadow-[var(--shadow-bubble)] transition-colors duration-150 group-hover:bg-card'
+  const frame = 'relative h-40 overflow-hidden rounded-[20px] bg-card/85 transition-colors duration-150 group-hover:bg-card'
   const [broken, setBroken] = useState(false)
   if (kind === 'image') return <div className={frame}>
     {broken ? <ImageIcon size={28} className="absolute inset-0 m-auto text-faint" />

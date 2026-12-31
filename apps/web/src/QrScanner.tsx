@@ -109,8 +109,8 @@ export function QrScanner({ onDetected, onClose }: { onDetected(value: string): 
   }
 
   return <div className="anim-fade fixed inset-0 z-50 flex items-center justify-center bg-[var(--scrim)] p-4" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
-    <div role="dialog" aria-modal="true" aria-label={tx('扫描配对二维码')} className="anim-pop w-full max-w-md overflow-hidden rounded-3xl border border-line bg-panel p-5 shadow-2xl">
-      <div className="flex items-center justify-between gap-2 pb-3">
+    <div role="dialog" aria-modal="true" aria-label={tx('扫描配对二维码')} className="anim-pop w-full max-w-md overflow-hidden rounded-3xl bg-panel p-5 shadow-2xl">
+      <div className="flex items-center justify-between gap-2 pb-4">
         <h2 className="text-base font-semibold">{tx('扫描配对二维码')}</h2>
         <button type="button" onClick={onClose} aria-label={tx('关闭')} className="press rounded-full p-1.5 text-muted hover:bg-sunken hover:text-fg"><X size={16} /></button>
       </div>

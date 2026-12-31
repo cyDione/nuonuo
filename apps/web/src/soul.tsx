@@ -43,7 +43,7 @@ function Sheet({ hues, icon, title, sub, mode, onMode, actions, onClose, dirty, 
   const latest = useRef({ onClose, dirty })
   latest.current = { onClose, dirty }
   const close = () => {
-    if (latest.current.dirty && !confirm(tx('改的还没保存，确定关掉？'))) return
+    if (latest.current.dirty && !confirm(tx('有未保存的修改，确定关闭？'))) return
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return latest.current.onClose()
     setLeaving(true)
     setTimeout(() => latest.current.onClose(), 150)
@@ -66,7 +66,7 @@ function Sheet({ hues, icon, title, sub, mode, onMode, actions, onClose, dirty, 
         <span className="flex-1" />{actions}
       </div>
       <div className={cx('min-h-0 flex-1 overflow-y-auto px-7 pb-5', mode === 'edit' && 'flex flex-col pt-1')}>{children}</div>
-      {mode === 'edit' && footer && <div className="flex shrink-0 items-center gap-2 border-t border-line px-6 py-3.5">{footer}</div>}
+      {mode === 'edit' && footer && <div className="flex shrink-0 items-center gap-2 px-6 py-3.5">{footer}</div>}
     </div>
   </div>
 }
@@ -88,7 +88,7 @@ function Footer({ hint, error, saving, disabled, onCancel, onSave }: { hint: str
   </>
 }
 
-const BY: Record<string, string> = { owner: tx('你改的'), router: tx('按你说的改的'), watchdog: tx('自己纠正的'), system: tx('系统') }
+const BY: Record<string, string> = { owner: tx('手动修改'), router: tx('按对话修改'), watchdog: tx('巡检修正'), system: tx('系统') }
 const day = (at: number) => { const d = new Date(at); return tx('{0} 月 {1} 日', d.getMonth() + 1, d.getDate()) }
 
 export function SoulSheet({ hues, onClose }: { hues: Pair; onClose(): void }) {
@@ -101,9 +101,9 @@ export function SoulSheet({ hues, onClose }: { hues: Pair; onClose(): void }) {
   const refresh = () => qc.invalidateQueries({ queryKey: ['instructions'] })
   const save = useMutation({ mutationFn: () => api.put('/instructions', { body: draft }), onSuccess: () => { refresh(); setMode('preview') } })
   const restore = useMutation({ mutationFn: (version: number) => api.post('/instructions/restore', { version }), onSuccess: () => { refresh(); setHistory(false) } })
-  const toMode = (m: Mode) => { if (m === 'edit') { setDraft(body); setHistory(false) } else if (draft !== body && !confirm(tx('改的还没保存，不要了吗？'))) return; setMode(m) }
+  const toMode = (m: Mode) => { if (m === 'edit') { setDraft(body); setHistory(false) } else if (draft !== body && !confirm(tx('确定放弃未保存的修改？'))) return; setMode(m) }
   const v = data?.current
-  const sub = !v?.version ? tx('还没写过') : mode === 'edit' ? tx('第 {0} 版 · 正在改', v.version) : tx('第 {0} 版 · {1} · {2}', v.version, BY[v.by] ?? v.by, day(v.at))
+  const sub = !v?.version ? tx('暂无内容') : mode === 'edit' ? tx('第 {0} 版 · 正在改', v.version) : tx('第 {0} 版 · {1} · {2}', v.version, BY[v.by] ?? v.by, day(v.at))
   return <Sheet hues={hues} icon={<ScrollText size={20} />} title={tx('灵魂')} sub={sub} mode={mode} onMode={toMode} onClose={onClose} dirty={mode === 'edit' && draft !== body}
     actions={!!data?.history.length && mode === 'preview' && <button type="button" onClick={() => setHistory(h => !h)} aria-pressed={history}
       className={cx('flex items-center gap-1.5 rounded-full px-2 py-1 text-[13px] hover:text-fg', history ? 'text-fg' : 'text-muted')}><History size={13} />{tx('历史版本')}</button>}
@@ -112,7 +112,7 @@ export function SoulSheet({ hues, onClose }: { hues: Pair; onClose(): void }) {
     {!data ? null : mode === 'edit'
       ? <Editor value={draft} onChange={setDraft} placeholder={tx('## 沟通方式\n- 结论先说，别客套\n\n## 做事边界\n- 花钱、发出去之前先问我\n\n也可以直接把一大段规矩贴进来。')} />
       : history
-        ? <ol className="divide-y divide-line">{data.history.map(h => <li key={h.version} className="flex items-start gap-3 py-3">
+        ? <ol className="space-y-1">{data.history.map(h => <li key={h.version} className="flex items-start gap-3 py-3">
           <div className="min-w-0 flex-1">
             <div className="text-sm">{tx('第 {0} 版', h.version)} <span className="text-xs text-faint">· {BY[h.by] ?? h.by} · {day(h.at)}</span></div>
             {h.note && <div className="text-xs text-muted">{h.note}</div>}
@@ -121,7 +121,7 @@ export function SoulSheet({ hues, onClose }: { hues: Pair; onClose(): void }) {
           {h.version === data.current.version ? <span className="shrink-0 pt-0.5 text-xs text-faint">{tx('现在')}</span>
             : <button type="button" onClick={() => restore.mutate(h.version)} disabled={restore.isPending} className="press h-7 shrink-0 rounded-full border border-line px-3 text-xs hover:bg-sunken">{tx('恢复')}</button>}
         </li>)}</ol>
-        : <Markdown text={body} empty={tx('还没写。点「编辑」，把你希望它一直遵守的规矩写进来：怎么跟你说话、什么能自己做、做完要交什么。')} />}
+        : <Markdown text={body} empty={tx('暂无内容。点击「编辑」设置沟通方式、执行边界和交付要求。')} />}
   </Sheet>
 }
 
@@ -161,7 +161,7 @@ function PendingGroupSection({
     <details
       open={open}
       onToggle={e => setOpen((e.currentTarget as HTMLDetailsElement).open)}
-      className="group rounded-2xl border border-line bg-sunken/75 px-4 py-3"
+      className="group rounded-2xl bg-sunken/65 px-4 py-3"
     >
       <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[13px] font-medium text-fg select-none [&::-webkit-details-marker]:hidden">
         <span className="flex items-center gap-1.5">
@@ -171,7 +171,7 @@ function PendingGroupSection({
       </summary>
       <div className="mt-2.5 space-y-2.5">
         <p className="text-xs text-muted">{hint}</p>
-        <ul className="divide-y divide-line/70">
+        <ul className="space-y-1">
           {shown.map(item => {
             const err = itemErrors[item.id]
             const isBusy = busyId === item.id
@@ -204,7 +204,7 @@ function PendingGroupSection({
                       onClick={() => onDecide(item, 'confirm')}
                       className="press h-7 rounded-full bg-ink px-2.5 text-xs font-medium text-ink-fg disabled:opacity-50"
                     >
-                      {tx('记住')}
+                      {tx('确认')}
                     </button>
                   </div>
                 </div>
@@ -297,7 +297,7 @@ export function MemorySheet({ hues, count, onClose }: { hues: Pair; count: numbe
       setEditState(prev => exitMemoryEdit(prev, fresh?.markdown ?? prev.draft, r.version ?? fresh?.version))
       setNote(
         r.added || r.removed
-          ? [r.added && tx('记住了 {0} 件', r.added), r.removed && tx('忘掉了 {0} 件', r.removed)].filter(Boolean).join('，')
+          ? [r.added && tx('新增 {0} 条', r.added), r.removed && tx('移除 {0} 条', r.removed)].filter(Boolean).join('，')
           : tx('已保存。'),
       )
     },
@@ -322,7 +322,7 @@ export function MemorySheet({ hues, count, onClose }: { hues: Pair; count: numbe
     mutationFn: () => api.post<{ expired: number; merged: number }>('/memories/consolidate'),
     onSuccess: r => {
       void refresh()
-      setNote(r.expired || r.merged ? tx('合并了 {0} 件，清掉过期的 {1} 件', r.merged, r.expired) : tx('已经很整齐了'))
+      setNote(r.expired || r.merged ? tx('合并 {0} 条，移除过期内容 {1} 条', r.merged, r.expired) : tx('无需整理'))
     },
   })
 
@@ -337,7 +337,7 @@ export function MemorySheet({ hues, count, onClose }: { hues: Pair; count: numbe
     },
     onSuccess: (_res, v) => {
       setItemErrors(prev => clearDecisionFailure(prev, v.id))
-      setNote(v.action === 'confirm' ? tx('已记住。') : tx('已忽略，这条记录不会自动生效。'))
+      setNote(v.action === 'confirm' ? tx('已保存。') : tx('已忽略，这条记录不会自动生效。'))
       void refresh()
     },
     onError: (error, v) => {
@@ -359,7 +359,7 @@ export function MemorySheet({ hues, count, onClose }: { hues: Pair; count: numbe
       setEditState(prev => enterMemoryEdit(prev, md, version))
       return
     }
-    if (dirty && !confirm(tx('改的还没保存，不要了吗？'))) return
+    if (dirty && !confirm(tx('确定放弃未保存的修改？'))) return
     setSaveError(undefined)
     setEditState(prev => exitMemoryEdit(prev, md, version))
   }
@@ -386,7 +386,7 @@ export function MemorySheet({ hues, count, onClose }: { hues: Pair; count: numbe
             type="button"
             onClick={() => tidy.mutate()}
             disabled={tidy.isPending}
-            title={tx('合并重复的，清掉过期的')}
+            title={tx('合并重复项并移除过期内容')}
             className="rounded-full px-2 py-1 text-[13px] text-muted hover:text-fg disabled:opacity-50"
           >
             {tx('整理')}
@@ -395,7 +395,7 @@ export function MemorySheet({ hues, count, onClose }: { hues: Pair; count: numbe
       }
       footer={
         <Footer
-          hint={tx('一行一条。删掉的它会忘掉，新写的它会记住；项目写在「## 项目 · 名字」下面。')}
+          hint={tx('每行一条。删除行将移除对应记忆；项目记忆置于「## 项目 · 名字」下。')}
           error={saveError}
           saving={save.isPending}
           disabled={!dirty || Boolean(editState.conflict)}
@@ -447,12 +447,12 @@ export function MemorySheet({ hues, count, onClose }: { hues: Pair; count: numbe
         </div>
       ) : (
         <div className="space-y-5">
-          <Markdown text={shown} empty={tx('还没有记忆。照常聊就好，需要时也可以点「编辑」直接写。')} />
+          <Markdown text={shown} empty={tx('暂无记忆。可点击「编辑」手动添加。')} />
           {(grouped.observing.length > 0 || grouped.reviewOnly.length > 0) && (
-            <div className="space-y-2.5 border-t border-line pt-4">
+            <div className="space-y-3 pt-2">
               <PendingGroupSection
                 title={tx('观察中 · {0} 件', grouped.observing.length)}
-                hint={tx('日常聊天中留意到的偏好，多次一致后会自动记住，不用专门处理。')}
+                hint={tx('多次一致的偏好将自动保存，无需手动处理。')}
                 items={grouped.observing}
                 scopes={scopes}
                 busyId={busyId}

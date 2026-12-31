@@ -94,10 +94,10 @@ export const useTickets = (enabled = true) => useQuery({ queryKey: ['tickets'], 
 
 /** What a stage means to the owner, in plain words. */
 export const STATE_TEXT: Record<Stage, string> = {
-  'person/approve': tx('等你点头'), 'person/answer': tx('等你回复'), 'person/blocked': tx('卡住了'), 'person/failed': tx('出了问题'),
-  queued: tx('马上开始'), working: tx('正在做'), idle: tx('在等后续'), ended: tx('已结束'),
+  'person/approve': tx('待确认'), 'person/answer': tx('待回复'), 'person/blocked': tx('已阻塞'), 'person/failed': tx('执行失败'),
+  queued: tx('排队中'), working: tx('进行中'), idle: tx('等待后续'), ended: tx('已结束'),
 }
-export const endedText = (t: Ticket) => (t.ended?.outcome === 'completed' ? tx('完成了') : t.ended?.outcome === 'dropped' ? tx('不需要做') : tx('停下了'))
+export const endedText = (t: Ticket) => (t.ended?.outcome === 'completed' ? tx('已完成') : t.ended?.outcome === 'dropped' ? tx('已取消') : tx('已停止'))
 export const needsOwner = (t: Ticket) => t.stage.startsWith('person/')
 /** Whether the current device scopes allow task-mutation endpoints such as `/tickets/:id/answer` and `/tickets/:id/attention/defer`. */
 export const canWriteTaskScopes = (scopes: readonly string[]) =>
@@ -171,7 +171,7 @@ export function validRecommendation(attention: Ticket['attention']): { recommend
 /** Deterministic approval facts shown in the card (AC-11b): never the model's summary text. */
 export function ApprovalFacts({ details }: { details: ApprovalDetails | null | undefined }) {
   if (!details) return null
-  return <div className="mt-2 rounded-xl border border-line/80 bg-sunken/45 px-3 py-2">
+  return <div className="mt-2 rounded-xl bg-sunken px-3 py-2.5">
     <div className="mb-1 text-[11px] font-semibold text-muted">{tx('真实参数')}</div>
     <dl className="grid grid-cols-[3.5em_1fr] gap-x-2 gap-y-1 text-[12.5px]">
       {details.rows.map(r => <div key={r.label} className="contents"><dt className="text-faint">{r.label}</dt><dd className="min-w-0 break-words font-medium text-fg">{r.value}</dd></div>)}
@@ -281,28 +281,28 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned, onDefer 
   const [handoff, setHandoff] = useState<string | null>(null)
   const [detail, setDetail] = useState(false)
 
-  const shell = (children: React.ReactNode) => <div className="ceramic-card max-w-xl rounded-[22px] px-5 py-4">{children}</div>
+  const shell = (children: React.ReactNode) => <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">{children}</div>
 
   if (t.approvals[0]?.card) return renderApprovalCard(t, { onEdit, onLearned })
   if (t.approvals.length) {
     const a = t.approvals[0]!
     return shell(<>
-      <div className="flex items-center gap-2 text-sm font-semibold"><Tile><ShieldAlert size={15} /></Tile>{tx('这一步要你同意')}{a.risk === 'destructive' ? tx('（不可撤销）') : ''}</div>
+      <div className="flex items-center gap-2 text-sm font-semibold"><Tile><ShieldAlert size={15} /></Tile>{tx('此操作需要确认')}{a.risk === 'destructive' ? tx('（不可撤销）') : ''}</div>
       <div className="mt-2 text-sm text-pretty text-muted">{a.reason}</div>
       <ApprovalFacts details={a.details} />
       <button onClick={() => setDetail(v => !v)} className="mt-1.5 flex items-center gap-0.5 text-xs text-faint hover:text-muted">{detail ? <ChevronDown size={12} /> : <ChevronRight size={12} />}{tx('具体操作')}</button>
       {detail && <pre className="anim-fade mt-1 overflow-x-auto rounded-xl bg-sunken px-3 py-2 font-mono text-xs whitespace-pre-wrap">{a.command}</pre>}
       <div className="mt-3 flex flex-wrap gap-1.5">
-        <Button size="sm" variant="primary" disabled={decide.isPending} onClick={() => decide.mutate({ id: a.id, approve: true })}>{tx('同意这一次')}</Button>
-        {a.standing && <Button size="sm" disabled={decide.isPending} title={tx('这件事做完之前，同类操作不再问你')} onClick={() => decide.mutate({ id: a.id, approve: true, scope: 'task' })}>{tx('这件事里都同意')}</Button>}
-        {a.standing && <Button size="sm" disabled={decide.isPending} title={tx('以后同类操作不再问你，可以在「权限」里撤销')} onClick={() => decide.mutate({ id: a.id, approve: true, scope: 'always' })}>{tx('以后这类直接做')}</Button>}
+        <Button size="sm" variant="primary" disabled={decide.isPending} onClick={() => decide.mutate({ id: a.id, approve: true })}>{tx('本次允许')}</Button>
+        {a.standing && <Button size="sm" disabled={decide.isPending} title={tx('本任务完成前，同类操作无需再次确认')} onClick={() => decide.mutate({ id: a.id, approve: true, scope: 'task' })}>{tx('本任务内允许')}</Button>}
+        {a.standing && <Button size="sm" disabled={decide.isPending} title={tx('同类操作将不再询问，可在「权限」中撤销')} onClick={() => decide.mutate({ id: a.id, approve: true, scope: 'always' })}>{tx('始终允许同类操作')}</Button>}
         <Button size="sm" disabled={decide.isPending} onClick={() => { const note = prompt(tx('不同意的原因（可留空）')) ?? undefined; decide.mutate({ id: a.id, approve: false, ...(note ? { note } : {}) }) }}>{tx('不同意')}</Button>
       </div>
-      {t.approvals.length > 1 && <div className="mt-1.5 text-xs text-faint">{tx('还有')} {t.approvals.length - 1} {tx('步也在等你')}</div>}
+      {t.approvals.length > 1 && <div className="mt-1.5 text-xs text-faint">{tx('还有')} {t.approvals.length - 1} {tx('项待确认')}</div>}
     </>)
   }
   if (t.attention?.kind === 'handoff') return shell(<>
-    <div className="flex items-center gap-2 text-sm font-semibold"><Tile><Globe size={15} /></Tile>{tx('需要你在浏览器里操作一下')}</div>
+    <div className="flex items-center gap-2 text-sm font-semibold"><Tile><Globe size={15} /></Tile>{tx('需要浏览器手动操作')}</div>
     <div className="mt-2 text-sm text-pretty text-muted">{t.attention.question}</div>
     <Button size="sm" variant="primary" className="mt-3" onClick={() => setHandoff(t.attention!.question)}>{tx('打开浏览器')}</Button>
     {handoff && <Suspense fallback={null}><LazyHandoffModal ticketId={t.id} reason={handoff} onClose={() => setHandoff(null)} /></Suspense>}
@@ -326,9 +326,9 @@ export function NeedsYou({ t, hideSurface, onAnswer, onEdit, onLearned, onDefer 
   }
   if (t.stage === 'person/blocked' || t.stage === 'person/failed') return shell(<div className="flex flex-wrap items-center gap-1.5">
     <Tile>{t.stage === 'person/failed' ? <AlertTriangle size={15} /> : <Hand size={15} />}</Tile>
-    <span className="mr-auto text-sm text-pretty text-muted">「{t.title}」{t.stage === 'person/failed' ? tx('出了问题') : tx('卡住了')}{tx('——可以直接回复我，或者：')}</span>
-    <Button size="sm" onClick={() => retry.mutate()} disabled={retry.isPending}><RotateCcw size={13} />{tx('再试一次')}</Button>
-    <Button size="sm" variant="ghost" onClick={() => stop.mutate()} disabled={stop.isPending}>{tx('算了')}</Button>
+    <span className="mr-auto text-sm text-pretty text-muted">「{t.title}」{t.stage === 'person/failed' ? tx('执行失败') : tx('已阻塞')}{tx('。可直接回复，或选择：')}</span>
+    <Button size="sm" onClick={() => retry.mutate()} disabled={retry.isPending}><RotateCcw size={13} />{tx('重试')}</Button>
+    <Button size="sm" variant="ghost" onClick={() => stop.mutate()} disabled={stop.isPending}>{tx('停止')}</Button>
   </div>)
   return null
 }
@@ -345,8 +345,8 @@ export function GroupedQuestions({ tickets, renderedSurfaceIds, onAnswer, onDefe
   const [openCustom, setOpenCustom] = useState<Record<string, boolean>>({})
   if (!tickets.length) return null
   void onEdit
-  return <div className="ceramic-card max-w-xl rounded-[22px] px-5 py-4">
-    <div className="flex items-center gap-2 text-sm font-semibold"><Tile><MessageCircleQuestion size={15} /></Tile>{tx('等你回答')}（{tickets.length}）</div>
+  return <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">
+    <div className="flex items-center gap-2 text-sm font-semibold"><Tile><MessageCircleQuestion size={15} /></Tile>{tx('待回答')}（{tickets.length}）</div>
     <div className="mt-1 text-[11.5px] text-faint">{tx('同一对话里的问题集中展示；提交其中一项不会影响其他问题、接管或审批。')}</div>
     <div className="mt-3 space-y-3">
       {tickets.map(t => {
@@ -364,7 +364,7 @@ export function GroupedQuestions({ tickets, renderedSurfaceIds, onAnswer, onDefe
           setOpenCustom(prev => ({ ...prev, [t.id]: false }))
           onAnswer(val, t.id, false)
         }
-        return <div key={`${t.id}:${a.at}`} className="rounded-xl border border-line/80 bg-sunken/30 px-3 py-2.5">
+        return <div key={`${t.id}:${a.at}`} className="rounded-xl bg-sunken/50 px-3 py-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
               <div className="truncate text-[12px] font-medium text-muted">{t.title}</div>
@@ -427,7 +427,7 @@ function ApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text
     },
   })
   const [detail, setDetail] = useState(false)
-  return <div className="ceramic-card max-w-[min(100%,540px)] overflow-hidden rounded-[24px]">
+  return <div className="max-w-[min(100%,540px)] overflow-hidden rounded-[24px] bg-card">
     <div className="flex items-center gap-2.5 px-5 pt-4 pb-3">
       <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent"><ShieldAlert size={15} /></span>
       <span className="min-w-0 flex-1 truncate text-[14px] font-semibold text-fg">{card.title}</span>
@@ -440,17 +440,17 @@ function ApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text
       <ApprovalFacts details={a.details} />
       <button onClick={() => setDetail(v => !v)} className="mt-2.5 flex items-center gap-0.5 text-xs text-faint hover:text-muted">{detail ? <ChevronDown size={12} /> : <ChevronRight size={12} />}{tx('具体操作')}</button>
       {detail && <pre className="anim-fade mt-1.5 overflow-x-auto rounded-xl bg-sunken px-3 py-2 font-mono text-xs whitespace-pre-wrap">{a.command}</pre>}
-      <div className="mt-4 flex items-center gap-2 border-t border-dashed border-line pt-3.5">
+      <div className="mt-4 flex items-center gap-2">
         <button onClick={() => decide.mutate({ approve: true })} disabled={decide.isPending || done}
           className="press flex h-9 items-center gap-1.5 rounded-full bg-accent px-5 text-[13px] font-semibold text-accent-fg shadow-xs hover:opacity-95 disabled:cursor-default">
           {done && <svg viewBox="0 0 16 16" className="size-3.5" aria-hidden><path d="M3 8.5 6.5 12 13 4.5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" pathLength={1} className="check-draw" /></svg>}
-          {done ? tx('好了') : card.confirm}
+          {done ? tx('已提交') : card.confirm}
         </button>
-        {!done && <button onClick={() => decide.mutate({ approve: false })} disabled={decide.isPending} className="press h-9 rounded-full bg-sunken px-4 text-[13px] font-medium text-muted hover:text-fg">{tx('先不要')}</button>}
-        {!done && onEdit && <button onClick={() => onEdit(tx('这一步改一下：'))} className="ml-auto text-xs text-muted hover:text-fg">{tx('改一下')}</button>}
+        {!done && <button onClick={() => decide.mutate({ approve: false })} disabled={decide.isPending} className="press h-9 rounded-full bg-sunken px-4 text-[13px] font-medium text-muted hover:text-fg">{tx('暂不')}</button>}
+        {!done && onEdit && <button onClick={() => onEdit(tx('修改此步骤：'))} className="ml-auto text-xs text-muted hover:text-fg">{tx('修改')}</button>}
       </div>
       {!done && a.standing && <button onClick={() => decide.mutate({ approve: true, scope: 'always' })} disabled={decide.isPending}
-        className="mt-2.5 flex items-center gap-1 text-xs text-muted hover:text-fg"><Repeat size={12} />{tx('{0}，以后这类直接做', card.confirm)}</button>}
+        className="mt-2.5 flex items-center gap-1 text-xs text-muted hover:text-fg"><Repeat size={12} />{tx('{0}，以后始终允许同类操作', card.confirm)}</button>}
     </div>
   </div>
 }
@@ -467,9 +467,9 @@ export function LearnedNote({ l, onUndone }: { l: Learned; name?: string; onUndo
   const [undone, setUndone] = useState(false)
   const undo = useMutation({ mutationFn: () => api.del(`/grants/${l.grantId}`), onSuccess: () => { setUndone(true); qc.invalidateQueries({ queryKey: ['grants'] }); setTimeout(onUndone, 1200) } })
   return <div className="max-w-[min(100%,520px)]">
-    <div className="flex items-center gap-2 rounded-[14px] border border-line bg-card px-3.5 py-2.5 text-sm">
+    <div className="flex items-center gap-2 rounded-[14px] bg-sunken/60 px-3.5 py-2.5 text-sm">
       <CheckCircle2 size={15} className="shrink-0 text-ok" />
-      <span className="min-w-0 flex-1 truncate">{l.title}<span className="text-faint"> · {undone ? tx('下次还会先问你') : tx('以后这类直接做')}</span></span>
+      <span className="min-w-0 flex-1 truncate">{l.title}<span className="text-faint"> · {undone ? tx('下次仍需确认') : tx('始终允许同类操作')}</span></span>
       {!undone && <button onClick={() => undo.mutate()} disabled={undo.isPending} className="shrink-0 text-xs text-muted hover:text-fg">{tx('撤销')}</button>}
     </div>
   </div>

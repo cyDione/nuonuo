@@ -8,26 +8,26 @@ import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAt
 import { cx } from '../ui'
 import { tx } from '../i18n'
 
-export function Page({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
-  return <div className="space-y-6">
+export function Page({ title, action, children, wide }: { title: string; action?: ReactNode; children: ReactNode; wide?: boolean }) {
+  return <div className={cx('space-y-7 md:space-y-9', wide && 'mx-auto w-full max-w-[1040px]')}>
     <div className="flex min-h-9 items-center gap-3">
-      <h1 className="min-w-0 flex-1 text-[26px] leading-tight font-semibold">{title}</h1>
+      <h1 className="min-w-0 flex-1 text-[26px] leading-tight font-semibold sm:text-[28px]">{title}</h1>
       {action}
     </div>
     {children}
   </div>
 }
 
-/** A caption, a grey group of rows, and an optional footnote under it. */
+/** A caption, a soft group of rows, and an optional footnote under it. Rows are separated by spacing, not per-row rules. */
 export function Section({ title, foot, children, className }: { title?: ReactNode; foot?: ReactNode; children: ReactNode; className?: string }) {
   return <section>
-    {title && <h2 className="mb-2 text-[13px] text-muted">{title}</h2>}
-    <div className={cx('ceramic-card rounded-[20px] px-4 [&>*+*]:border-t [&>*+*]:border-line', className)}>{children}</div>
+    {title && <h2 className="mb-3 px-1 text-[13px] font-medium text-muted">{title}</h2>}
+    <div className={cx('rounded-[18px] bg-card/85 px-4 py-1', className)}>{children}</div>
     {foot && <Foot>{foot}</Foot>}
   </section>
 }
 
-export const Foot = ({ children }: { children: ReactNode }) => <p className="mt-2 px-1 text-xs leading-5 text-faint">{children}</p>
+export const Foot = ({ children }: { children: ReactNode }) => <p className="mt-3 px-1 text-xs leading-5 text-faint">{children}</p>
 
 /** One row: what it is (and a line on what it does) on the left, the control on the right. With `href`/`onClick` it opens something. */
 export function Row({ label, sub, children, href, onClick, icon, top, className }: {
@@ -42,7 +42,7 @@ export function Row({ label, sub, children, href, onClick, icon, top, className 
     {children != null && <span className="flex shrink-0 items-center gap-2">{children}</span>}
     {(href || onClick) && <ChevronRight size={16} className="shrink-0 text-faint" />}
   </>
-  const cls = cx('flex min-h-[52px] w-full gap-3 py-2.5 text-left', top ? 'items-start' : 'items-center', className)
+  const cls = cx('flex min-h-[52px] w-full gap-3 py-3 text-left', top ? 'items-start' : 'items-center', className)
   if (href) return <a href={href} className={cx(cls, 'hover:opacity-80')}>{body}</a>
   if (onClick) return <button type="button" onClick={onClick} className={cx(cls, 'hover:opacity-80')}>{body}</button>
   return <div className={cls}>{body}</div>
@@ -84,11 +84,11 @@ export function Btn({ tone = 'plain', className, ...p }: ButtonHTMLAttributes<HT
     tone === 'ink' ? 'bg-ink text-ink-fg hover:opacity-90' : 'border border-line bg-card hover:border-faint', tone === 'danger' && 'text-danger', className)} />
 }
 
-/** A status: 运行中 / 已连接 (green), 出错 / 加载失败 (red), or neutral. */
+/** A quiet status: a small dot beside plain words. Failures and warnings keep their semantic colour and readable text. */
 export function Pill({ tone = 'neutral', children }: { tone?: 'ok' | 'danger' | 'neutral' | 'warn' | 'accent'; children: ReactNode }) {
-  return <span className="inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-full border border-line bg-card px-2 text-xs whitespace-nowrap">
+  return <span className="inline-flex h-[22px] shrink-0 items-center gap-1.5 px-0.5 text-xs whitespace-nowrap">
     {tone !== 'neutral' && <span className={cx('size-1.5 rounded-full', tone === 'ok' ? 'bg-ok' : tone === 'warn' ? 'bg-warn' : tone === 'accent' ? 'bg-accent' : 'bg-danger')} />}
-    <span className={cx(tone === 'danger' ? 'text-danger' : tone === 'accent' ? 'text-accent' : tone === 'neutral' ? 'text-muted' : 'text-fg')}>{children}</span>
+    <span className={cx(tone === 'danger' ? 'text-danger' : tone === 'warn' ? 'text-warn' : tone === 'accent' ? 'text-accent' : 'text-muted')}>{children}</span>
   </span>
 }
 
@@ -111,6 +111,14 @@ export function SaveBar({ dirty, pending, error, onReset, onSave, label = tx('�
   </div>
 }
 
-export function Stat({ label, value }: { label: string; value: string }) {
-  return <div className="ceramic-card rounded-[20px] px-4 py-3.5"><div className="text-xs text-muted">{label}</div><div className="mt-1.5 text-[26px] leading-none font-semibold tabular-nums">{value}</div></div>
+/** A headline number: large tabular figure, optional unit, then a short label. No per-metric card frame. */
+export function Stat({ label, value, unit, note }: { label: string; value: string; unit?: string; note?: string }) {
+  return <div className="min-w-0">
+    <div className="flex items-baseline gap-1.5">
+      <span className="text-[1.75rem] leading-none font-semibold tracking-tight tabular-nums sm:text-[2.25rem]">{value}</span>
+      {unit && <span className="text-[13px] text-muted">{unit}</span>}
+    </div>
+    <div className="mt-1.5 text-[13px] leading-5 text-muted">{label}</div>
+    {note && <div className="mt-0.5 text-xs leading-4 text-faint">{note}</div>}
+  </div>
 }

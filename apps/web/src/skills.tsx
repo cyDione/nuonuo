@@ -36,27 +36,27 @@ export function SkillsSection({ Head, LinkBtn }: { Head: React.ComponentType<{ t
     else create.mutate({ name: form.name, when: form.when, steps: form.steps })
   }
   const field = 'w-full rounded-xl border border-line bg-panel px-3 py-2 text-sm outline-none focus:border-faint'
-  return <section className="border-t border-line pt-5">
-    <Head title={tx('会做的事')} count={skills.length || undefined} action={<LinkBtn onClick={() => setAll(v => !v)}>{all ? tx('收起') : skills.length ? tx('全部') : tx('教它一件')}</LinkBtn>} />
+  return <section className="pt-1">
+    <Head title={tx('技能')} count={skills.length || undefined} action={<LinkBtn onClick={() => setAll(v => !v)}>{all ? tx('收起') : skills.length ? tx('全部') : tx('新建')}</LinkBtn>} />
     <div className="space-y-1">{shown.map(s => <div key={s.id} className="flex min-h-12 items-center gap-3">
       <span className={cx('flex size-8 shrink-0 items-center justify-center rounded-lg bg-sunken', s.enabled ? 'text-fg' : 'text-faint')}><Sparkle size={15} /></span>
       <button onClick={() => all && setForm({ id: s.id, name: s.name, when: s.when, steps: s.steps })} className={cx('min-w-0 flex-1 text-left', !all && 'cursor-default')}>
         <span className={cx('block truncate text-sm font-medium', !s.enabled && 'text-faint')}>{s.name}</span>
-        <span className="block truncate text-[11px] text-faint">{s.when}{!s.enabled && s.by === 'assistant' ? tx(' · 它记下的，等你打开') : !s.enabled && s.by === 'plugin' ? tx(' · 插件带来的，等你打开') : !s.enabled ? tx(' · 停用了') : ''}</span>
+        <span className="block truncate text-[11px] text-faint">{s.when}{!s.enabled && s.by === 'assistant' ? tx(' · 助手记录 · 待启用') : !s.enabled && s.by === 'plugin' ? tx(' · 插件提供 · 待启用') : !s.enabled ? tx(' · 已停用') : ''}</span>
       </button>
       {all && <button onClick={() => { if (confirm(tx('删掉「{0}」？', s.name))) remove.mutate(s.id) }} aria-label={tx('删掉 {0}', s.name)} className="press flex size-7 shrink-0 items-center justify-center rounded-full text-faint hover:bg-sunken hover:text-fg"><Trash2 size={13} /></button>}
       <Switch on={s.enabled} label={s.name} onChange={enabled => patch.mutate({ id: s.id, enabled })} />
     </div>)}</div>
-    {all && !form && <button onClick={() => setForm({ ...EMPTY })} className="press mt-2 h-8 rounded-full border border-line px-3 text-[13px] hover:border-faint">{tx('教它一件新的')}</button>}
+    {all && !form && <button onClick={() => setForm({ ...EMPTY })} className="press mt-2 h-8 rounded-full border border-line px-3 text-[13px] hover:border-faint">{tx('新建技能')}</button>}
     {form && <form className="anim-rise mt-3 space-y-2" onSubmit={e => { e.preventDefault(); save() }}>
-      <input autoFocus value={form.name} maxLength={20} onChange={e => setForm({ ...form, name: e.target.value })} placeholder={tx('名字，比如 写周报')} aria-label={tx('名字')} className={field} />
-      <input value={form.when} maxLength={120} onChange={e => setForm({ ...form, when: e.target.value })} placeholder={tx('什么时候用，比如 我说写周报的时候')} aria-label={tx('什么时候用')} className={field} />
-      <textarea value={form.steps} onChange={e => setForm({ ...form, steps: e.target.value })} placeholder={tx('怎么做，一行一步\n- 先看这周的日历\n- 再按 本周 / 下周 / 风险 写')} aria-label={tx('怎么做')} className={cx(field, 'min-h-28 leading-6')} />
+      <input autoFocus value={form.name} maxLength={20} onChange={e => setForm({ ...form, name: e.target.value })} placeholder={tx('名称，例如：写周报')} aria-label={tx('名字')} className={field} />
+      <input value={form.when} maxLength={120} onChange={e => setForm({ ...form, when: e.target.value })} placeholder={tx('使用时机，例如：要求写周报时')} aria-label={tx('使用时机')} className={field} />
+      <textarea value={form.steps} onChange={e => setForm({ ...form, steps: e.target.value })} placeholder={tx('执行步骤，每行一步\n- 查看本周日历\n- 按本周 / 下周 / 风险撰写')} aria-label={tx('执行步骤')} className={cx(field, 'min-h-28 leading-6')} />
       <div className="flex justify-end gap-1.5">
         <button type="button" onClick={() => setForm(null)} className="press h-8 rounded-full px-3 text-[13px] text-muted hover:bg-sunken">{tx('取消')}</button>
         <button type="submit" disabled={!form.name.trim() || !form.when.trim() || !form.steps.trim() || create.isPending || patch.isPending} className="press h-8 rounded-full bg-ink px-3.5 text-[13px] font-medium text-ink-fg disabled:opacity-50">{tx('保存')}</button>
       </div>
     </form>}
-    {!skills.length && !form && <p className="mt-2.5 text-[11px] text-faint">{tx('聊天里说「以后这种事都这么做」，它就记成一件会做的事。')}</p>}
+    {!skills.length && !form && <p className="mt-2.5 text-[11px] text-faint">{tx('可在聊天中保存重复任务的执行步骤，或手动新建技能。')}</p>}
   </section>
 }

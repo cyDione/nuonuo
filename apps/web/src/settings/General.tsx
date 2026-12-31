@@ -13,7 +13,7 @@ import { useDesktopPrefs } from './hooks'
 import { setUiLanguage, tx, uiLanguage, type UiLanguage } from '../i18n'
 
 const THEMES: { id: Theme; label: string }[] = [{ id: 'light', label: tx('浅色') }, { id: 'dark', label: tx('深色') }, { id: 'system', label: tx('跟随系统') }]
-const LANGUAGES: { id: Persona['language']; label: string }[] = [{ id: 'auto', label: tx('跟着你说的话') }, { id: 'zh', label: tx('中文') }, { id: 'en', label: 'English' }]
+const LANGUAGES: { id: Persona['language']; label: string }[] = [{ id: 'auto', label: tx('跟随用户语言') }, { id: 'zh', label: tx('中文') }, { id: 'en', label: 'English' }]
 
 export function General() {
   const qc = useQueryClient()
@@ -42,17 +42,17 @@ export function General() {
     </Section>
     {app?.prefs && <Section title={tx('启动')}>
       <Row label={tx('开机时自动打开')} sub={tx('在后台打开，不弹窗口')}><Toggle label={tx('开机时自动打开')} checked={app.prefs.openAtLogin} onChange={openAtLogin => app.save({ openAtLogin })} /></Row>
-      <Row label={tx('在{0}显示{1}', isMacDesktop ? tx('菜单栏') : tx('任务栏通知区'), name)} sub={tx('点一下就能叫出来，也看得到几件事在等你')}><Toggle label={tx('显示图标')} checked={app.prefs.tray} onChange={tray => app.save({ tray })} /></Row>
-      <Row label={tx('关掉窗口时')} sub={tx('后台服务一直在跑，事情不会断')}>
+      <Row label={tx('在{0}显示{1}', isMacDesktop ? tx('菜单栏') : tx('任务栏通知区'), name)} sub={tx('可通过图标打开主窗口并查看待确认事项')}><Toggle label={tx('显示图标')} checked={app.prefs.tray} onChange={tray => app.save({ tray })} /></Row>
+      <Row label={tx('关闭窗口时')} sub={tx('后台服务继续运行，任务不会中断')}>
         <SelectInput value={app.prefs.close} onChange={e => app.save({ close: e.target.value as 'hide' | 'quit' })}>
           <option value="hide">{tx('留在后台')}</option><option value="quit">{tx('退出应用')}</option>
         </SelectInput>
       </Row>
     </Section>}
-    {persona && <Section title={tx('语言')} foot={tx('换界面语言会重新载入一次页面。')}>
+    {persona && <Section title={tx('语言')} foot={tx('更改界面语言将重新载入页面。')}>
       <Row label={tx('界面语言')}><Choice<UiLanguage> label={tx('界面语言')} value={uiLanguage} onChange={setUiLanguage} className="w-[260px]"
         options={[{ id: 'zh', label: '中文' }, { id: 'en', label: 'English' }, { id: 'system', label: tx('跟随系统') }]} /></Row>
-      <Row label={tx('它跟你说话用')}>
+      <Row label={tx('回复语言')}>
         <SelectInput value={persona.language} onChange={e => setLanguage.mutate(e.target.value as Persona['language'])}>
           {LANGUAGES.map(l => <option key={l.id} value={l.id}>{l.label}</option>)}
         </SelectInput>

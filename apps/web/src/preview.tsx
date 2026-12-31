@@ -57,15 +57,15 @@ export function ArtifactBody({ id, name }: { id: string; name: string }) {
   const text = useText(id, ['markdown', 'csv', 'html', 'text'].includes(kind))
   if (kind === 'image') return <AuthedImage src={artifactPath(id)} alt={name} className="mx-auto max-h-[70vh] rounded-lg" />
   if (kind === 'pdf') return <AuthedPdfFrame path={artifactPath(id)} title={name} className="h-[75vh] w-full rounded-lg border border-line" />
-  if (kind === 'none') return <p className="py-10 text-center text-sm text-muted">{tx('这种文件没法在这里预览，可以下载后打开。')}</p>
+  if (kind === 'none') return <p className="py-10 text-center text-sm text-muted">{tx('此文件类型不支持预览，请下载后打开。')}</p>
   if (text.error) return <p className="py-10 text-center text-sm text-danger">{(text.error as Error).message}</p>
   if (!text.data) return <p className="py-10 text-center text-sm text-faint">{tx('读取中…')}</p>
   if (kind === 'markdown') return <MemoMarkdown content={text.data} className="prose-chat text-sm" />
   if (kind === 'csv') {
     const rows = parseCsv(text.data, name.toLowerCase().endsWith('.tsv') ? '\t' : ',').slice(0, 500)
-    return <div className="overflow-auto rounded-lg border border-line"><table className="w-full text-xs">
-      <thead className="sticky top-0 bg-sunken"><tr>{rows[0]?.map((c, i) => <th key={i} className="border-b border-line px-2 py-1.5 text-left font-medium">{c}</th>)}</tr></thead>
-      <tbody>{rows.slice(1).map((r, i) => <tr key={i} className="border-b border-line last:border-0">{r.map((c, j) => <td key={j} className="px-2 py-1 align-top">{c}</td>)}</tr>)}</tbody>
+    return <div className="overflow-auto rounded-xl bg-sunken"><table className="w-full text-xs">
+      <thead className="sticky top-0 bg-sunken"><tr>{rows[0]?.map((c, i) => <th key={i} className="px-2 py-2 text-left font-medium">{c}</th>)}</tr></thead>
+      <tbody>{rows.slice(1).map((r, i) => <tr key={i} className="even:bg-panel/50">{r.map((c, j) => <td key={j} className="px-2 py-1.5 align-top">{c}</td>)}</tr>)}</tbody>
     </table></div>
   }
   // No same-origin: the page runs its scripts but cannot reach the app, its cookies or the API.
@@ -102,8 +102,8 @@ export function ArtifactModal({ id, name, onClose }: { id: string; name: string;
   }, [onClose])
   // Portalled to <body>: a transformed or clipped ancestor (list rows animate in) would otherwise trap the fixed overlay.
   return createPortal(<div className="anim-fade fixed inset-0 z-50 flex items-center justify-center bg-[var(--scrim)] p-4 " onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
-    <div role="dialog" aria-modal="true" aria-label={name} className="anim-pop flex max-h-[92vh] w-full max-w-4xl flex-col rounded-3xl border border-line bg-panel shadow-2xl">
-      <div className="border-b border-line px-5 py-3">
+    <div role="dialog" aria-modal="true" aria-label={name} className="anim-pop flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-3xl bg-panel shadow-2xl">
+      <div className="px-5 pt-4 pb-2">
         <div className="flex items-center gap-2">
           <span className="min-w-0 flex-1 truncate font-display font-semibold">{name}</span>
           <button type="button" onClick={() => void openAuthedLink(artifactPath(id))} className="press rounded-full p-2 text-faint hover:bg-sunken hover:text-fg" title={tx('新窗口打开')} aria-label={tx('新窗口打开')}><ExternalLink size={16} /></button>

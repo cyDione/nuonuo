@@ -123,7 +123,7 @@ export function Connect() {
   return <div className="sky-stage relative flex min-h-dvh items-center justify-center overflow-y-auto p-5">
     <div className="dot-grid pointer-events-none fixed inset-0 opacity-60" aria-hidden />
     <div className="relative z-10 w-full max-w-lg space-y-4">
-      <div className="ceramic-card anim-pop rounded-[28px] p-7">
+      <div className="anim-pop rounded-[28px] bg-card p-7">
         <div className="flex items-center gap-3.5">
           <BrandIcon size={52} className="drop-shadow-[0_6px_14px_rgba(159,18,57,0.22)]" />
           <div className="min-w-0 flex-1">
@@ -137,10 +137,10 @@ export function Connect() {
         </div>
 
         {/* Saved servers */}
-        {conn.profiles.length > 0 && <div className="mt-5 space-y-1.5">
+        {conn.profiles.length > 0 && <div className="mt-6 space-y-2">
           <div className="text-[11px] font-medium text-faint">{tx('已保存的服务')}</div>
-          <div className="space-y-1.5">
-            {conn.profiles.map(p => <div key={p.id} className="flex items-center gap-2 rounded-2xl border border-line bg-sunken px-3.5 py-2.5">
+          <div className="space-y-2">
+            {conn.profiles.map(p => <div key={p.id} className="flex items-center gap-2 rounded-2xl bg-sunken px-3.5 py-2.5">
               <Server size={15} className="shrink-0 text-muted" />
               <div className="min-w-0 flex-1">
                 <div className="truncate text-sm font-medium">{p.name}</div>
@@ -154,7 +154,7 @@ export function Connect() {
           </div>
         </div>}
 
-        <form onSubmit={submit} className="mt-5 space-y-4">
+        <form onSubmit={submit} className="mt-6 space-y-5">
           {/* Server URL / Pair URI input */}
           <div className="space-y-1.5">
             <label className="block text-xs font-medium text-muted">{tx('服务地址或 nuonuo://pair 连接串')}</label>
@@ -257,7 +257,7 @@ export function Connect() {
         </form>
 
         {/* Desktop-only Local Deploy entry */}
-        {desktop?.deploy && <div className="mt-5 border-t border-line pt-4">
+        {desktop?.deploy && <div className="mt-6">
           <button type="button" onClick={() => setShowDeploy(v => !v)}
             className="press flex w-full items-center justify-between rounded-2xl bg-sunken px-4 py-3 text-left hover:bg-hero-2">
             <span className="flex items-center gap-2.5">
@@ -310,7 +310,7 @@ function LocalDeployPanel() {
     }
   }
 
-  return <div className="mt-3 space-y-3 rounded-2xl border border-line bg-sunken p-4">
+  return <div className="mt-3 space-y-3.5 rounded-2xl bg-sunken p-4">
     {info && <div className="flex flex-wrap gap-2 text-[11px] text-muted">
       <span>{info.daemonRunning ? tx('本机服务已运行 (:{0})', info.daemonRunning.port) : tx('本机服务未运行')}</span>
       <span>·</span>

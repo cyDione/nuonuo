@@ -48,7 +48,7 @@ export function Routines() {
         {open === r.id && <Runs routine={r} onRun={() => run.mutate(r)} running={run.isPending} onEdit={() => setEditing(r)}
           onPause={() => api.patch(`/routines/${r.id}`, { enabled: !r.enabled }).then(refresh)} />}
       </div>)}
-      {routines.isSuccess && !list.length && <Row label={tx('还没有定时任务')} sub={tx('点右上角「新建」，或者在聊天里说「每天早上 9 点给我一份昨天的简报」。')} />}
+      {routines.isSuccess && !list.length && <Row label={tx('暂无定时任务')} sub={tx('点击右上角「新建」，或在聊天中描述任务和执行时间。')} />}
     </Section>
     {editing && <Editor key={editing === 'new' ? 'new' : editing.id} routine={editing === 'new' ? undefined : editing} onDone={() => { setEditing(null); refresh() }} />}
   </Page>
@@ -68,14 +68,14 @@ function Runs({ routine, onRun, running, onEdit, onPause }: { routine: Routine; 
   const shown = all ? runs ?? [] : (runs ?? []).slice(0, 4)
   return <Block>
     <div className="mb-2 text-xs text-faint">{tx('最近运行')}</div>
-    {runs && !runs.length && <p className="text-sm text-faint">{tx('还没跑过。')}</p>}
+    {runs && !runs.length && <p className="text-sm text-faint">{tx('暂无运行记录。')}</p>}
     <div className="space-y-1.5">{shown.map(r => <div key={r.id} className="flex items-start gap-3 text-[13px]">
       {r.ok ? <Check size={15} className="mt-0.5 shrink-0 text-ok" /> : <X size={15} className="mt-0.5 shrink-0 text-danger" />}
       <span className="w-[110px] shrink-0 tabular-nums">{when(r.at)}</span>
       <a href={r.reply ? `#/c/${r.reply.conversationId}` : '#/'} className={cx('min-w-0 flex-1 line-clamp-2 hover:underline', !r.ok && 'text-danger')}>
         {r.reply?.text ?? (r.ticket ? `${r.ticket.title} · ${r.outcome.text}` : r.outcome.text)}</a>
     </div>)}</div>
-    {runs && runs.length > 4 && !all && <button onClick={() => setAll(true)} className="mt-2 text-[13px] text-accent">{tx('看更早的')} {runs.length - 4} {tx('次')}</button>}
+    {runs && runs.length > 4 && !all && <button onClick={() => setAll(true)} className="mt-2 text-[13px] text-accent">{tx('查看更早的')} {runs.length - 4} {tx('次')}</button>}
     <div className="mt-4 flex flex-wrap items-center gap-2">
       <Btn tone="ink" onClick={onRun} disabled={running}>{tx('立即运行')}</Btn>
       <Btn onClick={onPause}>{routine.enabled ? tx('暂停') : tx('恢复')}</Btn>
@@ -106,7 +106,7 @@ function Editor({ routine, onDone }: { routine?: Routine; onDone(): void }) {
     <Row label="cron" sub={tx('分 时 日 月 周，本地时间')}><TextInput value={schedule} onChange={e => setSchedule(e.target.value)} className="font-mono" /></Row>
     {routine && <Row label={tx('启用')}><Toggle label={tx('启用')} checked={enabled} onChange={setEnabled} /></Row>}
     <Block>
-      <div className="mb-2.5 text-sm">{tx('要做的事')}</div>
+      <div className="mb-2.5 text-sm">{tx('任务内容')}</div>
       <Area value={prompt} onChange={e => setPrompt(e.target.value)} placeholder={tx('汇总我关注的仓库昨天的新 issue 和 PR，挑出需要我处理的。')} />
     </Block>
     <Block className="flex flex-wrap items-center justify-end gap-2">

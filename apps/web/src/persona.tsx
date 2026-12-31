@@ -177,9 +177,9 @@ export function statusLine(tickets: Ticket[], routerState?: string): { text: str
   const waiting = tickets.filter(t => t.stage.startsWith('person/'))
   const working = tickets.filter(t => t.stage === 'working' || t.stage === 'queued')
   const parts: string[] = []
-  if (working.length) parts.push(working.length === 1 ? tx('正在做：{0}', working[0]!.title) : tx('正在做 {0} 件事', working.length))
-  if (waiting.length) parts.push(tx('{0} 件事等你', waiting.length))
+  if (working.length) parts.push(working.length === 1 ? tx('进行中：{0}', working[0]!.title) : tx('{0} 项任务进行中', working.length))
+  if (waiting.length) parts.push(tx('{0} 项待确认', waiting.length))
   if (parts.length) return { text: parts.join(' · '), tone: waiting.length ? 'waiting' : 'working' }
-  if (routerState === 'running') return { text: tx('在想…'), tone: 'thinking' }
+  if (routerState === 'running') return { text: tx('思考中…'), tone: 'thinking' }
   return { text: tx('在线'), tone: 'idle' }
 }

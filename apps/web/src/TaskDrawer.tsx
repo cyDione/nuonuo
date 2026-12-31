@@ -2,7 +2,7 @@
  * Split-pane step inspector modal (Figma Section 38 B1 / B2 / B3), lazy-loaded on first task inspection.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AppWindow, Brain, Check, CheckCircle2, Copy, CornerUpLeft, Dot, Download, FileText, FolderOpen, Globe, Hand, History, Image as ImageIcon, Link2, Loader2, MousePointerClick, NotebookPen, RotateCcw, Sparkles, SquareTerminal, Table2, Users, X, XCircle, type LucideIcon } from 'lucide-react'
+import { AlertTriangle, AppWindow, Brain, Check, CheckCircle2, Copy, CornerUpLeft, Dot, Download, FileText, FolderOpen, Globe, Hand, History, Image as ImageIcon, Link2, Loader2, MousePointerClick, NotebookPen, RotateCcw, Sparkles, SquareTerminal, Table2, Users, X, XCircle, type LucideIcon } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { api, type TicketDetail, type TranscriptItem } from './api'
 import { AuthedImage } from './AuthedMedia'
@@ -169,7 +169,7 @@ function describeInspectorStep(
     case 'browser_screenshot':
       return { icon: MousePointerClick, title: status === 'running' ? tx('正在操作浏览器') : tx('在浏览器里操作') }
     case 'request_handoff':
-      return { icon: Hand, title: tx('请你接管浏览器') }
+      return { icon: Hand, title: tx('需要接管浏览器') }
     case 'recall':
       return { icon: History, title: tx('回顾之前的记录') }
     case 'remember':
@@ -177,16 +177,16 @@ function describeInspectorStep(
     case 'search_memory':
       return { icon: Brain, title: tx('翻看记忆') }
     case 'subagent_start':
-      return { icon: Users, title: tx('分出一个子任务：{0}', short(i.job, 48)) }
+      return { icon: Users, title: tx('创建子任务：{0}', short(i.job, 48)) }
     case 'subagent_stop':
-      return { icon: Users, title: tx('停下一个子任务') }
+      return { icon: Users, title: tx('停止子任务') }
     case 'report':
       return {
         icon: NotebookPen,
-        title: i.status === 'ready' ? tx('整理好结果') : i.status === 'waiting' ? tx('有问题要问你') : i.status === 'progress' ? tx('告一段落，等后续') : i.status === 'dropped' ? tx('判断不需要做') : tx('说明遇到的问题'),
+        title: i.status === 'ready' ? tx('整理结果') : i.status === 'waiting' ? tx('等待回答') : i.status === 'progress' ? tx('等待后续') : i.status === 'dropped' ? tx('已取消') : tx('说明遇到的问题'),
       }
     case 'handback':
-      return { icon: CornerUpLeft, title: tx('把一条无关的消息转回去') }
+      return { icon: CornerUpLeft, title: tx('转回无关消息') }
     case 'github_follow':
       return { icon: Link2, title: tx('关注一个 GitHub 讨论') }
     case 'get_my_settings':
@@ -469,10 +469,10 @@ function StepDetailPane({
         {t.proactive && t.why && (
           <div className="flex gap-2 rounded-[14px] bg-accent-soft px-3.5 py-3 text-[13px] text-pretty">
             <Sparkles size={15} className="mt-0.5 shrink-0 text-accent" />
-            <span>{tx('没人找我，是按你的主动策略做的：{0}', t.why)}</span>
+            <span>{tx('由主动策略触发：{0}', t.why)}</span>
           </div>
         )}
-        <div className="rounded-[12px] border border-line bg-sunken/60 px-4 py-3 text-[12.5px] leading-6">
+        <div className="rounded-[12px] bg-sunken/60 px-4 py-3 text-[12.5px] leading-6">
           <div className="grid grid-cols-[5.5em_1fr] gap-x-3 gap-y-1.5">
             <span className="text-muted">{tx('开始时间')}</span>
             <span className="font-mono text-fg tabular-nums">
@@ -522,7 +522,7 @@ function StepDetailPane({
         {stepNodes.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-[12.5px] font-semibold text-fg">{tx('步骤摘要')}</div>
-            <div className="divide-y divide-line rounded-[12px] border border-line bg-sunken/40">
+            <div className="space-y-0.5 rounded-[12px] bg-sunken/50 p-1">
               {stepNodes.map((s, idx) => (
                 <button
                   key={s.id}
@@ -806,23 +806,23 @@ export function TaskDrawer() {
         )}
       >
         {/* Top Header */}
-        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-line px-6 pt-5 pb-4">
+        <div className="flex shrink-0 items-start justify-between gap-4 px-6 pt-5 pb-3">
           <div className="min-w-0 flex-1">
             {t && (
               <div className="mb-1.5 flex items-center gap-2">
                 {isRunning ? (
                   <RunningBadgeAndElapsed createdAt={t.createdAt} stepCount={stepCount} />
                 ) : t.stage.startsWith('person/') ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-warn-soft px-2.5 py-0.5 text-[11.5px] font-semibold text-warn">
-                    {STATE_TEXT[t.stage]}
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-warn">
+                    <AlertTriangle size={12} />{STATE_TEXT[t.stage]}
                   </span>
                 ) : t.ended?.outcome === 'completed' ? (
-                  <span className="inline-flex items-center rounded-full bg-ok-soft px-2.5 py-0.5 text-[11.5px] font-semibold text-ok">
-                    {tx('已完成')}
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-muted">
+                    <Check size={13} className="text-ok" />{tx('已完成')}
                   </span>
                 ) : (
-                  <span className="inline-flex items-center rounded-full bg-danger-soft px-2.5 py-0.5 text-[11.5px] font-semibold text-danger">
-                    {t.ended?.outcome === 'dropped' ? tx('不需要做') : tx('已停下')}
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-danger">
+                    <XCircle size={12} />{t.ended?.outcome === 'dropped' ? tx('已取消') : tx('已停下')}
                   </span>
                 )}
               </div>
@@ -879,7 +879,7 @@ export function TaskDrawer() {
         {/* Split-Pane Body */}
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
           {/* Left Timeline Column (252px) */}
-          <div className="flex max-h-[185px] w-full shrink-0 flex-col gap-1 overflow-y-auto border-b border-line bg-inspector-rail p-3.5 sm:max-h-none sm:w-[252px] sm:border-r sm:border-b-0">
+          <div className="flex max-h-[185px] w-full shrink-0 flex-col gap-1 overflow-y-auto bg-inspector-rail p-3.5 sm:max-h-none sm:w-[252px]">
             {nodes.map(n => {
               const selected = n.id === activeNode?.id
               return (
