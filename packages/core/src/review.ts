@@ -18,6 +18,7 @@ import type { CredentialVault } from './credentials'
 import { credentialGrantTool, credentialIdFromGrantKey, credentialsFingerprint } from './credentials'
 import type { Ticket } from './model'
 import { generateStructured, StructuredCallError, toStructuredError } from './structured'
+import { sanitizeTriggerForRead } from './surface'
 
 export type Risk = 'normal' | 'external' | 'destructive'
 
@@ -331,6 +332,19 @@ function amountFromText(text: string): string | undefined {
   return undefined
 }
 
+/** Whether an approval is about using a saved credential or a one-time host-side credential exception. */
+export function isCredentialApproval(approval: Pick<Approval, 'tool' | 'input'>): boolean {
+  if (approval.tool === 'credential_fetch' || approval.tool === 'browser_fill_credential') return true
+  const input = (approval.input ?? {}) as Record<string, unknown>
+  return input.credentialUse === true || input.credentialWrite === true || input.credentialException === true
+    || typeof input.credentialId === 'string' || typeof input.credential_id === 'string'
+}
+
+/** Whether an approval is a one-time host-side plaintext credential exception (never permanently grantable). */
+export function isCredentialExceptionApproval(approval: Pick<Approval, 'tool' | 'input'>): boolean {
+  return Boolean((approval.input as Record<string, unknown> | null | undefined)?.credentialException === true)
+}
+
 /** Deterministically extracts what the executor will really use: object, action, content, attachments and amount. */
 export function extractApprovalDetails(tool: string, input: Record<string, unknown>, display: string): ApprovalDetails {
   const command = String(input.command ?? display ?? '')
@@ -387,7 +401,11 @@ export function extractApprovalDetails(tool: string, input: Record<string, unkno
   } else {
     rawContent = command || JSON.stringify(input.args ?? input, null, 2)
   }
-  const masked = maskSensitiveText(rawContent)
+  const exceptionApproval = isCredentialExceptionApproval({ tool, input })
+  const rawForMask = exceptionApproval && typeof input.secret === 'string' && input.secret
+    ? rawContent.split(input.secret).join('[REDACTED]')
+    : rawContent
+  const masked = maskSensitiveText(rawForMask)
   const truncated = masked.length > 2_000
   const content = masked.slice(0, 2_000)
   const rows: { label: string; value: string }[] = [
@@ -402,6 +420,17 @@ export function extractApprovalDetails(tool: string, input: Record<string, unkno
     const account = typeof input.credentialAccount === 'string' ? input.credentialAccount : ''
     if (host) rows.push({ label: '域名', value: host.slice(0, 120) })
     if (account) rows.push({ label: '账号', value: maskSensitiveText(account).slice(0, 120) })
+  }
+  if (isCredentialExceptionApproval({ tool, input })) {
+    const host = typeof input.host === 'string' ? input.host : ''
+    const target = host || String(input.credentialName ?? input.credential_id ?? input.credentialId ?? input.target ?? '').trim() || '—'
+    const purpose = String(input.purpose ?? display ?? '').trim() || '宿主一次性代用凭据'
+    const exceptionAction = String(input.credentialAction ?? input.action ?? action).trim() || '宿主一次性代用凭据'
+    rows.unshift(
+      { label: '用途', value: purpose.slice(0, 180) },
+      { label: '目标', value: target.slice(0, 120) },
+      { label: '动作', value: exceptionAction.slice(0, 120) },
+    )
   }
   return { object, action, content, attachments, amount, rows, truncated }
 }
@@ -568,7 +597,7 @@ export class Reviewer {
     const base = this.baseAccountState()
     // Credential approvals bind the credential metadata too: any edit/rotation/delete expires old pending asks.
     const credentialApproval = Boolean(input) && (
-      input!.credentialUse === true || input!.credentialWrite === true
+      input!.credentialUse === true || input!.credentialWrite === true || input!.credentialException === true
       || typeof input!.credentialId === 'string' || typeof input!.credential_id === 'string'
     )
     if (this.credentials && credentialApproval) {
@@ -653,10 +682,11 @@ export class Reviewer {
     const isSpending = Boolean(spending(command, approval.tool === 'shell' ? 'shell' : 'tool', approval.input))
     const credentialUse = approval.input.credentialUse === true
     const credentialWrite = approval.input.credentialWrite === true
+    const credentialException = isCredentialExceptionApproval(approval)
     const credentialId = typeof approval.input.credentialId === 'string' ? approval.input.credentialId : ''
-    // Spending and credential external writes are always once; credential-use approvals may upgrade only the
-    // credential's own bound-hosts policy, never a wildcard external-write standing grant.
-    const effectiveScope = isSpending || credentialWrite ? 'once' : scope
+    // Spending, credential external writes and one-time host-side credential exceptions are always once;
+    // credential-use approvals may upgrade only the credential's own bound-hosts policy, never a wildcard grant.
+    const effectiveScope = isSpending || credentialWrite || credentialException ? 'once' : scope
     let grantId: string | undefined
     let runInline = false
     this.store.atomic(() => {
@@ -664,13 +694,13 @@ export class Reviewer {
         .set({ status: approve ? 'approved' : 'denied', decidedBy: 'owner', decidedAt: at, note: note ?? null })
         .where(and(eq(schema.approvals.id, id), eq(schema.approvals.status, 'pending'))).run()
       if (updated.changes === 0) throw new Error('这个审批已经处理过了')
-      if (approve && credentialUse && scope === 'always' && !isSpending && canGrant(approval) && credentialId && this.credentials) {
+      if (approve && credentialUse && scope === 'always' && !credentialException && !isSpending && canGrant(approval) && credentialId && this.credentials) {
         grantId = this.credentials.grantAlways(credentialId)
         // Our own policy upgrade changes the credential fingerprint; re-stamp this approval's binding so
         // executeApproved verifies the post-grant state while any later edit/rotation still expires it.
         const restamped = this.stampInput(ticket.id, approval.tool, approval.input)
         this.store.db.update(schema.approvals).set({ input: restamped }).where(eq(schema.approvals.id, id)).run()
-      } else if (approve && effectiveScope !== 'once' && canGrant(approval) && !credentialUse && !credentialWrite) {
+      } else if (approve && effectiveScope !== 'once' && canGrant(approval) && !credentialUse && !credentialWrite && !credentialException) {
         const key = this.grantKeyFor(approval.tool, command, approval.input)
         const label = grantLabel(approval.tool, command, approval.input)
         if (effectiveScope === 'always') {
@@ -1095,6 +1125,7 @@ export class Reviewer {
   private reviewPrompt(ticket: Ticket, command: string, cwd: string, risk: Risk, heuristics: string, settings: ReviewSettings, kind = `shell, in ${cwd}`): string {
     const origin = ticket.origin.triggerIds.length
       ? this.store.db.select().from(schema.triggers).where(inArray(schema.triggers.id, ticket.origin.triggerIds)).all()
+        .map(t => sanitizeTriggerForRead(t, id => this.engine.surfaceForRead(id)))
       : []
     return [
       `## Owner's rules\n${settings.rules.map(r => `- ${r}`).join('\n') || '- (none)'}`,
@@ -1116,6 +1147,7 @@ export const STANDING = '*'
 export function canGrant(approval: { risk: string; tool: string; input: Record<string, unknown> }): boolean {
   if (approval.risk === 'destructive') return false
   if (approval.input.credentialWrite === true) return false
+  if (approval.input.credentialException === true) return false
   const display = String(approval.input.command ?? '')
   return !spending(display, approval.tool === 'shell' ? 'shell' : 'tool', approval.input)
 }

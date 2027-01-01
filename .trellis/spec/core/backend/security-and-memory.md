@@ -278,3 +278,54 @@ if (isIndependentEvidence(m, evidence, batchOwnerMsgIds, batchTriggerIds) && com
 // 正确 2：前端编辑态锁定 draft 与进入编辑时的 baseVersion，遇后台变更触发 409 保留草稿由用户核对
 useEffect(() => { if (data) setEditState(prev => syncServerMarkdown(prev, data.markdown, data.version)) }, [data?.markdown, data?.version])
 ```
+
+## Scenario: Credential Completion Redaction, Unreadable Contract, Secret-Read Claim Guard & One-Time Exception
+
+### 1. Scope / Trigger
+- Trigger: 修改 `packages/core/src/{credentials.ts,agents.ts,review.ts}` 中凭据请求完成态、凭据工具返回契约、模型输出守卫或凭据审批/例外代用时触发。
+
+### 2. Signatures
+- `CREDENTIAL_SAVED_SUMMARY = '已安全保存'`
+- `credentialRequestView(row): CredentialRequestView`
+- `detectSecretReadClaim(text: string): boolean`
+- `isCredentialApproval(approval): boolean` / `isCredentialExceptionApproval(approval): boolean`
+- `canGrant(approval): boolean` / `Reviewer.decide(id, approve, note?, scope?)`
+- `credential_list` / `request_credential` / `get_my_settings(credentials)` 返回字段
+
+### 3. Contracts
+- **完成态固定脱敏**：`CredentialVault.submitRequest` 落库 `resolvedSummary: '已安全保存'` 且 `accountPreset: null`（`vault` 目标先写 `credentials.account` 元数据）；`credentialRequestView` 对所有新旧 `status === 'submitted'` 记录统一输出 `accountPreset: null`、`resolvedSummary: '已安全保存'`，绝不回显账号、`secretHint` 或原始摘要；`credentialRequestViewFor` 对 `submitted` 置 `canSubmit: false`，非 admin 的 `cancelled`/`expired` 归一化 `'已取消'`/`'已过期'` 并清 `decidedBy`。
+- **秘密不可读系统契约**：`credential_list` 与 `get_my_settings` 的 `credentials` 域继续返回 `account`/`hosts`/`policy`/`hasSecret` 等非秘密元数据（不含 `secret`/`secretRef`/`secretHint`），显式声明 `secretReadable: false`、`secretAccess: 'host_only'`；`credential_list({ include_secret: true })` 确定性返回 `ok: false`、`code: 'secret_unreadable'`、`secretReadable: false`、`secretAccess: 'host_only'`、`usageTools: ['credential_fetch','browser_fill_credential']` 与元数据列表；`request_credential` 返回 `secret_readable: false`，`<credential_ready ... secret_readable="false" />`，`recent()` 凭据卡标记 `status=…, secret_readable=false`；不新增任何向模型返回明文或通用读密接口。
+- **纯词法错误承诺守卫**：`detectSecretReadClaim(text)` 零 `SecretStore` 访问，先剥离三反引号代码块与行内代码；仅当同一非代码分句同时满足“第一人称主语 + 读取/收到动词（收到/拿到/读到/读取/看到/查看/获取/记下/得到）+ 直接指向你的秘密对象”且无否定/能力限制词时命中；英文同理 `I've/have/just + received/read/seen/got/obtained/retrieved + your + secret`。正常引导填卡、已发起保存、宿主代用、`max_tokens`、代码、否定与技术讨论不拦截。接入 Router `reply`/`message_owner` 与 Worker `report`；命中返回 `{ ok: false, code: 'secret_unreadable', secret_readable: false, error }`；`reply` 在含秘密信号草稿时禁用早发气泡，首泡写入前校验，避免写后拒绝。
+- **凭据审批与宿主一次性例外**：普通凭据使用沿用默认 `ask`、仅本次/永久允许（仅绑定域名）与外部写/花钱强制单次；`credentialException: true` 例外代用恒 `canGrant === false`、`Reviewer.decide` 强制 `effectiveScope = 'once'`、不匹配/不消费任何 `standingGrants`、不生成任务级或长期授权；`extractApprovalDetails` 确定性输出 `用途`/`目标`/`动作`，绝不包含或向模型回传秘密明文。无法在宿主绑定边界内安全代用的目标拒绝自动代用并引导人工处理。
+
+### 4. Validation & Error Matrix
+- 重复提交/取消已处理 `crq_*` → `DomainError('conflict')` → HTTP `409`；提交时目标失效 → `404` 且零 `SecretStore` 写入。
+- `credential_list({ include_secret: true })` → 确定性 `ok: false, code: 'secret_unreadable'`，不抛出、不返回秘密。
+- `detectSecretReadClaim` 命中 → 工具返回 `ok: false, code: 'secret_unreadable'`，不写入消息；正常否定/代码/技术讨论/普通消息放行。
+- 例外代用审批传入 `scope: 'always'` → 仍只执行一次，`grantId` 为空、`standing_grants`/`grants` 零新增。
+
+### 5. Good/Base/Bad Cases
+- Good: 管理员提交凭据卡后界面只显示一次 `已安全保存`；Worker 调 `credential_list` 仅见元数据与 `secretReadable: false`；模型误称“我已经收到你的 API Key”被拒并重写，而“我无法读取你的 API Key”正常发送。
+- Base: 模型执行 `credential_fetch` 时 `policy='ask'`，管理员仅批准「仅本次」，执行器消费一次令牌并 `scrubSecrets` 擦除回显；一次性例外审批即使请求永久允许也只生效一次。
+- Bad: `submitRequest` 把 `secretHint`/账号写入 `resolvedSummary`；`credential_list` 返回 `secretRef` 或允许 `include_secret`；仅靠 Prompt 约束模型不声称读到密钥；把 `credentialException` 当作可永久授权。
+
+### 6. Tests Required
+- `packages/core/src/credentials.test.ts`：断言新旧 `submitted` 摘要归一化、`credential_list`/`request_credential` 不可读契约、`detectSecretReadClaim` 正反例、router `reply` 错误承诺拦截且正常回复可重试。
+- `packages/core/src/review.test.ts` 与 `apps/daemon/src/app.test.ts`：断言 `isCredentialApproval`/`isCredentialExceptionApproval`、`canGrant === false`、`decide` 强制 `once` 零长期授权、`extractApprovalDetails` 三要素与管理员审批门禁。
+
+### 7. Wrong vs Correct
+#### Wrong
+```ts
+// 错误 1：提交后把账号/掩码 hint 拼进完成摘要
+resolvedSummary = [credentialRow.name, credentialRow.account, credentialRow.secretHint].filter(Boolean).join(' · ')
+// 错误 2：允许 include_secret 或批量读取 SecretStore 扫描输出
+if (include_secret) return { credentials: views.map(v => ({ ...v, secret: this.secretOf(v.id) })) }
+```
+#### Correct
+```ts
+// 正确 1：固定摘要且清空账号预填
+const resolvedSummary = CREDENTIAL_SAVED_SUMMARY
+this.store.db.update(schema.credentialRequests).set({ resolvedSummary, accountPreset: null }).where(eq(schema.credentialRequests.id, id)).run()
+// 正确 2：确定性拒绝并声明宿主持有
+if (include_secret === true) return { ok: false, code: 'secret_unreadable', secretReadable: false, secretAccess: 'host_only', credentials }
+```

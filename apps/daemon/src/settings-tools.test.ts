@@ -481,6 +481,7 @@ describe('settings-tools credentials boundary', () => {
     expect(all.credentials).toEqual([
       expect.objectContaining({
         id: created.id, name: 'Linear API', service: 'linear', kind: 'api_key', hosts: ['api.linear.app'], policy: 'ask', hasSecret: true,
+        secretReadable: false, secretAccess: 'host_only',
       }),
     ])
     const serialized = JSON.stringify(all.credentials)

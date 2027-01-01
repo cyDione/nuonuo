@@ -422,7 +422,7 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
         // Zero-secret wake: only ids and the grant scope ever reach the Worker.
         const ready = row.status === 'submitted'
         const text = ready
-          ? `<credential_ready request_id="${row.id}"${row.credentialId ? ` credential_id="${row.credentialId}"` : ''}${row.grantScope ? ` grant="${row.grantScope}"` : ''} />`
+          ? `<credential_ready request_id="${row.id}"${row.credentialId ? ` credential_id="${row.credentialId}"` : ''}${row.grantScope ? ` grant="${row.grantScope}"` : ''} secret_readable="false" />`
           : `<credential_cancelled request_id="${row.id}" />`
         store.atomic(() => agents.push(row.sessionId!, { type: 'note', from: 'system', text }, { human: true, wake: true }))
       } catch (error) { console.error('[credential] resolved', error) }

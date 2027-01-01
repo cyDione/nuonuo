@@ -109,6 +109,11 @@ export interface ApprovalItem {
   standing?: boolean
   /** True when this approval asks to use a saved credential (仅本次 / 永久允许). */
   credentialUse?: boolean
+  /** Credential external write or one-time host exception: always one-time and admin-only. */
+  credentialWrite?: boolean
+  credentialException?: boolean
+  /** True when only an admin device may decide this approval (credential use / one-time exception). */
+  adminOnly?: boolean
   /** AC-11b deterministic facts extracted by review.ts (never model-generated). */
   details?: ApprovalDetails | null
   input?: { command?: string; summary?: string; card?: ApprovalCard | null; standing?: boolean; credentialUse?: boolean; [k: string]: unknown }
@@ -274,7 +279,7 @@ export interface Ticket {
   id: string; title: string; name: string; note: string | null; stage: Stage; stageLabel: string; conversationId: string | null; source: string; directory: string
   latestReport: Report | null; attention: { question: string; options?: string[]; kind?: 'question' | 'handoff'; surface?: NuonuoSurface; recommended?: string; reason?: string; at: number } | null
   attentionDeferredAt?: number | null
-  approvals: { id: string; command: string; reason: string; risk: string; status?: ApprovalStatus; createdAt: number; card?: ApprovalCard | null; standing?: boolean; credentialUse?: boolean; details?: ApprovalDetails | null }[]
+  approvals: { id: string; command: string; reason: string; risk: string; status?: ApprovalStatus; createdAt: number; card?: ApprovalCard | null; standing?: boolean; credentialUse?: boolean; credentialWrite?: boolean; credentialException?: boolean; adminOnly?: boolean; details?: ApprovalDetails | null }[]
   credentialRequests?: CredentialRequestView[]
   ended: { at: number; by: string; outcome: 'completed' | 'stopped' | 'dropped'; reason?: string } | null; createdAt: number; updatedAt: number
   proactive: boolean; why: string | null
@@ -502,14 +507,34 @@ export function parseHostsInput(raw: string): string[] {
 
 export const isCredentialRequestPending = (r: Pick<CredentialRequestView, 'status'>): boolean => r.status === 'pending'
 
+/** Credential requests, settings and approvals require an explicit `admin` scope; [] or unknown scopes fail closed. */
+export const hasAdminScope = (scopes: readonly string[] | null | undefined): boolean =>
+  Array.isArray(scopes) && scopes.includes('admin')
+
+/** Whether an approval item is about credential use / external write / one-time host exception (admin-only). */
+export const isCredentialApprovalItem = (a: {
+  tool?: string
+  adminOnly?: boolean
+  credentialUse?: boolean
+  credentialWrite?: boolean
+  credentialException?: boolean
+  input?: { credentialUse?: unknown; credentialWrite?: unknown; credentialException?: unknown; credentialId?: unknown; credential_id?: unknown } | null
+}): boolean => {
+  if (a.adminOnly === true) return true
+  if (a.tool === 'credential_fetch' || a.tool === 'browser_fill_credential') return true
+  const input = a.input ?? {}
+  return a.credentialUse === true || a.credentialWrite === true || a.credentialException === true
+    || input.credentialUse === true || input.credentialWrite === true || input.credentialException === true
+    || typeof input.credentialId === 'string' || typeof input.credential_id === 'string'
+}
+
 /**
  * Pending cards a non-admin device may not submit render a read-only notice instead of a form.
- * Fail closed: a missing `canSubmit` is only submittable when the caller's scopes allow admin (or are unknown/empty).
+ * Fail closed: explicit `admin` scope is required; missing/empty/unknown scopes never submit.
  */
 export const isCredentialRequestSubmittable = (r: Pick<CredentialRequestView, 'status' | 'canSubmit'>, scopes?: readonly string[]): boolean => {
   if (r.status !== 'pending' || r.canSubmit === false) return false
-  if (scopes && scopes.length > 0 && !scopes.includes('admin')) return false
-  return true
+  return hasAdminScope(scopes)
 }
 
 export const credentialTargetHosts = (target: CredentialTarget): string[] => (target.type === 'vault' ? [...target.hosts] : [])
@@ -519,8 +544,14 @@ export const credentialRequestGrantOptions = (target: CredentialTarget): Credent
   target.type === 'vault' ? ['once', 'always'] : ['once']
 
 /** Scope choices on a credential-use approval: only an explicit standing allow may show 永久允许 (fail closed). */
-export const credentialApprovalScopes = (a: { standing?: boolean; credentialUse?: boolean }): ('once' | 'always')[] => {
-  if (!a.credentialUse) return []
+export const credentialApprovalScopes = (a: {
+  standing?: boolean
+  credentialUse?: boolean
+  credentialWrite?: boolean
+  credentialException?: boolean
+}): ('once' | 'always')[] => {
+  if (!a.credentialUse && !a.credentialWrite && !a.credentialException) return []
+  if (a.credentialWrite || a.credentialException) return ['once']
   return a.standing === true ? ['once', 'always'] : ['once']
 }
 

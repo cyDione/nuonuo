@@ -10,6 +10,7 @@ import { desc, eq } from 'drizzle-orm'
 import { z } from 'zod'
 import { clip, type Engine } from './engine'
 import { generateStructured } from './structured'
+import { sanitizeTriggerForRead } from './surface'
 
 export type ProactiveMode = 'off' | 'observe' | 'auto'
 
@@ -101,15 +102,18 @@ export class Screener {
     const settings = proactiveSettings(this.store)
     if (settings.mode === 'off') { this.engine.proactiveDecision(triggerId, { act: false, reason: '主动处理已关闭' }, 'off'); return undefined }
     const thread = this.store.db.select().from(schema.threads).where(eq(schema.threads.id, trigger.threadId)).get()
+    const lookup = (id: string) => this.engine.surfaceForRead(id)
     const earlier = this.store.db.select().from(schema.triggers).where(eq(schema.triggers.threadId, trigger.threadId))
       .orderBy(desc(schema.triggers.at)).limit(7).all().filter(t => t.id !== trigger.id).slice(0, 6).reverse()
+      .map(t => sanitizeTriggerForRead(t, lookup))
+    const safeTrigger = sanitizeTriggerForRead(trigger, lookup)
     const tasks = this.engine.tickets({ threadId: trigger.threadId }).slice(0, 5)
     const prompt = [
       `## The owner's strategy\n${settings.strategy}`,
       `## Event\nsource: ${trigger.source}\nfrom: ${trigger.actor}${trigger.human ? '' : ' (bot)'}\nthread: ${(thread?.meta as { title?: string })?.title ?? trigger.threadId}`,
       earlier.length ? `earlier in this thread:\n${earlier.map(e => `- ${e.actor}: ${clip(e.text.replace(/\s+/g, ' '), 200)}`).join('\n')}` : '',
       tasks.length ? `agent tasks on this thread: ${tasks.map(t => `"${t.title}" ${t.ended ? 'ended' : 'open'}`).join(', ')}` : '',
-      `text:\n${clip(trigger.text, 4_000)}`,
+      `text:\n${clip(safeTrigger.text, 4_000)}`,
     ].filter(Boolean).join('\n\n')
     // The filter layer is optional; without it the main agent's model screens (roles.ts: "关闭时由主 Agent 兼做").
     const output = await generateStructured(this.hub, this.hub.resolve('filter') ? 'filter' : 'router', { system: FILTER_PROMPT, prompt, schema: FilterVerdict,

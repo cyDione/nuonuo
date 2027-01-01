@@ -32,7 +32,7 @@
 除 `/v1/auth/*` 外，所有 `/v1/*` 路由统一经过 `requiredScopeFor(subPath, method)`：
 - `null`（任意有效会话）：`/hello`、`/health`、`/events`
 - `chat`：`/conversations*`、`/messages*`、`/uploads*`、`/speech`、`/transcribe`、`/surfaces*`、`/settings/client-prefs`、`GET /persona`、`GET /mood`
-- `approvals`：`/approvals*`（非 `admin` 传入 `scope: 'always'` 会被降级为 `'once'`）
+- `approvals`：`/approvals*`（非 `admin` 传入 `scope: 'always'` 会被降级为 `'once'`；**凭据使用、凭据外部写与宿主一次性例外代用审批仅 `admin` 可批准**，非 `admin` 即使传 `once` 也返回 `403 forbidden`，普通非凭据审批仍保留 `approvals` 单次批准能力）
 - `tasks:read` / `tasks:write`：`/tickets*`、`/inbox`、`/router`、`/search`、`/artifacts*`、`/activity`、`/triggers/*`、`/goals*`、`/feed*`、`/ideas*`、`/memories*`、`/skills*`、`/instructions*`、`/persona`、`/mood*`、只读浏览器截图
 - **`admin`（默认兜底拒绝）**：所有未显式声明路径（`/providers*`、`/roles*`、`/settings/*`、`/credentials*`、`/credential-requests*`、`/plugins*`、`/sources*`、`/computers*`、`/devices*`、`/sessions*`、`/system/*`、`/mcp*`、`/routines*`、`/watchdog*`、`/update*`、`/doctor`、`/export`、`/audit`、`/grants*` 等）。
 
@@ -101,11 +101,11 @@ return c.json({ ...bundle, cookieSet, protocol: PROTOCOL_VERSION })
 
 ### 3. Contracts
 - **严格 `admin` RBAC 与非 `admin` 只读降级**：
-  - `/v1/credentials*` 与 `/v1/credential-requests/:id/{submit,cancel}` 全部走 `v1-rbac.ts` 默认 `admin` 保护（非 `admin` 返回 HTTP `403 code: 'insufficient_scope'`）；`/v1/approvals/:id` 对非 `admin` 设备传入的 `scope: 'always'` 强制降级为 `'once'`。
-  - `enrichMessage`、`ticketViewFor` 与 `GET /v1/state` 对拥有会话或工单读取权限的非 `admin` 配对设备返回脱敏 `CredentialRequestView`（不含秘密值与 `secretRef`），并由服务端确定性计算 `canSubmit: isAdmin && view.status === 'pending'`（非 `admin` 恒为 `false`）；`exportAll()` 仅导出无密凭据元数据，剥离 `secretRef` 与 MCP 敏感值。
+  - `/v1/credentials*` 与 `/v1/credential-requests/:id/{submit,cancel}` 全部走 `v1-rbac.ts` 默认 `admin` 保护（非 `admin` 返回 HTTP `403 code: 'insufficient_scope'`）；`/v1/approvals/:id` 在 `reviewer.decide` 前读取 `existing`，若 `isCredentialApproval(existing)`（`credential_fetch`/`browser_fill_credential` 工具，或 `input.credentialUse/credentialWrite/credentialException/credentialId/credential_id`）且调用方非 `admin`，立即返回 `403 forbidden`；非 `admin` 传入 `scope: 'always'` 仍降级为 `'once'`，普通非凭据审批保持 `approvals` 单次批准。`approvalView`/`ticketView` 输出 `adminOnly: isCredentialApproval(a)`；`approvalNeedsClient` 对凭据审批恒为 `true`，外部聊天渠道不可一键放行。
+  - `credentialRequestViewFor` 对所有新旧 `status === 'submitted'` 统一输出 `accountPreset: null`、`resolvedSummary: '已安全保存'`、`canSubmit: false`（`admin` 与非 `admin` 一致）；非 `admin` 的 `cancelled`/`expired` 归一化 `'已取消'`/`'已过期'` 并清 `decidedBy`。`enrichMessage`、`ticketViewFor` 与 `GET /v1/state` 对非 `admin` 配对设备返回脱敏 `CredentialRequestView`（不含秘密值与 `secretRef`），`canSubmit` 仅 `admin` 且 `pending` 为真；`exportAll()` 仅导出无密凭据元数据，剥离 `secretRef`/MCP 敏感值，并对旧 `submitted` 请求归一化摘要与 `account_preset: null`。
 - **卡片提交热生效、零明文唤醒与外部 IM 渠道隔离**：
   - `POST /v1/credential-requests/:id/submit` 落密成功后：对已启用的 `source` 以 `'••••••'` 掩码重存重启热生效（未启用不误启动），对 `plugin` 以掩码重存触发沙箱 `updateSettings` 与 `onChange`，对 `mcp` 调用 `activateMcpSecret` 写掩码并 `mcp.sync()`（热重载异常日志必须经 `scrubSecrets` 脱敏）。
-  - `vault.onRequestResolved` 仅向未结束工单的 Worker 会话注入零明文 `<credential_ready request_id="..." credential_id="..." grant="..." />`（或 `<credential_cancelled />`）。
+  - `vault.onRequestResolved` 仅向未结束工单的 Worker 会话注入零明文 `<credential_ready request_id="..." credential_id="..." grant="..." secret_readable="false" />`（或 `<credential_cancelled />`）。
   - 外部 IM 聊天渠道（Telegram/飞书/Slack/Discord/企微/钉钉）产生 `crq_*` 时，`vault.onRequestCreated` 仅通过 `sources.send` 发送回客户端安全卡片填写的引导文案，严禁接收聊天文本回填密钥。
 - **MCP 明文平滑迁移与完整 `origin` 防跨源带头**：
   - 启动期在 `McpManager` 读取配置前执行 `migrateMcpSecrets(store, secrets)`，幂等将 `kv['settings:mcp']` 中非纯 `${VAR}` 占位符的敏感 `env`/`headers` 迁入 `SecretStore`（`mcp:<server>:<env|header>:<key>`）并改写 KV 为 `'••••••'`。
@@ -142,4 +142,55 @@ const prevOrigin = prev && prev.transport === 'http' ? originOf(prev.url) : ''
 if (!nextOrigin || !prevOrigin || prevOrigin !== nextOrigin) throw new DomainError('invalid', '修改地址来源后必须重新填写请求头')
 // 正确 2：仅向 Worker 推送零明文 ID 与授权范围，且错误日志强制经 scrubSecrets 擦除
 const text = `<credential_ready request_id="${row.id}"${row.credentialId ? ` credential_id="${row.credentialId}"` : ''}${row.grantScope ? ` grant="${row.grantScope}"` : ''} />`
+```
+
+
+## Scenario: Credential Approval Admin Gate & Read-Time Surface/Export Projection (R1)
+
+### 1. Scope / Trigger
+- Trigger: 修改 `apps/daemon/src/{app.ts,views.ts,data.ts,channel-approvals.ts,runtime.ts,settings-tools.ts}` 中 `/v1/approvals/:id` 权限、消息/工单/SSE/transcript/exportAll 投影或凭据请求视图时触发。
+
+### 2. Signatures
+- `isCredentialApproval(approval): boolean` / `isCredentialExceptionApproval(approval): boolean`（`@nuonuo/core`）
+- `POST /v1/approvals/:id` → `{ approval }` / `403 forbidden`
+- `approvalView(a, isAdmin)` / `ticketView(...)` / `transcript(agents, sessionId, opts?)` / `reportsOf(store, ticketId)`
+- `exportAll(store, extra): Record<string, unknown>`
+
+### 3. Contracts
+- **凭据审批管理员门禁**：`POST /v1/approvals/:id` 在 `decide` 前校验 `existing && isCredentialApproval(existing) && !hasScope(principal.scopes, 'admin')` → `HttpError(403, 'forbidden', '凭据使用与例外代用审批仅限管理员设备操作')`；非 `admin` 即使传 `scope: 'once'` 也被拒。普通 `shell`/`mcp`/`localapp`/`calendar` 审批保持 `['approvals']` 单次批准。`approvalView` 与 `ticketView` 返回 `adminOnly`；`channel-approvals.ts` 的 `approvalNeedsClient` 对 `isCredentialApproval` 恒返回 `true`。
+- **HTTP/SSE 消息投影**：`enrichMessage` 对 `meta.surface` 与 legacy `meta.card` 调用 `projectSurfaceForRead(surface, 'ui')`，覆盖 `GET /v1/conversations/:id/messages`、`GET /v1/messages/:id`、`POST /v1/conversations/:id/messages`、`POST /v1/messages/:id/edit` 与 `EventHub` SSE `message.created`/`message.updated` 帧；`nextMeta` 同步替换投影后的 surface。
+- **工单/报告/transcript 投影**：`ticketView` 对 `attention.surface`、`latestReport.humanAction.surface` 投影，`reportsOf` 对 `reports.human_action.surface` 投影；`transcript` 对 `kind === 'input'` 与文本事件调用 `sanitizeTriggerForRead`；`GET /v1/activity` 对 `<surface_action>` 文本净化。
+- **`exportAll` 读时脱敏**：不修改 SQLite；导出时对 `messages.meta.surface`、`tickets.attention.surface`、`tickets.latest_report.humanAction.surface`、`reports.human_action.surface` 调用 `projectSurfaceForRead(..., 'export')`；`credential_requests` 中 `status === 'submitted'` 的行输出 `resolved_summary: '已安全保存'`、`account_preset: null`。
+- **设置工具不可读声明**：`get_my_settings` 的 `credentials` 项含 `secretReadable: false`、`secretAccess: 'host_only'`，不含 `secret`/`secretRef`/`secretHint`。
+
+### 4. Validation & Error Matrix
+- 非 `admin`（仅 `['approvals']` 或 `['chat','approvals']`）批准凭据使用/外部写/一次性例外 → `403 forbidden`；批准普通非凭据审批 → `200`。
+- 管理员批准一次性例外传 `scope: 'always'` → 仅生效一次，`standing_grants`/`grants` 零新增。
+- 旧 `submitted` 凭据请求在消息/工单/`/v1/state`/`exportAll` 中均输出固定 `已安全保存` 与 `accountPreset: null`。
+- 历史敏感 Surface/触发器在 HTTP/SSE/transcript/activity/exportAll 中不出现秘密值，保留 `@username` 等非秘密元数据；异常结构经 `projectSurfaceForRead` fail-closed。
+
+### 5. Good/Base/Bad Cases
+- Good: 仅持 `approvals` 的手机无法批准凭据使用/例外审批（403），仍可批准普通 `mcp` 审批；管理员批准例外后无长期授权；历史敏感卡在消息、工单、SSE、导出中均脱敏。
+- Base: 旧 `submitted` `crq_*` 摘要含 `••••9999`，消息/工单/导出均只显示 `已安全保存`；`exportAll` 中 `messages.meta` 保留 `alice` 但 `@apiKey` 为 `[REDACTED]`。
+- Bad: 仅靠 `v1-rbac.ts` 的通用 `approvals` 作用域允许非管理员批准凭据审批；`EventHub` 直接透传原始 `meta.surface`；`exportAll` 原样导出历史敏感字段或旧凭据摘要。
+
+### 6. Tests Required
+- `apps/daemon/src/app.test.ts`：断言 `['approvals']` 设备对凭据/例外审批 `403`、普通审批 `200`、管理员例外审批无长期授权；HTTP 消息/工单/SSE/transcript/`exportAll` 零秘密且保留用户名；旧 `submitted` 请求摘要归一化；`channel-approvals` 凭据审批 `approvalNeedsClient === true`。
+- `apps/daemon/src/settings-tools.test.ts`：断言 `get_my_settings` 凭据项 `secretReadable: false`/`secretAccess: 'host_only'` 且无秘密字段。
+
+### 7. Wrong vs Correct
+#### Wrong
+```ts
+// 错误 1：只按通用 approvals 作用域放行凭据审批
+api.post('/approvals/:id', async c => c.json({ approval: rt.reviewer.decide(id, approve, note, scope) }))
+// 错误 2：SSE/导出直接透传原始 meta.surface
+return { ...e, message: enrichMessage(m) }
+```
+#### Correct
+```ts
+// 正确 1：凭据/例外审批在 decide 前强制 admin
+const existing = rt.reviewer.get(id)
+if (existing && isCredentialApproval(existing) && !isAdminOf(c)) throw new HttpError(403, 'forbidden', '凭据使用与例外代用审批仅限管理员设备操作')
+// 正确 2：HTTP/SSE/导出统一读时投影
+const surface = rawSurface ? projectSurfaceForRead(rawSurface, 'ui') : undefined
 ```

@@ -95,6 +95,151 @@ export interface NuonuoSurface {
   reason?: string
 }
 
+// ── Sensitive Secret Collection Guard (mirror of @nuonuo/core surface.ts) ────
+
+const SECRET_EN_WORDS = new Set([
+  'password', 'passwd', 'pwd', 'passphrase', 'passcode', 'secret', 'secrets', 'token', 'tokens',
+  'bearer', 'mnemonic', 'otp', 'apikey', 'pin',
+])
+const SECRET_EN_PAIRS = new Set([
+  'api key', 'private key', 'ssh key', 'signing key', 'secret key', 'access token', 'refresh token',
+  'auth token', 'id token', 'client secret', 'app secret', 'seed phrase', 'pin code', 'verification code',
+  'access key', 'app key', 'auth key', 'master key',
+])
+const SECRET_EN_FLAT = new Set([
+  'apikey', 'accesstoken', 'refreshtoken', 'authtoken', 'idtoken', 'privatekey', 'sshkey', 'signingkey',
+  'clientsecret', 'appsecret', 'secretkey', 'accesskey', 'appkey', 'masterkey', 'password', 'passwd',
+  'passphrase', 'passcode', 'verificationcode', 'seedphrase', 'pincode', 'mnemonic', 'otp', 'pin',
+])
+const SECRET_ZH_RE = /密码|口令|密钥|秘钥|私钥|令牌|助记词|授权码|验证码|动态码/
+const NON_SECRET_FLAT = new Set([
+  'username', 'account', 'loginname', 'email', 'nickname', 'remark', 'note', 'title', 'city',
+  'keyword', 'keywords', 'tokenlimit', 'maxtokens', 'maxtoken', 'name', 'address', 'description',
+  'reason', 'service', 'domain', 'host', 'hosts', 'url', 'endpoint', 'purpose', 'selected', 'pick',
+  'choice', 'option', 'options', 'date', 'startdate', 'enddate', 'enabled', 'quantity', 'count',
+])
+const NON_SECRET_ZH_RE = /用户名|账号|邮箱|昵称|备注|说明|标题|城市|关键词|名称|名字|地址|描述|原因|用途|服务|域名/
+
+function fieldTokens(raw: string): string[] {
+  return raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/g)
+    .filter(Boolean)
+}
+
+export function containsSecretSignal(raw: string): boolean {
+  const text = String(raw ?? '').trim()
+  if (!text) return false
+  if (SECRET_ZH_RE.test(text)) return true
+  const tokens = fieldTokens(text)
+  if (!tokens.length) return false
+  const flat = tokens.join('')
+  if (NON_SECRET_FLAT.has(flat)) return false
+  if (SECRET_EN_FLAT.has(flat)) return true
+  if (tokens.length === 1 && (tokens[0] === 'token' || tokens[0] === 'tokens')
+    && /数量|上限|限制|用量|配额|预算|长度|最大|最多|模型|limit|count|usage|max|budget/i.test(text)) return false
+  const tokenUsage = (i: number) => {
+    const word = tokens[i]
+    if (word !== 'token' && word !== 'tokens') return false
+    const next = tokens[i + 1]
+    const prev = tokens[i - 1]
+    return (Boolean(next) && ['limit', 'count', 'length', 'budget', 'price', 'cost', 'usage'].includes(next!))
+      || (Boolean(prev) && ['max', 'min', 'total'].includes(prev!))
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    if (SECRET_EN_WORDS.has(tokens[i]!) && !tokenUsage(i)) return true
+  }
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (SECRET_EN_PAIRS.has(`${tokens[i]} ${tokens[i + 1]}`)) return true
+  }
+  return false
+}
+
+function containsNonSecretSignal(raw: string): boolean {
+  const text = String(raw ?? '').trim()
+  if (!text) return false
+  if (NON_SECRET_ZH_RE.test(text)) return true
+  const tokens = fieldTokens(text)
+  const flat = tokens.join('')
+  if (!flat) return false
+  if (NON_SECRET_FLAT.has(flat)) return true
+  return tokens.some(t => ['username', 'account', 'email', 'nickname', 'remark', 'keyword', 'keywords', 'city', 'title', 'note', 'name', 'address', 'description', 'reason', 'service', 'domain', 'host', 'hosts', 'url', 'endpoint', 'purpose', 'selected', 'pick', 'choice', 'option', 'options', 'date', 'enabled'].includes(t))
+}
+
+function isNonSecretFieldName(raw: string): boolean {
+  const key = String(raw ?? '').replace(/^@/, '')
+  if (!key || containsSecretSignal(key)) return false
+  return containsNonSecretSignal(key)
+}
+
+export interface SensitiveSurfaceDetection {
+  hasSensitiveInput: boolean
+  sensitiveBinds: string[]
+  sensitiveComponents: string[]
+}
+
+export function detectSensitiveSurface(
+  surface: Pick<NuonuoSurface, 'components'> & { root?: string; dataModel?: Record<string, unknown>; resolution?: { summary?: string; label?: string; values?: Record<string, unknown> } },
+  submittedValues?: Record<string, unknown>,
+): SensitiveSurfaceDetection {
+  const sensitiveBinds: string[] = []
+  const sensitiveComponents: string[] = []
+  const components = Array.isArray(surface?.components) ? surface.components : []
+  const cardTexts: string[] = []
+  for (const comp of components) {
+    if (comp.component === 'Card') {
+      cardTexts.push(comp.title)
+      if (comp.subtitle) cardTexts.push(comp.subtitle)
+      if (comp.badge) cardTexts.push(comp.badge)
+    } else if (comp.component === 'Text') {
+      cardTexts.push(comp.text)
+    } else if (comp.component === 'KeyValue') {
+      cardTexts.push(comp.label, comp.value)
+    }
+  }
+  const summarySensitive = containsSecretSignal(surface?.resolution?.summary ?? '') || containsSecretSignal(surface?.resolution?.label ?? '')
+  const contextSensitive = summarySensitive || cardTexts.some(t => containsSecretSignal(t))
+  const fieldSensitive = (spec: { bind?: string; id?: string; label?: string; placeholder?: string }): boolean => {
+    const candidates: string[] = []
+    if (spec.bind) {
+      const segs = normalizeBindPath(spec.bind)
+      if (segs.length) candidates.push(...segs)
+      candidates.push(spec.bind.replace(/^@/, ''))
+    }
+    if (spec.id) candidates.push(spec.id)
+    if (spec.label) candidates.push(spec.label)
+    if (spec.placeholder) candidates.push(spec.placeholder)
+    return candidates.some(c => containsSecretSignal(c))
+  }
+  const explicitNonSecret = (spec: { bind?: string; id?: string; label?: string; placeholder?: string }): boolean => {
+    if (fieldSensitive(spec)) return false
+    return [spec.bind, spec.id, spec.label, spec.placeholder].some(v => Boolean(v) && containsNonSecretSignal(String(v)))
+  }
+  for (const comp of components) {
+    if (comp.component !== 'TextField') continue
+    const spec = { bind: comp.bind, id: comp.id, ...(comp.label ? { label: comp.label } : {}), ...(comp.placeholder ? { placeholder: comp.placeholder } : {}) }
+    if (fieldSensitive(spec) || (contextSensitive && !explicitNonSecret(spec))) {
+      if (!sensitiveBinds.includes(comp.bind)) sensitiveBinds.push(comp.bind)
+      if (!sensitiveComponents.includes(comp.id)) sensitiveComponents.push(comp.id)
+    }
+  }
+  const addBind = (bind: string) => { if (!sensitiveBinds.includes(bind)) sensitiveBinds.push(bind) }
+  const scanKeys = (value: unknown, depth: number): void => {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || depth > 4) return
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (containsSecretSignal(key) || (summarySensitive && !isNonSecretFieldName(key))) {
+        addBind(key.startsWith('@') ? key : `@${key}`)
+      }
+      if (child && typeof child === 'object') scanKeys(child, depth + 1)
+    }
+  }
+  scanKeys(surface?.dataModel, 0)
+  scanKeys(surface?.resolution?.values, 0)
+  scanKeys(submittedValues, 0)
+  return { hasSensitiveInput: sensitiveBinds.length > 0 || summarySensitive, sensitiveBinds, sensitiveComponents }
+}
+
 // ── Safe @path Binding & 4 Deterministic Pure Functions ──────────────────────
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
@@ -314,16 +459,33 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
   const [model, setModel] = useState<Record<string, unknown>>(() => surface.dataModel ?? {})
   const [localResolution, setLocalResolution] = useState<SurfaceResolution | null>(null)
   const [submitError, setSubmitError] = useState<string | null>(null)
+  const [conflictLocked, setConflictLocked] = useState(false)
 
   useEffect(() => {
     setModel(surface.dataModel ?? {})
     setLocalResolution(null)
     setSubmitError(null)
+    setConflictLocked(false)
   }, [surface.surfaceId, surface.status, surface.resolution?.at])
 
-  const submitted = surface.status === 'submitted' || Boolean(localResolution)
+  const submitted = surface.status === 'submitted' || Boolean(localResolution) || conflictLocked
   const effectiveResolution = surface.resolution ?? localResolution ?? undefined
-  const effectiveModel = model
+  const detection = detectSensitiveSurface(surface)
+  const textBinds = surface.components.filter(c => c.component === 'TextField').map(c => c.bind)
+  const hasTextField = textBinds.length > 0
+  const sensitive = detection.hasSensitiveInput
+  const hideTextInputs = submitted && hasTextField
+
+  const blankTextBinds = (source: Record<string, unknown>): Record<string, unknown> => {
+    let next = source
+    for (const bind of textBinds) next = setSurfaceValue(next, bind, '')
+    return next
+  }
+  const effectiveModel = hideTextInputs ? blankTextBinds(model) : model
+
+  useEffect(() => {
+    if (hideTextInputs) setModel(prev => blankTextBinds(prev))
+  }, [surface.surfaceId, surface.status, surface.resolution?.at])
 
   const submit = useMutation({
     mutationFn: (actionId: string) =>
@@ -333,7 +495,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
       ),
     onSuccess: res => {
       setSubmitError(null)
-      if (res.surface?.dataModel) setModel(res.surface.dataModel)
+      if (res.surface?.dataModel) setModel(blankTextBinds(res.surface.dataModel))
       if (res.surface?.resolution) setLocalResolution(res.surface.resolution)
       qc.invalidateQueries({ queryKey: ['messages'] })
       qc.invalidateQueries({ queryKey: ['tickets'] })
@@ -342,8 +504,12 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
     onError: err => {
       if (err instanceof ApiError && err.status === 409) {
         setSubmitError(null)
+        // Lock and unmount the form before the refetch settles, then sync the real server state.
+        setConflictLocked(true)
+        setModel(prev => blankTextBinds(prev))
         qc.invalidateQueries({ queryKey: ['messages'] })
         qc.invalidateQueries({ queryKey: ['tickets'] })
+        qc.invalidateQueries({ queryKey: ['ticket'] })
         return
       }
       setSubmitError(err instanceof Error ? err.message : String(err))
@@ -354,6 +520,25 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
   for (const c of surface.components) byId.set(c.id, c)
   const root = byId.get(surface.root)
   if (!root || root.component !== 'Card') return null
+
+  if (sensitive) {
+    const safeTitle = evaluateSurfaceText(root.title, {})
+    return (
+      <div className="mt-1.5 w-full max-w-[min(100%,580px)] overflow-hidden rounded-[22px] bg-card">
+        <div className="flex items-center gap-2 px-4 pt-4 pb-1">
+          <span className="truncate text-[14px] font-semibold text-fg">{safeTitle}</span>
+        </div>
+        <div className="space-y-2 px-4 py-3.5 text-[13px] leading-relaxed text-muted">
+          {submitted
+            ? <div>{tx('此旧表单包含敏感字段，内容已隐藏且未存入凭据库；请在「设置 → 凭据」中重新配置。')}</div>
+            : <div>{tx('普通表单不能填写密码、API Key 或令牌。')}</div>}
+          <a href="#/settings/credentials" className="inline-flex items-center gap-1 text-accent hover:underline">
+            {submitted ? tx('打开凭据设置') : tx('前往凭据设置')}
+          </a>
+        </div>
+      </div>
+    )
+  }
 
   const updateBind = (bind: string, value: unknown) => {
     if (submitted || submit.isPending) return
@@ -674,16 +859,26 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
       }
 
       case 'TextField': {
+        if (submitted) {
+          if (!comp.label) return null
+          return (
+            <div key={comp.id} className="flex items-center justify-between gap-3 rounded-xl border border-line/80 bg-sunken/35 px-3.5 py-2.5">
+              <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-muted">
+                {evaluateSurfaceText(comp.label, effectiveModel)}
+              </span>
+            </div>
+          )
+        }
         const val = String(getSurfaceValue(effectiveModel, comp.bind) ?? '')
         return (
-          <label key={comp.id} className={cx('block space-y-1', submitted && 'pointer-events-none opacity-80')}>
+          <label key={comp.id} className={cx('block space-y-1')}>
             {comp.label && <span className="block text-xs font-medium text-muted">{evaluateSurfaceText(comp.label, effectiveModel)}</span>}
             {comp.multiline ? (
               <textarea
                 rows={2}
                 value={val}
                 placeholder={comp.placeholder}
-                disabled={submitted || submit.isPending}
+                disabled={submit.isPending}
                 onChange={e => updateBind(comp.bind, e.target.value)}
                 className="w-full resize-none rounded-xl border border-line bg-sunken/50 px-3 py-2 text-[13.5px] text-fg outline-none placeholder:text-faint focus:border-accent"
               />
@@ -692,7 +887,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
                 type="text"
                 value={val}
                 placeholder={comp.placeholder}
-                disabled={submitted || submit.isPending}
+                disabled={submit.isPending}
                 onChange={e => updateBind(comp.bind, e.target.value)}
                 className="h-9 w-full rounded-xl border border-line bg-sunken/50 px-3 text-[13.5px] text-fg outline-none placeholder:text-faint focus:border-accent"
               />
@@ -765,7 +960,7 @@ export function SurfaceView({ surface }: { surface: NuonuoSurface }) {
           <div className="flex items-center gap-2 rounded-xl bg-sunken px-3 py-2 text-[12.5px] text-fg">
             <Check size={15} strokeWidth={2.4} className="shrink-0 text-ok" />
             <span className="min-w-0 flex-1 break-words font-medium">
-              {effectiveResolution?.summary ?? effectiveResolution?.label ?? tx('已确认')}
+              {hideTextInputs || conflictLocked ? tx('已提交') : (effectiveResolution?.summary ?? effectiveResolution?.label ?? tx('已确认'))}
             </span>
           </div>
         )}

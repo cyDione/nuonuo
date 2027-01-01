@@ -9,6 +9,7 @@ import { generateText, streamText, type ModelMessage } from 'ai'
 import { desc, eq } from 'drizzle-orm'
 import { cleanSpokenBubbles } from './engine'
 import { persona } from './persona'
+import { sanitizeTriggerForRead, type NuonuoSurface } from './surface'
 
 export type VoiceToneId = 'natural' | 'warm' | 'witty' | 'calm' | 'sharp'
 export interface VoiceTone { x: number; y: number }
@@ -1218,6 +1219,7 @@ export class VoiceRenderer {
   constructor(
     private store: Store,
     private hubSource: ModelHub | (() => ModelHub | undefined),
+    private lookupSurface?: (surfaceId: string) => NuonuoSurface | undefined,
   ) {}
 
   private get hub(): ModelHub | undefined {
@@ -1228,7 +1230,7 @@ export class VoiceRenderer {
   private latestUserText(conversationId: string, replyTo?: string): string {
     if (replyTo) {
       const trig = this.store.db.select({ text: schema.triggers.text }).from(schema.triggers).where(eq(schema.triggers.id, replyTo)).get()
-      if (trig?.text) return trig.text.replace(/\n*\[附件\][\s\S]*$/, '').trim()
+      if (trig?.text) return sanitizeTriggerForRead({ text: trig.text }, this.lookupSurface).text.replace(/\n*\[附件\][\s\S]*$/, '').trim()
     }
     const rows = this.store.db.select().from(schema.messages)
       .where(eq(schema.messages.conversationId, conversationId))
@@ -1236,7 +1238,7 @@ export class VoiceRenderer {
       .limit(6)
       .all()
     const userMsg = rows.find(m => m.role === 'user' && !(m.meta as { recalled?: boolean })?.recalled)
-    return userMsg?.content?.trim() ?? ''
+    return userMsg?.content ? sanitizeTriggerForRead({ text: userMsg.content }, this.lookupSurface).text.trim() : ''
   }
 
   /**

@@ -17,7 +17,7 @@ import { Conversations, type Message } from './conversations'
 import { EventHub, type SseOutgoingFrame } from './events'
 import { buildTicketTimeline, extractRouterActionRuns } from './activity-runs'
 import { dispositionText, reportsOf, ticketView, transcript } from './views'
-import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, pendingGroupOf, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, type NuonuoSurface, type SendingDevice, followupSummary, followupStats, resolveZonedTime, canGrant, credentialRequestView, scrubSecrets, type CredentialRequestRow, type CredentialRequestView, type Followup } from '@nuonuo/core'
+import { PERSONA_LANGUAGES, PERSONA_ROLES, DEFAULT_PERSONA, DEFAULT_PROACTIVE, DomainError, StructuredCallError, DEFAULT_ACCESS, LOCAL_APPS, suggestSteps, parseMemoryExport, pendingGroupOf, type AccessSettings, KIND_LABEL, persona, savePersona, MEMORY_KINDS, type MemoryStatus, DEFAULT_EXECUTION, DEFAULT_REVIEW, proactiveHistory, proactiveSettings, ROUTER_SESSION, saveProactiveSettings, INSTRUCTIONS_MAX, WATCHDOG_SESSION, describeSurfaceCatalog, legacyCardToSurface, mimeOfFileName, projectSurfaceForRead, sanitizeSurfaceActionText, isCredentialApproval, CREDENTIAL_SAVED_SUMMARY, type NuonuoSurface, type SendingDevice, followupSummary, followupStats, resolveZonedTime, canGrant, credentialRequestView, scrubSecrets, type CredentialRequestRow, type CredentialRequestView, type Followup } from '@nuonuo/core'
 import { kvGet, kvSet, newId, schema } from '@nuonuo/db'
 import { findBrowser, type McpServerConfig } from '@nuonuo/agent-runtime'
 import { desc, eq, and } from 'drizzle-orm'
@@ -317,8 +317,19 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   const isAdminOf = (c: Context<AuthEnv>) => hasScope(c.get('principal').scopes, 'admin')
   /** Credential input card view: admin devices may submit a pending card; everyone else gets a read-only redacted view. */
   const credentialRequestViewFor = (view: CredentialRequestView, isAdmin: boolean): CredentialRequestView & { canSubmit: boolean } => {
-    if (isAdmin) return { ...view, canSubmit: view.status === 'pending' }
-    return { ...view, accountPreset: null, decidedBy: null, canSubmit: false }
+    const submitted = view.status === 'submitted'
+    const base: CredentialRequestView & { canSubmit: boolean } = submitted
+      ? { ...view, accountPreset: null, resolvedSummary: CREDENTIAL_SAVED_SUMMARY, canSubmit: false }
+      : { ...view, canSubmit: isAdmin && view.status === 'pending' }
+    if (isAdmin) return base
+    return {
+      ...base,
+      accountPreset: null,
+      decidedBy: null,
+      canSubmit: false,
+      ...(view.status === 'cancelled' ? { resolvedSummary: '已取消' } : {}),
+      ...(view.status === 'expired' ? { resolvedSummary: '已过期' } : {}),
+    }
   }
   const credentialRequestFor = (row: CredentialRequestRow, isAdmin: boolean) => credentialRequestViewFor(credentialRequestView(row), isAdmin)
   const credentialRequestsForTicket = (ticketId: string, isAdmin: boolean) =>
@@ -413,8 +424,9 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       card?: { type?: string }
       credentialRequestId?: string
     }
-    const surface: NuonuoSurface | undefined = meta.surface ?? (meta.card && meta.card.type !== 'mac_permission' ? legacyCardToSurface(meta.card, m.id) : undefined)
-    const nextMeta = surface && !meta.surface ? { ...meta, surface, card: undefined } : m.meta
+    const rawSurface: NuonuoSurface | undefined = meta.surface ?? (meta.card && meta.card.type !== 'mac_permission' ? legacyCardToSurface(meta.card, m.id) : undefined)
+    const surface: NuonuoSurface | undefined = rawSurface ? projectSurfaceForRead(rawSurface, 'ui') : undefined
+    const nextMeta = surface ? (meta.surface ? { ...meta, surface } : { ...meta, surface, card: undefined }) : m.meta
     const credentialRow = typeof meta.credentialRequestId === 'string' ? rt.vault.request(meta.credentialRequestId) : undefined
     const credentialRequest = credentialRow ? credentialRequestFor(credentialRow, isAdmin) : null
     const t = m.ticketId ? taskOf(m.ticketId, ticketCache) : undefined
@@ -454,7 +466,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       const cnv = rt.engine.conversationOfThread(t.threadId) ?? null
       conversationId = cnv && (isAdmin || conversations.get(cnv)?.source !== 'watchdog') ? cnv : null
     } catch { /* gone */ }
-    const input = a.input as { command?: string; summary?: string; card?: unknown; standing?: boolean; _details?: unknown; _binding?: unknown; credentialUse?: unknown; credentialWrite?: unknown }
+    const input = a.input as { command?: string; summary?: string; card?: unknown; standing?: boolean; _details?: unknown; _binding?: unknown; credentialUse?: unknown; credentialWrite?: unknown; credentialException?: unknown }
     const card = (a as { card?: unknown }).card ?? input.card
     // AC-11b: the real facts come deterministically from review.ts, never from the model's card text.
     const details = input._details ?? null
@@ -470,8 +482,9 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       action: String(input.summary ?? input.command ?? a.tool).slice(0, 500),
       ...(details ? { details } : {}),
       ...(card !== undefined ? { card } : {}),
-      credentialUse: Boolean(input.credentialUse || input.credentialWrite),
+      credentialUse: Boolean(input.credentialUse || input.credentialWrite || input.credentialException),
       standing: canGrant(a),
+      adminOnly: isCredentialApproval(a),
     }
   }
   const eventHub = new EventHub(rt.bus, {
@@ -825,7 +838,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     // (which carry the original mail link/subject) need the original conversation (`chat`) permission.
     const hideFollowupDetail = ticket.mandate.purpose === 'followup' && !canChat
     const reports = hideFollowupDetail ? [] : reportsOf(rt.store, ticket.id)
-    const items = hideFollowupDetail ? [] : transcript(rt.agents, ticket.sessionId)
+    const items = hideFollowupDetail ? [] : transcript(rt.agents, ticket.sessionId, { lookupSurface: id => rt.engine.surfaceForRead(id) })
     const running = rt.agents.isRunning(ticket.sessionId)
     const timeline = hideFollowupDetail ? {} : buildTicketTimeline(items, { ticket: view, reports, running })
     return c.json({
@@ -932,7 +945,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       .map(t => ticketViewFor(c, t))
     return c.json({ items })
   })
-  api.get('/router', c => c.json({ state: rt.agents.session(ROUTER_SESSION)?.state ?? 'idle', transcript: transcript(rt.agents, ROUTER_SESSION).slice(-200) }))
+  api.get('/router', c => c.json({ state: rt.agents.session(ROUTER_SESSION)?.state ?? 'idle', transcript: transcript(rt.agents, ROUTER_SESSION, { lookupSurface: id => rt.engine.surfaceForRead(id) }).slice(-200) }))
 
   // Deliverables: files tasks produced, shown in the task details and in the library.
   const MIME: Record<string, string> = { '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8',
@@ -979,7 +992,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.get('/activity', c => {
     const triggers = rt.engine.triggerLog(Math.min(Number(c.req.query('limit')) || 100, 500)).filter(t => t.source !== 'webchat' || t.actor !== 'owner')
     return c.json({ proactive: proactiveSettings(rt.store).mode, stats: rt.engine.attentionStats(), events: triggers.map(t => ({ id: t.id, source: t.source, actor: t.actor, human: t.human, at: t.at,
-      text: t.text.slice(0, 400), url: (t.meta as { url?: string }).url ?? null, conversationId: rt.engine.conversationOfThread(t.threadId) ?? null,
+      text: sanitizeSurfaceActionText(t.text, id => rt.engine.surfaceForRead(id)).slice(0, 400), url: (t.meta as { url?: string }).url ?? null, conversationId: rt.engine.conversationOfThread(t.threadId) ?? null,
       thread: t.threadId, proactive: (t.disposition as any).proactive ?? null, feedback: (t.disposition as any).feedback ?? null, ticketId: (t.disposition as any).startedTicket ?? null, outcome: dispositionText(t.disposition as Record<string, any>) })) })
   })
   /** The owner promotes an observed event to silent work. */
@@ -1113,6 +1126,10 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
   api.post('/approvals/:id', async c => {
     const principal = c.get('principal')
     const { approve, note, scope } = await body(c, z.object({ approve: z.boolean(), note: z.string().max(500).optional(), scope: z.enum(['once', 'task', 'always']).optional() }))
+    const existing = rt.reviewer.get(c.req.param('id'))
+    if (existing && isCredentialApproval(existing) && !hasScope(principal.scopes, 'admin')) {
+      throw new HttpError(403, 'forbidden', '凭据使用与例外代用审批仅限管理员设备操作')
+    }
     const effectiveScope = scope === 'always' && !hasScope(principal.scopes, 'admin') ? 'once' : scope
     const byNote = !principal.isLocalAdmin && !hasScope(principal.scopes, 'admin')
       ? (note ? `${note}（来自 ${principal.device.name}）` : `来自 ${principal.device.name}`)

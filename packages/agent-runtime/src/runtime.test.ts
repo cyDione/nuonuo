@@ -456,3 +456,26 @@ describe('PR 3: selectBatch, discardPendingWhere, and mid-step interrupt()', () 
     await new Promise(r => setTimeout(r, 30)); await runtime.idle()
   })
 })
+
+describe('AgentRuntime history read-time projection hook', () => {
+  it('applies an injected projector to replayed history and compaction summaries without mutating stored events', async () => {
+    setup(() => ({ text: 'done' }))
+    const id = runtime.createSession('test', 'router')
+    const raw = '<owner_message trigger_id="trg_1">secret sk-synth-1</owner_message>'
+    runtime.appendEvent(id, 'message', { role: 'user', content: raw })
+    runtime.appendEvent(id, 'message', { role: 'user', content: [{ type: 'text', text: raw }] })
+    runtime.appendEvent(id, 'compaction', { summary: '摘要 sk-synth-1', upTo: 0 })
+    runtime.setHistoryProjector(((message: any) => {
+      const content = message.content
+      if (typeof content === 'string') return { ...message, content: content.replace(/sk-synth-1/g, '[REDACTED]') }
+      if (Array.isArray(content)) return { ...message, content: content.map((p: any) => p?.type === 'text' ? { ...p, text: String(p.text).replace(/sk-synth-1/g, '[REDACTED]') } : p) }
+      return message
+    }) as any)
+    const history = runtime.history(id)
+    expect(JSON.stringify(history)).not.toContain('sk-synth-1')
+    expect(JSON.stringify(history)).toContain('[REDACTED]')
+    expect(String(history[1]!.content)).toContain('<owner_message trigger_id="trg_1">')
+    // Stored events stay untouched (read-time projection only).
+    expect(JSON.stringify(runtime.events(id))).toContain('sk-synth-1')
+  })
+})

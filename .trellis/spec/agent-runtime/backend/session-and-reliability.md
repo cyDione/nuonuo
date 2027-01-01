@@ -5,6 +5,7 @@
 ## 1. 无状态计算与 Prompt Cache 卫生
 
 - **事件溯源**：每步通过 `streamText({ stopWhen: stepCountIs(1), messages: this.history(session.id), system: def.system(session), providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } })` 从 SQLite `session_events` 重建上下文。
+- **可选读时历史投影钩子（`setHistoryProjector`）**：`AgentRuntime.setHistoryProjector(project: (message: ModelMessage) => ModelMessage)` 允许上层（`@nuonuo/core` 在 `registerAgents` 注入）在不修改 `session_events` 存储内容的前提下，对 `history()` 返回的每条消息（含 `compaction` 摘要）执行读时投影；未注入时保持原样。该钩子保持单向依赖：`agent-runtime` 不感知业务字段，只接收通用消息变换函数；回归测试见 `runtime.test.ts`（投影后模型历史无秘密、存储事件仍保留原文）。
 - **严禁在 System Prompt 放入精确时钟**：System Prompt 只使用 `today()`（`YYYY-MM-DD (timezone)`）；实时时间戳 `<now>...</now>` 附加在每次 drain 出来的 user 消息尾部，保持 Prompt 前缀可命中缓存（`runtime.ts`）。
 
 ## 2. 步间收件箱原子注入与全双工中断

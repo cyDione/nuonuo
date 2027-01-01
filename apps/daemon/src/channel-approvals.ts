@@ -5,7 +5,7 @@
  * accounts and only for that channel's own tasks; once answered anywhere, the chat's card is marked.
  */
 import type { Bus } from '@nuonuo/agent-runtime'
-import { sourceOfThread, type CredentialRequestRow, type Engine, type Reviewer } from '@nuonuo/core'
+import { isCredentialApproval, sourceOfThread, type CredentialRequestRow, type Engine, type Reviewer } from '@nuonuo/core'
 import type { SourceRegistry } from '@nuonuo/sources'
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
@@ -16,6 +16,7 @@ const OUTCOME = { approved: '已同意', denied: '已拒绝', expired: '已失�
  * Such approvals are only guided back to an authorized client (no one-click/auto-approve in the channel).
  */
 export function approvalNeedsClient(approval: { tool: string; input: Record<string, unknown> }): boolean {
+  if (isCredentialApproval(approval)) return true
   const details = approval.input._details as { attachments?: unknown[]; truncated?: boolean; content?: string } | undefined
   if (!details) return true
   if (Array.isArray(details.attachments) && details.attachments.length > 0) return true

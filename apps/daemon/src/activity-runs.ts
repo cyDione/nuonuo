@@ -1096,7 +1096,7 @@ export function extractRouterActionRuns(
 ): { runs: TicketView[]; detailsById: Map<string, RouterActionRunDetail> } {
   const max = opts.limit ?? 50
   const recentLimit = opts.store ? Math.max(400, max * 8) : undefined
-  const items = transcript(agents, ROUTER_SESSION, opts.store && recentLimit ? { store: opts.store, recentLimit } : undefined)
+  const items = transcript(agents, ROUTER_SESSION, { ...(opts.store && recentLimit ? { store: opts.store, recentLimit } : {}), lookupSurface: id => engine.surfaceForRead(id) })
   const defaultConversationId = (() => {
     try {
       return engine.mainConversation()

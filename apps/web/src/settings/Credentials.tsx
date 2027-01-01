@@ -10,6 +10,7 @@ import {
   api,
   credentialSecretHint,
   defaultCredentialPolicy,
+  hasAdminScope,
   parseHostsInput,
   type CredentialAuthConfig,
   type CredentialKind,
@@ -59,7 +60,7 @@ function draftOf(c?: CredentialView): Draft {
 
 function useIsAdmin(): boolean {
   const scopes = useConnection().scopes
-  return scopes.length === 0 || scopes.includes('admin')
+  return hasAdminScope(scopes)
 }
 
 export function Credentials() {

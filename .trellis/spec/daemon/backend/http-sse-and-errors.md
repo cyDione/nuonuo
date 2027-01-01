@@ -78,3 +78,50 @@ const { initial, unsubscribe } = eventHub.subscribe({ rawLastEventId: rawLastId 
 
 - 不引入第三方日志框架，统一使用 `console.log` / `console.warn` / `console.error` + 方括号前缀（`[watchdog]`、`[memory]`、`[memory.distill]`、`[privacy]`、`[retention]`、`[ideas]`、`[transcribe]`、`[channel-approvals]`）。
 - **严禁记录密钥与令牌**：绝不打印 `accessToken`、`refreshToken`、`local-admin.key`、API Key 或密码明文；`exportAll()`（`data.ts`）绝不导出密钥库内容。
+
+## Scenario: Credential Approval 403 Gate & Read-Time Surface Projection on HTTP/SSE/Transcript/Export
+
+### 1. Scope / Trigger
+- Trigger: 修改 `apps/daemon/src/{app.ts,views.ts,data.ts,channel-approvals.ts}` 中 `/v1/approvals/:id`、消息/工单响应、SSE `enrichMessage`、`transcript`/`reportsOf` 或 `exportAll` 时触发。
+
+### 2. Signatures
+- `POST /v1/approvals/:id`（`body: { approve, note?, scope? }`）→ `200 { approval }` / `403 { error: { code: 'forbidden', message } }`
+- `enrichMessage(m, ticketCache?, isAdmin?)` / `approvalView(a, isAdmin?)`
+- `ticketView(...)` / `reportsOf(store, ticketId)` / `transcript(agents, sessionId, opts?)`
+- `exportAll(store, extra): Record<string, unknown>`
+
+### 3. Contracts
+- **凭据审批服务端强制 `admin`**：`POST /v1/approvals/:id` 在 `reviewer.decide` 前读取 `existing`，若 `isCredentialApproval(existing)` 且调用方无 `admin` 作用域，直接 `403 forbidden`（即使请求 `scope: 'once'`）；普通非凭据审批保持 `approvals` 作用域单次批准。`approvalView`/`ticketView` 返回 `adminOnly`；`approvalNeedsClient` 对凭据审批恒 `true`。
+- **HTTP/SSE 消息投影**：`enrichMessage` 将 `meta.surface`（含 legacy `meta.card`）经 `projectSurfaceForRead(surface, 'ui')` 投影后再输出，并写回 `nextMeta.surface`；覆盖会话消息列表、单条消息、发送/编辑响应与 `EventHub` SSE `message.created`/`message.updated` 帧。
+- **工单/transcript/activity 投影**：`ticketView` 投影 `attention.surface` 与 `latestReport.humanAction.surface`；`reportsOf` 投影 `reports.human_action.surface`；`transcript` 对 `kind === 'input'` 与文本事件调用 `sanitizeTriggerForRead`；`GET /v1/activity` 对 `<surface_action>` 文本调用 `sanitizeSurfaceActionText`。
+- **导出投影**：`exportAll` 纯内存读时脱敏（不改 SQLite）：`messages.meta.surface`、`tickets.attention.surface`、`tickets.latest_report.humanAction.surface`、`reports.human_action.surface` 使用 `projectSurfaceForRead(..., 'export')`；`credential_requests` 中 `status === 'submitted'` 输出 `resolved_summary: '已安全保存'`、`account_preset: null`。
+- **凭据请求视图**：`credentialRequestViewFor` 对 `submitted` 统一 `accountPreset: null`、`resolvedSummary: '已安全保存'`、`canSubmit: false`；`GET /v1/state`、`enrichMessage`、`ticketViewFor` 均使用该视图；`get_my_settings` 凭据项声明 `secretReadable: false`、`secretAccess: 'host_only'`。
+
+### 4. Validation & Error Matrix
+- 非 `admin` 批准凭据/例外审批 → `403 forbidden`；管理员批准一次性例外传 `always` → 仅一次、无长期授权。
+- 历史敏感 Surface 或 `<surface_action>` 触发器在 HTTP/SSE/transcript/activity/exportAll 中无秘密值，保留用户名/账号元数据；异常结构投影 fail-closed。
+- 旧 `submitted` 凭据请求在 HTTP/导出中只出现固定 `已安全保存`，不出现账号/掩码 hint/原始摘要。
+
+### 5. Good/Base/Bad Cases
+- Good: 仅持 `approvals` 的设备批准普通 `mcp` 审批成功，批准凭据审批返回 `403`；SSE 推送的历史敏感 `message.updated` 帧与 `exportAll` 均脱敏。
+- Base: 历史 `messages.meta.surface` 中 `@username=alice`、`@apiKey=sk-…`，HTTP/SSE 输出 `apiKey: ''`（export 为 `[REDACTED]`）且 `alice` 保留。
+- Bad: `EventHub` 直接透传原始 `meta.surface`；`exportAll` 原样导出 `messages.meta` 或旧 `credential_requests.resolved_summary`；非 `admin` 凭 `approvals` 作用域批准凭据审批。
+
+### 6. Tests Required
+- `apps/daemon/src/app.test.ts`：断言 `403`/普通审批 `200`、SSE 帧与 `exportAll` 零秘密、transcript/activity 投影、旧 `submitted` 摘要归一化、管理员例外审批无长期授权。
+- `apps/daemon/src/settings-tools.test.ts`：断言 `credentials` 域 `secretReadable: false`/`secretAccess: 'host_only'`。
+
+### 7. Wrong vs Correct
+#### Wrong
+```ts
+// 错误：仅按通用 approvals 放行，且导出直接透传原始行
+api.post('/approvals/:id', c => c.json({ approval: rt.reviewer.decide(id, approve, note, scope) }))
+out.messages = rows.map(r => ({ ...r }))
+```
+#### Correct
+```ts
+const existing = rt.reviewer.get(c.req.param('id'))
+if (existing && isCredentialApproval(existing) && !isAdminOf(c)) throw new HttpError(403, 'forbidden', '凭据使用与例外代用审批仅限管理员设备操作')
+// exportAll 读时投影
+return projectExportRow(table, row)
+```

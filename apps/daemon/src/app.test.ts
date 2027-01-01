@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MockLanguageModelV4 } from 'ai/test'
 import { generateOf, lastUserText, streamOf, systemText } from '@nuonuo/agent-runtime/src/testing'
-import { formatZonedTime, followupStats, followupUsage, resolveZonedTime, saveProactiveSettings } from '@nuonuo/core'
+import { formatZonedTime, followupStats, followupUsage, resolveZonedTime, ROUTER_SESSION, saveProactiveSettings, Screener, VoiceRenderer, Reviewer } from '@nuonuo/core'
 import { EventHub, EventMapper, partialString } from './events'
 import { eventAllowedForScopes, requiredScopeFor } from './v1-rbac'
 import { eq } from 'drizzle-orm'
@@ -13,6 +13,9 @@ import { ModelHub } from '@nuonuo/models'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { kvGet, kvSet, newId, schema } from '@nuonuo/db'
 import { createApp } from './app'
+import { approvalNeedsClient } from './channel-approvals'
+import { exportAll } from './data'
+import { transcript } from './views'
 import { FULL_ADMIN_SCOPES } from './auth-service'
 import { resolveConfig } from './config'
 import { createRuntime, type Runtime } from './runtime'
@@ -3914,5 +3917,569 @@ describe('ACM-S2 rework: hot reload for source/plugin credential cards and MCP o
     expect(stdioToHttp.status).toBe(400)
     expect((await stdioToHttp.json() as any).error.code).toBe('invalid')
     expect(rt.secrets.get('mcp:stmcp:header:Authorization')).toBe(stdioSecret)
+  })
+})
+
+
+describe('AC-01/02/03/06/07/08 credential & ordinary surface secret boundary (synthetic)', () => {
+  const postJson = (method: string, b: unknown) => ({ method, body: JSON.stringify(b) })
+
+  const sensitiveSurface = (surfaceId: string, status: 'pending' | 'submitted' = 'submitted') => ({
+    version: '1.0', surfaceId, catalogId: 'https://nuonuo.ai/catalogs/core/v1/catalog.json', root: 'root', interactive: true, status,
+    components: [
+      { id: 'root', component: 'Card', title: '连接 Linear', children: ['username', 'apiKey', 'actions'] },
+      { id: 'username', component: 'TextField', bind: '@username', label: '用户名' },
+      { id: 'apiKey', component: 'TextField', bind: '@apiKey', label: 'API Key' },
+      { id: 'actions', component: 'ActionBar', actions: [{ id: 'save', label: '保存', style: 'primary' }] },
+    ],
+    dataModel: { username: 'alice', apiKey: 'sk-synth-9999' },
+    resolution: {
+      actionId: 'save', label: '保存',
+      values: { '@username': 'alice', '@apiKey': 'sk-synth-9999' },
+      summary: '提交（用户名: alice · API Key: sk-synth-9999）', at: 1000,
+    },
+  })
+
+  function seedLegacy() {
+    const at = Date.now() - 10_000
+    const cnvId = newId('cnv')
+    const threadId = `webchat:${cnvId}`
+    const sessionId = newId('ses')
+    const ticketId = newId('tkt')
+    const messageId = newId('msg')
+    const credentialMessageId = newId('msg')
+    const requestId = newId('crq')
+    const triggerId = newId('trg')
+    const surface = sensitiveSurface('srf_legacy_9999')
+    rt.store.db.insert(schema.conversations).values({ id: cnvId, title: '合成历史', createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.threads).values({ id: threadId, source: 'webchat', ref: cnvId, meta: {}, createdAt: at }).run()
+    rt.store.db.insert(schema.messages).values({
+      id: messageId, conversationId: cnvId, role: 'assistant', content: '请填写 Linear 信息', meta: { surface }, createdAt: at,
+    }).run()
+    rt.store.db.insert(schema.messages).values({
+      id: credentialMessageId, conversationId: cnvId, role: 'assistant', content: '请在卡片里填写', meta: { credentialRequestId: requestId }, createdAt: at + 1,
+    }).run()
+    rt.store.db.insert(schema.tickets).values({
+      id: ticketId, name: 'legacy', title: '旧任务', note: null, threadId, origin: { triggerIds: [triggerId] },
+      mandate: { by: 'owner', strength: 'explicit', triggerIds: [triggerId], at },
+      directory: mkdtempSync(join(tmpdir(), 'sa-synth-ws-')), sessionId,
+      latestReport: { status: 'waiting', summary: '等待', humanAction: { question: '填写', surface } },
+      attention: { kind: 'question', question: '填写', at, surface },
+      ended: null, createdAt: at, updatedAt: at,
+    }).run()
+    rt.store.db.insert(schema.credentialRequests).values({
+      id: requestId, conversationId: cnvId, ticketId, sessionId, title: 'Linear API Key', reason: '调用 API',
+      target: { type: 'vault', kind: 'api_key', name: 'Linear', service: 'linear', hosts: ['api.linear.app'] },
+      accountPreset: 'alice', status: 'submitted', grantScope: 'once', credentialId: null,
+      resolvedSummary: 'Linear API · alice · ••••9999 · 仅本次', decidedBy: 'owner', createdAt: at, resolvedAt: at,
+    }).run()
+    rt.store.db.insert(schema.reports).values({
+      ticketId, assignmentId: null, status: 'waiting', summary: '等待',
+      humanAction: { question: '填写', surface }, at,
+    }).run()
+    const triggerText = [
+      '提交（用户名: alice · API Key: sk-synth-9999）',
+      `<surface_action surface_id="srf_legacy_9999" action_id="save" label="保存">${JSON.stringify({ '@username': 'alice', '@apiKey': 'sk-synth-9999' })}</surface_action>`,
+    ].join('\n')
+    rt.store.db.insert(schema.triggers).values({
+      id: triggerId, threadId, source: 'webchat', actor: 'owner', human: true, text: triggerText,
+      meta: { surfaceId: 'srf_legacy_9999', actionId: 'save', values: { '@username': 'alice', '@apiKey': 'sk-synth-9999' } },
+      disposition: {}, at,
+    }).run()
+    rt.store.db.insert(schema.sessions).values({
+      id: sessionId, role: 'worker', modelRole: 'worker', ticketId, state: 'idle', meta: {}, createdAt: at, updatedAt: at,
+    }).run()
+    rt.store.db.insert(schema.sessionEvents).values({
+      sessionId, kind: 'message', payload: { role: 'user', content: triggerText }, at,
+    }).run()
+    return { cnvId, threadId, sessionId, ticketId, messageId, credentialMessageId, requestId, triggerId }
+  }
+
+  it('rejects legacy sensitive surface submission over HTTP with 400, zero writes and no echoed secret', async () => {
+    const at = Date.now()
+    const cnvId = newId('cnv')
+    const messageId = newId('msg')
+    const surface = { ...sensitiveSurface('srf_legacy_pending_7777', 'pending'), dataModel: { username: '', apiKey: '' }, resolution: undefined }
+    rt.store.db.insert(schema.conversations).values({ id: cnvId, title: '合成', createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.messages).values({
+      id: messageId, conversationId: cnvId, role: 'assistant', content: '请填写', meta: { surface }, createdAt: at,
+    }).run()
+    const count = () => ({
+      triggers: rt.store.db.select().from(schema.triggers).all().length,
+      messages: rt.store.db.select().from(schema.messages).all().length,
+      tickets: rt.store.db.select().from(schema.tickets).all().length,
+      inbox: rt.store.db.select().from(schema.sessionInbox).all().length,
+    })
+    const before = count()
+    const res = await call('/v1/surfaces/srf_legacy_pending_7777/action', postJson('POST', {
+      actionId: 'save', values: { username: 'alice', apiKey: 'sk-synth-7777' },
+    }))
+    expect(res.status).toBe(400)
+    const text = await res.text()
+    expect(text).not.toContain('sk-synth-7777')
+    expect(text).not.toContain('alice')
+    expect(count()).toEqual(before)
+    expect(JSON.stringify(rt.store.db.select().from(schema.triggers).all())).not.toContain('sk-synth-7777')
+    expect(JSON.stringify(rt.store.db.select().from(schema.sessionInbox).all())).not.toContain('sk-synth-7777')
+  })
+
+  it('projects legacy sensitive surfaces, credential requests, triggers, transcripts and exports without clearing the database', async () => {
+    const seeded = seedLegacy()
+    // Raw DB still holds the historical rows (no destructive rewrite).
+    expect(JSON.stringify(rt.store.db.select().from(schema.messages).all())).toContain('sk-synth-9999')
+    expect(rt.store.db.select().from(schema.triggers).all().find(t => t.id === seeded.triggerId)!.text).toContain('sk-synth-9999')
+
+    const messagesRes = await call(`/v1/conversations/${seeded.cnvId}/messages`)
+    expect(messagesRes.status).toBe(200)
+    const messagesText = await messagesRes.text()
+    expect(messagesText).not.toContain('sk-synth-9999')
+    expect(messagesText).not.toContain('••••9999')
+    expect(messagesText).toContain('alice')
+    const messages = JSON.parse(messagesText).messages as any[]
+    const legacyMsg = messages.find(m => m.id === seeded.messageId)
+    expect(legacyMsg.surface.dataModel.apiKey).toBe('')
+    expect(legacyMsg.surface.dataModel.username).toBe('alice')
+    expect(legacyMsg.surface.resolution.values['@apiKey']).toBe('')
+    expect(legacyMsg.surface.resolution.values['@username']).toBe('alice')
+    expect(legacyMsg.surface.resolution.summary).toBe('提交（用户名: alice · API Key: [REDACTED]）')
+    const credentialMsg = messages.find(m => m.id === seeded.credentialMessageId)
+    expect(credentialMsg.credentialRequest).toMatchObject({ resolvedSummary: '已安全保存', accountPreset: null, canSubmit: false })
+
+    const single = await (await call(`/v1/messages/${seeded.messageId}`)).text()
+    expect(single).not.toContain('sk-synth-9999')
+
+    const ticketText = await (await call(`/v1/tickets/${seeded.ticketId}`)).text()
+    expect(ticketText).not.toContain('sk-synth-9999')
+    expect(ticketText).not.toContain('••••9999')
+    const ticket = JSON.parse(ticketText)
+    expect(ticket.ticket.attention.surface.resolution.values['@username']).toBe('alice')
+    expect(ticket.reports[0].humanAction.surface.resolution.values['@apiKey']).toBe('')
+    expect(ticket.transcript.find((i: any) => i.kind === 'input').text).not.toContain('sk-synth-9999')
+
+    // Direct transcript helper too.
+    expect(JSON.stringify(transcript(rt.agents, seeded.sessionId, { store: rt.store, recentLimit: 50 }))).not.toContain('sk-synth-9999')
+
+    // Recall resolvers: trigger / conversation / thread / ticket.
+    for (const ref of [seeded.triggerId, seeded.cnvId, seeded.threadId, seeded.ticketId, seeded.sessionId]) {
+      const recalled = rt.agents.recall(ref)
+      expect(recalled).not.toContain('sk-synth-9999')
+    }
+    expect(rt.agents.recall(seeded.triggerId)).toContain('alice')
+
+    // Export: no secrets, submitted credential summary normalized.
+    const exported = JSON.stringify(exportAll(rt.store, {}))
+    expect(exported).not.toContain('sk-synth-9999')
+    expect(exported).not.toContain('••••9999')
+    const exportedData = exportAll(rt.store, {}) as any
+    const exportedRequest = exportedData.credential_requests.find((r: any) => r.id === seeded.requestId)
+    expect(exportedRequest.resolved_summary).toBe('已安全保存')
+    expect(exportedRequest.account_preset).toBeNull()
+    expect(exportedData.messages.find((m: any) => m.id === seeded.messageId).meta).not.toContain('sk-synth-9999')
+    expect(exportedData.messages.find((m: any) => m.id === seeded.messageId).meta).toContain('alice')
+
+    // SSE message.updated frame projection.
+    const snap = await (await call('/v1/state')).json() as any
+    const ctrl = new AbortController()
+    rt.bus.emit({ type: 'message.updated', conversationId: seeded.cnvId, messageId: seeded.messageId })
+    const sse = await app.request(`${base}/v1/events`, {
+      signal: ctrl.signal,
+      headers: { host: '127.0.0.1:7420', authorization: `Bearer ${accessToken}`, 'last-event-id': snap.cursor },
+    })
+    expect(sse.status).toBe(200)
+    const reader = sse.body!.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    let frames = ''
+    const timer = setTimeout(() => ctrl.abort(), 2_000)
+    try {
+      while (!frames.includes('event: ready')) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, '\n')
+        frames += buf
+        buf = ''
+      }
+    } finally {
+      clearTimeout(timer)
+      ctrl.abort()
+      await reader.cancel().catch(() => {})
+    }
+    expect(frames).toContain('message.updated')
+    expect(frames).not.toContain('sk-synth-9999')
+  })
+
+  it('keeps secrets out of the real router model prompt (recent context) while preserving username metadata', async () => {
+    const seeded = seedLegacy()
+    const prompts: string[] = []
+    const script = (opts: any) => {
+      prompts.push(JSON.stringify(opts.prompt))
+      if (systemText(opts).includes("You are the owner's personal assistant")) {
+        const last = opts.prompt.at(-1)
+        if (last?.role === 'tool') return { text: 'done' }
+        return { calls: [{ name: 'reply', input: { conversation_id: seeded.cnvId, text: '你好。' } }] }
+      }
+      return { text: 'ok' }
+    }
+    const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
+    const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+    hub.saveRole('router', { chain: [{ providerId: hub.createProvider({ kind: 'openai', name: 'm', apiKey: 'k' }).id, model: 'm' }] })
+    rt.hub = hub
+    ;(rt.agents as any).hub = hub
+    ;(rt.engine as any).runtime = rt.agents
+
+    rt.engine.receiveMessage(seeded.cnvId, '你好')
+    for (let i = 0; i < 10; i++) { await new Promise(r => setTimeout(r, 30)); await rt.agents.idle() }
+    const promptText = prompts.join('\n')
+    expect(prompts.length).toBeGreaterThan(0)
+    expect(promptText).not.toContain('sk-synth-9999')
+    expect(promptText).not.toContain('••••9999')
+    expect(promptText).toContain('secret_redacted=true')
+    expect(promptText).toContain('alice')
+    expect(promptText).toContain('secret_readable=false')
+  })
+
+  it('keeps ordinary non-sensitive TextField forms working while hiding their text in summaries and read projections', async () => {
+    const at = Date.now()
+    const cnvId = newId('cnv')
+    const messageId = newId('msg')
+    const surface = {
+      version: '1.0', surfaceId: 'srf_plain_note', catalogId: 'https://nuonuo.ai/catalogs/core/v1/catalog.json', root: 'root', interactive: true, status: 'pending',
+      components: [
+        { id: 'root', component: 'Card', title: '提交备注', children: ['pick', 'note', 'actions'] },
+        { id: 'pick', component: 'ChoiceGroup', bind: '@pick', options: [{ value: 'a', label: '方案 A' }, { value: 'b', label: '方案 B' }] },
+        { id: 'note', component: 'TextField', bind: '@note', label: '备注' },
+        { id: 'actions', component: 'ActionBar', actions: [{ id: 'ok', label: '提交', style: 'primary' }] },
+      ],
+      dataModel: { pick: 'a', note: '' },
+    }
+    rt.store.db.insert(schema.conversations).values({ id: cnvId, title: '合成正例', createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.messages).values({
+      id: messageId, conversationId: cnvId, role: 'assistant', content: '请选择并备注', meta: { surface }, createdAt: at,
+    }).run()
+    const res = await call('/v1/surfaces/srf_plain_note/action', postJson('POST', {
+      actionId: 'ok', values: { pick: 'b', note: 'plain private remark' },
+    }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    expect(body.surface.status).toBe('submitted')
+    expect(body.surface.resolution.summary).toContain('方案 B')
+    expect(body.surface.resolution.summary).not.toContain('plain private remark')
+    expect(body.surface.resolution.values).toEqual({ '@pick': 'b', '@note': 'plain private remark' })
+    // Persisted trigger keeps structured values for the worker, but no text in summary.
+    const trigger = rt.store.db.select().from(schema.triggers).all().find(t => (t.meta as any).surfaceId === 'srf_plain_note')!
+    expect(trigger.text.split('\n')[0]).not.toContain('plain private remark')
+    expect(trigger.text).toContain('plain private remark') // structured JSON still reaches the worker
+    // Read projection for UI folds the text value and summary.
+    const messages = await (await call(`/v1/conversations/${cnvId}/messages`)).json() as any
+    const msg = messages.messages.find((m: any) => m.id === messageId)
+    expect(msg.surface.resolution.summary).toBe('已提交')
+    expect(msg.surface.dataModel.note).toBe('')
+    expect(msg.surface.resolution.values['@note']).toBe('')
+  })
+
+  it('requires admin for credential approvals, preserves generic approvals for non-admin devices and blocks channel one-click', async () => {
+    const at = Date.now()
+    const cnvId = newId('cnv')
+    const threadId = `webchat:${cnvId}`
+    const sessionId = newId('ses')
+    const triggerId = newId('trg')
+    const ticketId = newId('tkt')
+    rt.store.db.insert(schema.conversations).values({ id: cnvId, title: '合成审批', createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.threads).values({ id: threadId, source: 'webchat', ref: cnvId, meta: {}, createdAt: at }).run()
+    rt.store.db.insert(schema.triggers).values({
+      id: triggerId, threadId, source: 'webchat', actor: 'owner', human: true, text: '用凭据访问', meta: {}, disposition: {}, at,
+    }).run()
+    rt.store.db.insert(schema.sessions).values({
+      id: sessionId, role: 'worker', modelRole: 'worker', ticketId, state: 'idle', meta: {}, createdAt: at, updatedAt: at,
+    }).run()
+    rt.store.db.insert(schema.tickets).values({
+      id: ticketId, name: 'approval', title: '用凭据访问', note: null, threadId, origin: { triggerIds: [triggerId] },
+      mandate: { by: 'owner', strength: 'explicit', triggerIds: [triggerId], at },
+      directory: mkdtempSync(join(tmpdir(), 'sa-approval-ws-')), sessionId,
+      latestReport: null, attention: null, ended: null, createdAt: at, updatedAt: at,
+    }).run()
+    const ticket = rt.engine.ticket(ticketId)
+    const credentialDecision = rt.reviewer.askCredential(ticket, sessionId, 'credential_fetch', 'GET https://api.linear.app/me', {
+      credentialUse: true, credentialId: 'crd_synth', credentialName: 'Linear', host: 'api.linear.app', action: 'GET https://api.linear.app/me', credentialAction: 'credential_fetch',
+    }, '使用凭据「Linear」访问 api.linear.app 需要你确认')
+    const credentialApprovalId = (credentialDecision as { approvalId: string }).approvalId
+    const exceptionDecision = rt.reviewer.askCredential(ticket, sessionId, 'browser_fill_credential', '在 api.linear.app 填入凭据', {
+      credentialException: true, credentialUse: true, purpose: '核对配额', host: 'api.linear.app', credentialAction: '宿主一次性代填登录', credentialId: 'crd_synth',
+    }, '需要宿主一次性代用凭据')
+    const exceptionApprovalId = (exceptionDecision as { approvalId: string }).approvalId
+    const plainDecision = rt.reviewer.askOwner(ticket, sessionId, 'mcp', '调用 MCP 工具', { server: 's', tool: 't', args: {} }, '调用外部工具需要确认')
+    const plainApprovalId = (plainDecision as { approvalId: string }).approvalId
+
+    expect(approvalNeedsClient({ tool: 'credential_fetch', input: { credentialUse: true } })).toBe(true)
+    expect(approvalNeedsClient({ tool: 'mcp', input: { credentialException: true, _details: { content: 'x' } } })).toBe(true)
+    expect(approvalNeedsClient({ tool: 'shell', input: { command: 'ls', _details: { content: 'ls', attachments: [] } } })).toBe(false)
+
+    const approver = rt.auth.issueDeviceSession({ name: 'approver', kind: 'phone' }, ['approvals'], {}, 'test')
+    const asApprover = (path: string, init: RequestInit) => app.request(`${base}${path}`, {
+      ...init,
+      headers: { host: '127.0.0.1:7420', authorization: `Bearer ${approver.accessToken}`, 'content-type': 'application/json' },
+    })
+    const deniedCredential = await asApprover(`/v1/approvals/${credentialApprovalId}`, postJson('POST', { approve: true, scope: 'once' }))
+    expect(deniedCredential.status).toBe(403)
+    const deniedException = await asApprover(`/v1/approvals/${exceptionApprovalId}`, postJson('POST', { approve: true, scope: 'once' }))
+    expect(deniedException.status).toBe(403)
+    // Generic non-credential approval still works for a device with only the approvals scope.
+    const allowedPlain = await asApprover(`/v1/approvals/${plainApprovalId}`, postJson('POST', { approve: true, scope: 'once' }))
+    const allowedPlainText = await allowedPlain.text()
+    expect(allowedPlain.status, allowedPlainText).toBe(200)
+
+    // Admin can approve the exception once; requesting always never creates a standing grant.
+    const approvedException = await call(`/v1/approvals/${exceptionApprovalId}`, postJson('POST', { approve: true, scope: 'always' }))
+    expect(approvedException.status).toBe(200)
+    expect(rt.store.db.select().from(schema.standingGrants).all()).toEqual([])
+    expect(rt.store.db.select().from(schema.grants).all()).toEqual([])
+    const approvedCredential = await call(`/v1/approvals/${credentialApprovalId}`, postJson('POST', { approve: true, scope: 'once' }))
+    expect(approvedCredential.status).toBe(200)
+
+    const approvalsView = await (await call('/v1/approvals')).json() as any
+    expect(approvalsView.approvals).toBeDefined()
+  })
+})
+
+
+describe('R1 AC-08 historical session_events replay in real Router & Worker prompts', () => {
+  it('projects wrapped owner_message/message history while preserving outer tags and usernames', async () => {
+    const at = Date.now() - 5_000
+    const cnvId = newId('cnv')
+    const threadId = `webchat:${cnvId}`
+    rt.store.db.insert(schema.conversations).values({ id: cnvId, title: '历史重放', createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.threads).values({ id: threadId, source: 'webchat', ref: cnvId, meta: {}, createdAt: at }).run()
+
+    const routerWrapped = [
+      '<owner_message trigger_id="trg_hist" source="webchat">',
+      '提交（用户名: alice · API Key: sk-synth-router-9999）',
+      '<surface_action surface_id="srf_hist" action_id="save" label="保存">{"@username":"alice","@apiKey":"sk-synth-router-9999"}</surface_action>',
+      '</owner_message>',
+    ].join('\n')
+    rt.store.db.insert(schema.sessionEvents).values({
+      sessionId: ROUTER_SESSION, kind: 'message', payload: { role: 'user', content: routerWrapped }, at,
+    }).run()
+
+    const workerWrapped = [
+      '<message trigger_id="trg_w" source="webchat">',
+      '提交（用户名: bob · API Key: sk-synth-worker-8888）',
+      '<surface_action surface_id="srf_w" action_id="save" label="保存">{"@username":"bob","@apiKey":"sk-synth-worker-8888"}</surface_action>',
+      '</message>',
+    ].join('\n')
+
+    const captured: { kind: string; text: string }[] = []
+    const script = (opts: any) => {
+      const sys = systemText(opts)
+      const text = JSON.stringify(opts.prompt)
+      if (sys.includes("You are the owner's personal assistant")) {
+        captured.push({ kind: 'router', text })
+        const last = opts.prompt.at(-1)
+        if (last?.role === 'tool') return { text: 'done' }
+        return { calls: [{ name: 'reply', input: { conversation_id: cnvId, text: '你好。' } }] }
+      }
+      if (sys.includes('You are a helper of the owner')) {
+        captured.push({ kind: 'worker', text })
+        const last = opts.prompt.at(-1)
+        if (last?.role === 'tool') return { text: 'done' }
+        return { calls: [{ name: 'report', input: { status: 'ready', summary: '完成' } }] }
+      }
+      return { text: 'ok' }
+    }
+    const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
+    const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+    const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+    hub.saveRole('router', { chain: [{ providerId: provider.id, model: 'm' }] })
+    hub.saveRole('worker', { chain: [{ providerId: provider.id, model: 'm' }] })
+    rt.hub = hub
+    ;(rt.agents as any).hub = hub
+    ;(rt.engine as any).runtime = rt.agents
+
+    rt.engine.receiveMessage(cnvId, '你好')
+    for (let i = 0; i < 10; i++) { await new Promise(r => setTimeout(r, 30)); await rt.agents.idle() }
+
+    const triggerId = newId('trg')
+    rt.store.db.insert(schema.triggers).values({
+      id: triggerId, threadId, source: 'webchat', actor: 'owner', human: true, text: '做个测试任务', meta: {}, disposition: {}, at,
+    }).run()
+    const ticket = rt.engine.startTask({ conversationId: cnvId, triggerIds: [triggerId], title: '测试任务' })
+    rt.store.db.insert(schema.sessionEvents).values({
+      sessionId: ticket.sessionId, kind: 'message', payload: { role: 'user', content: workerWrapped }, at,
+    }).run()
+    for (let i = 0; i < 15; i++) { await new Promise(r => setTimeout(r, 30)); await rt.agents.idle() }
+
+    const routerPrompt = captured.filter(c => c.kind === 'router').map(c => c.text).join('\n')
+    const workerPrompt = captured.filter(c => c.kind === 'worker').map(c => c.text).join('\n')
+    expect(routerPrompt).toContain('<owner_message trigger_id=\\"trg_hist\\"')
+    expect(routerPrompt).toContain('alice')
+    expect(routerPrompt).toContain('[REDACTED]')
+    expect(routerPrompt).not.toContain('sk-synth-router-9999')
+    expect(workerPrompt).toContain('<message trigger_id=\\"trg_w\\"')
+    expect(workerPrompt).toContain('bob')
+    expect(workerPrompt).toContain('[REDACTED]')
+    expect(workerPrompt).not.toContain('sk-synth-worker-8888')
+  })
+})
+
+
+describe('R1 AC-08 proactive screening, reviewer prompt and voice latestUserText redaction', () => {
+  it('keeps legacy surface secrets out of the filter, reviewer and voice prompts', async () => {
+    const at = Date.now() - 3_000
+    const prompts: { kind: string; text: string }[] = []
+    const wrapped = [
+      '<owner_message trigger_id="trg_sec" source="github">',
+      '提交（用户名: alice · API Key: sk-synth-outer-5555）',
+      '<surface_action surface_id="srf_outer" action_id="save" label="保存">{"@username":"alice","@apiKey":"sk-synth-outer-5555"}</surface_action>',
+      '</owner_message>',
+    ].join('\n')
+
+    const script = (opts: any) => {
+      const sys = systemText(opts)
+      const text = JSON.stringify(opts.prompt)
+      if (sys.includes('You screen events')) {
+        prompts.push({ kind: 'filter', text })
+        return { text: JSON.stringify({ act: false, reason: '无关' }) }
+      }
+      if (sys.includes('You review one action')) {
+        prompts.push({ kind: 'reviewer', text })
+        return { text: JSON.stringify({ decision: 'allow', reason: 'ok' }) }
+      }
+      if (sys.includes('声带') || sys.includes('气泡')) {
+        prompts.push({ kind: 'voice', text })
+        return { text: '好的' }
+      }
+      return { text: 'ok' }
+    }
+    const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
+    const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+    const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+    for (const role of ['router', 'worker', 'reviewer', 'voice', 'filter'] as const) hub.saveRole(role, { chain: [{ providerId: provider.id, model: 'm' }] })
+    rt.hub = hub
+    ;(rt.agents as any).hub = hub
+    ;(rt.engine as any).runtime = rt.agents
+
+    // Proactive screening
+    saveProactiveSettings(rt.store, { mode: 'observe', sources: ['github'] })
+    const threadId = 'github:me/repo#77'
+    const trgId = newId('trg')
+    rt.store.db.insert(schema.threads).values({ id: threadId, source: 'github', ref: '77', meta: { title: 'repo' }, createdAt: at }).run()
+    rt.store.db.insert(schema.triggers).values({
+      id: trgId, threadId, source: 'github', actor: 'alice', human: true, text: wrapped, meta: {}, disposition: {}, at,
+    }).run()
+    const screener = new Screener(rt.store, hub, rt.engine)
+    await screener.screen(trgId)
+
+    // Reviewer prompt: origin trigger carries the wrapped secret.
+    const ticketThread = `webchat:${newId('cnv')}`
+    const ticketTrigger = newId('trg')
+    const ticketId = newId('tkt')
+    const sessionId = newId('ses')
+    rt.store.db.insert(schema.sessions).values({ id: sessionId, role: 'worker', modelRole: 'worker', ticketId, state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.threads).values({ id: ticketThread, source: 'webchat', ref: ticketThread.slice('webchat:'.length), meta: {}, createdAt: at }).run()
+    rt.store.db.insert(schema.triggers).values({
+      id: ticketTrigger, threadId: ticketThread, source: 'webchat', actor: 'owner', human: true, text: wrapped, meta: {}, disposition: {}, at,
+    }).run()
+    rt.store.db.insert(schema.tickets).values({
+      id: ticketId, name: 'review', title: '审核任务', note: null, threadId: ticketThread, origin: { triggerIds: [ticketTrigger] },
+      mandate: { by: 'owner', strength: 'explicit', triggerIds: [ticketTrigger], at },
+      directory: mkdtempSync(join(tmpdir(), 'sa-r1-review-')), sessionId, latestReport: null, attention: null, ended: null, createdAt: at, updatedAt: at,
+    }).run()
+    const ticket = rt.engine.ticket(ticketId)
+    const reviewer = new Reviewer(rt.store, hub, rt.engine, rt.agents, rt.bus)
+    await reviewer.gateTool(ticket, sessionId, 'mcp', '调用外部工具', { server: 's', tool: 't', args: {} })
+
+    // Voice latestUserText: reply_to trigger carries the wrapped secret.
+    const cnvId = newId('cnv')
+    rt.store.db.insert(schema.conversations).values({ id: cnvId, title: '语音', createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.threads).values({ id: `webchat:${cnvId}`, source: 'webchat', ref: cnvId, meta: {}, createdAt: at }).run()
+    const voiceTrigger = newId('trg')
+    rt.store.db.insert(schema.triggers).values({
+      id: voiceTrigger, threadId: `webchat:${cnvId}`, source: 'webchat', actor: 'owner', human: true, text: wrapped, meta: {}, disposition: {}, at,
+    }).run()
+    const voice = new VoiceRenderer(rt.store, () => hub)
+    await voice.render({ conversationId: cnvId, draftText: '好的，我来处理', replyTo: voiceTrigger, isChatSource: true })
+
+    for (const kind of ['filter', 'reviewer', 'voice']) {
+      const text = prompts.filter(p => p.kind === kind).map(p => p.text).join('\n')
+      expect(text, kind).not.toContain('sk-synth-outer-5555')
+      expect(text, kind).toContain('alice')
+      expect(text, kind).toContain('owner_message')
+    }
+  })
+})
+
+describe('R1 follow-up B1: transcript and voice latestUserText lookup report/latest_report surfaces', () => {
+  it('redacts generic @value in transcript and voice prompt when surface lives only in reports/latest_report', async () => {
+    const at = Date.now() - 3_000
+    const ctxSurface = {
+      version: '1.0', surfaceId: 'srf_ctx_report_only', catalogId: 'https://nuonuo.ai/catalogs/core/v1/catalog.json', root: 'root', interactive: true,
+      components: [
+        { id: 'root', component: 'Card', title: '填写 API Key', children: ['username', 'value', 'actions'] },
+        { id: 'username', component: 'TextField', bind: '@username', label: '用户名' },
+        { id: 'value', component: 'TextField', bind: '@value', placeholder: '请输入' },
+        { id: 'actions', component: 'ActionBar', actions: [{ id: 'save', label: '保存', style: 'primary' }] },
+      ],
+      dataModel: {},
+    }
+    const wrapped = [
+      '<owner_message trigger_id="trg_b1" source="webchat">',
+      '提交（用户名: alice · API Key: sk-synth-b1-7777）',
+      '<surface_action surface_id="srf_ctx_report_only" action_id="save" label="保存">{"@username":"alice","@value":"sk-synth-b1-7777"}</surface_action>',
+      '</owner_message>',
+    ].join('\n')
+    const cnvId = newId('cnv')
+    const threadId = `webchat:${cnvId}`
+    const sessionId = newId('ses')
+    const ticketId = newId('tkt_b1')
+    const triggerId = newId('trg_b1')
+    rt.store.db.insert(schema.conversations).values({ id: cnvId, title: 'B1', createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.threads).values({ id: threadId, source: 'webchat', ref: cnvId, meta: {}, createdAt: at }).run()
+    rt.store.db.insert(schema.sessions).values({ id: sessionId, role: 'worker', modelRole: 'worker', ticketId, state: 'idle', meta: {}, createdAt: at, updatedAt: at }).run()
+    rt.store.db.insert(schema.triggers).values({
+      id: triggerId, threadId, source: 'webchat', actor: 'owner', human: true, text: wrapped, meta: {}, disposition: {}, at,
+    }).run()
+    rt.store.db.insert(schema.tickets).values({
+      id: ticketId, name: 'b1', title: 'B1 任务', note: null, threadId, origin: { triggerIds: [triggerId] },
+      mandate: { by: 'owner', strength: 'explicit', triggerIds: [triggerId], at },
+      directory: mkdtempSync(join(tmpdir(), 'sa-b1-ws-')), sessionId,
+      latestReport: { status: 'waiting', summary: '等待', humanAction: { question: '填写', surface: ctxSurface } },
+      attention: null, ended: null, createdAt: at, updatedAt: at,
+    }).run()
+    rt.store.db.insert(schema.reports).values({
+      ticketId, assignmentId: null, status: 'waiting', summary: '等待',
+      humanAction: { question: '填写', surface: ctxSurface }, at,
+    }).run()
+    rt.store.db.insert(schema.sessionEvents).values({
+      sessionId, kind: 'message', payload: { role: 'user', content: wrapped }, at,
+    }).run()
+
+    expect(rt.engine.surfaceForRead('srf_ctx_report_only')?.surfaceId).toBe('srf_ctx_report_only')
+
+    const items = transcript(rt.agents, sessionId, { lookupSurface: id => rt.engine.surfaceForRead(id) })
+    const transcriptText = JSON.stringify(items)
+    expect(transcriptText).not.toContain('sk-synth-b1-7777')
+    expect(transcriptText).toContain('alice')
+    expect(transcriptText).toContain('[REDACTED]')
+
+    const ticketRes = await call(`/v1/tickets/${ticketId}`)
+    expect(ticketRes.status).toBe(200)
+    const ticketText = await ticketRes.text()
+    expect(ticketText).not.toContain('sk-synth-b1-7777')
+    expect(ticketText).toContain('alice')
+
+    const prompts: string[] = []
+    const model = new MockLanguageModelV4({
+      doStream: async o => streamOf({ text: '好的' }),
+      doGenerate: async o => { prompts.push(JSON.stringify(o.prompt)); return generateOf({ text: '好的' }) },
+    })
+    const hub = new ModelHub(rt.store, rt.secrets, { language: () => model, embedding: () => { throw new Error('unused') } })
+    const provider = hub.createProvider({ kind: 'openai', name: 'mock', apiKey: 'k' })
+    for (const role of ['router', 'voice'] as const) hub.saveRole(role, { chain: [{ providerId: provider.id, model: 'm' }] })
+    const voice = new VoiceRenderer(rt.store, () => hub, id => rt.engine.surfaceForRead(id))
+    await voice.render({ conversationId: cnvId, draftText: '好的，我来处理一下', replyTo: triggerId, isChatSource: true })
+    const voicePrompt = prompts.join('\n')
+    expect(prompts.length).toBeGreaterThan(0)
+    expect(voicePrompt).not.toContain('sk-synth-b1-7777')
+    expect(voicePrompt).toContain('alice')
+    expect(voicePrompt).toContain('[REDACTED]')
   })
 })

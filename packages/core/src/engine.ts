@@ -12,7 +12,7 @@ import { fastPath, proactiveSettings, saveProactiveSettings, type FilterVerdict,
 import { cancelFollowupsForTicket, hasActiveFollowup } from './followup'
 import { DEFAULT_SANDBOX, type SandboxSettings } from './sandbox'
 import { normalizeHumanAction, sourceOfThread, webchatThread, type Attachment, type Attention, type Ended, type HumanAction, type IncomingTrigger, type Mandate, type Report, type ReportStatus, type SourcePort, type Ticket, type TicketStage } from './model'
-import { surfaceChoiceValues, summarizeSurfaceResolution, SurfaceValidationError, validateSurface, type NuonuoSurface } from './surface'
+import { detectSensitiveSurface, sanitizeTriggerForRead, surfaceChoiceValues, summarizeSurfaceResolution, SurfaceValidationError, SURFACE_SECRET_FORBIDDEN_MESSAGE, SURFACE_SUBMIT_SECRET_FORBIDDEN_MESSAGE, validateSurface, type NuonuoSurface } from './surface'
 
 export const ROUTER_SESSION = 'ses_router'
 
@@ -237,6 +237,9 @@ export class Engine {
     if (ticket.ended) throw new DomainError('conflict', '任务已结束')
     if (!ticket.attention) throw new DomainError('conflict', '这个任务没有等你回答的问题')
     if (ticket.attention.kind === 'handoff') throw new DomainError('conflict', '浏览器接管需要在客户端接管页处理')
+    if (ticket.attention.surface && detectSensitiveSurface(ticket.attention.surface).hasSensitiveInput) {
+      throw new DomainError('invalid', SURFACE_SUBMIT_SECRET_FORBIDDEN_MESSAGE)
+    }
     const option = input.option?.trim()
     const text = input.text?.trim()
     if (option) {
@@ -712,13 +715,21 @@ export class Engine {
     if (!extraObj.surface && input.ticketId) {
       try {
         const pendingSurface = this.ticket(input.ticketId).attention?.surface
-        if (pendingSurface && pendingSurface.status !== 'submitted') {
+        if (pendingSurface && pendingSurface.status !== 'submitted' && !detectSensitiveSurface(pendingSurface).hasSensitiveInput) {
           extraObj.surface = pendingSurface
         }
       } catch { /* ticket missing */ }
     }
     if (extraObj.surface) {
-      extraObj.surface = validateSurface(extraObj.surface)
+      // A legacy sensitive/invalid surface must never break the text reply or be persisted.
+      if (detectSensitiveSurface(extraObj.surface as NuonuoSurface).hasSensitiveInput) {
+        delete extraObj.surface
+      } else {
+        try { extraObj.surface = validateSurface(extraObj.surface) } catch (error) {
+          if (error instanceof SurfaceValidationError) delete extraObj.surface
+          else throw error
+        }
+      }
     }
     const surfaceForExternal = extraObj.surface as NuonuoSurface | undefined
     const rootCard = surfaceForExternal?.components.find(c => c.id === surfaceForExternal.root && c.component === 'Card')
@@ -789,6 +800,10 @@ export class Engine {
       ?? matchingTickets[0]?.attention?.surface
     if (!baseSurface) throw new DomainError('missing', `找不到卡片 ${surfaceId}`)
     if (baseSurface.status === 'submitted') throw new DomainError('conflict', '这张卡片已经提交过了')
+    // Hard gate before any write: ordinary surfaces never accept secrets (never echoes submitted values).
+    if (detectSensitiveSurface(baseSurface, input.values).hasSensitiveInput) {
+      throw new DomainError('invalid', SURFACE_SUBMIT_SECRET_FORBIDDEN_MESSAGE)
+    }
 
     let resolvedInfo: ReturnType<typeof summarizeSurfaceResolution>
     try {
@@ -1234,6 +1249,15 @@ export class Engine {
     if (ticket.ended && (input.status === 'ready' || input.status === 'dropped') && ticket.latestReport?.status === input.status && ticket.latestReport?.summary.trim() === input.summary.trim()) {
       return { rejectedFiles: [] }
     }
+    if (input.humanAction?.surface) {
+      if (detectSensitiveSurface(input.humanAction.surface).hasSensitiveInput) {
+        throw new DomainError('invalid', SURFACE_SECRET_FORBIDDEN_MESSAGE)
+      }
+      try { validateSurface(input.humanAction.surface) } catch (error) {
+        if (error instanceof SurfaceValidationError) throw new DomainError('invalid', error.message)
+        throw error
+      }
+    }
     const at = this.now()
     const activeFollowup = hasActiveFollowup(this.store, ticketId)
     // A follow-up task with an active agreement stays open and idle while waiting; a worker that reports ready after
@@ -1344,9 +1368,33 @@ export class Engine {
     return { type: 'assignment', ticketId: ticket?.id, reason: 'restart' }
   }
 
-  /** Recent events with what became of them, newest first (the activity log). */
+  /** Recent events with what became of them, newest first (the activity log), projected for read. */
   triggerLog(limit = 100) {
-    return this.store.db.select().from(schema.triggers).orderBy(desc(schema.triggers.at)).limit(limit).all()
+    const rows = this.store.db.select().from(schema.triggers).orderBy(desc(schema.triggers.at)).limit(limit).all()
+    return rows.map(row => sanitizeTriggerForRead(row, id => this.surfaceForRead(id)))
+  }
+
+  /** Lookup a stored Surface by id across message meta, ticket attention/latest report and reports human_action. */
+  surfaceForRead(surfaceId: string): NuonuoSurface | undefined {
+    try {
+      const message = this.store.db.select().from(schema.messages)
+        .where(sql`json_extract(${schema.messages.meta}, '$.surface.surfaceId') = ${surfaceId}`).get()
+      const fromMessage = (message?.meta as { surface?: NuonuoSurface } | undefined)?.surface
+      if (fromMessage) return fromMessage
+      const ticketAttention = this.store.db.select().from(schema.tickets)
+        .where(sql`json_extract(${schema.tickets.attention}, '$.surface.surfaceId') = ${surfaceId}`).get() as unknown as Ticket | undefined
+      if (ticketAttention?.attention?.surface) return ticketAttention.attention.surface
+      const ticketLatest = this.store.db.select().from(schema.tickets)
+        .where(sql`json_extract(${schema.tickets.latestReport}, '$.humanAction.surface.surfaceId') = ${surfaceId}`).get() as unknown as Ticket | undefined
+      if (ticketLatest?.latestReport?.humanAction?.surface) return ticketLatest.latestReport.humanAction.surface
+      const report = this.store.db.select().from(schema.reports)
+        .where(sql`json_extract(${schema.reports.humanAction}, '$.surface.surfaceId') = ${surfaceId}`).get()
+      const fromReport = (report?.humanAction as { surface?: NuonuoSurface } | null | undefined)?.surface
+      if (fromReport) return fromReport
+      return undefined
+    } catch {
+      return undefined
+    }
   }
 
   // ── Internals ──────────────────────────────────────────────────────────────

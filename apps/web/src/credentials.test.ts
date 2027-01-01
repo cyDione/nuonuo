@@ -22,7 +22,7 @@ import {
 import { tx } from './i18n'
 import { CredentialRequestCard, NeedsYou, approvalsToTickets, groupOwnerAsks, pendingCredentialRequests, renderApprovalCard } from './tasks'
 
-const mockConnection = vi.hoisted(() => ({ scopes: [] as string[] }))
+const mockConnection = vi.hoisted(() => ({ scopes: ['admin'] as string[] }))
 vi.mock('./connection', () => ({
   getConnection: () => ({ scopes: mockConnection.scopes }),
   useConnection: () => ({ scopes: mockConnection.scopes }),
@@ -130,12 +130,14 @@ describe('credential policy and routing helpers', () => {
   })
 
   it('gates submission by status, canSubmit and admin scopes, and detects 409 conflicts', () => {
-    expect(isCredentialRequestSubmittable({ status: 'pending', canSubmit: true })).toBe(true)
-    expect(isCredentialRequestSubmittable({ status: 'pending' })).toBe(true)
-    expect(isCredentialRequestSubmittable({ status: 'pending', canSubmit: false })).toBe(false)
-    expect(isCredentialRequestSubmittable({ status: 'submitted', canSubmit: true })).toBe(false)
+    expect(isCredentialRequestSubmittable({ status: 'pending', canSubmit: true }, ['admin'])).toBe(true)
+    expect(isCredentialRequestSubmittable({ status: 'pending' }, ['admin'])).toBe(true)
+    expect(isCredentialRequestSubmittable({ status: 'pending', canSubmit: true })).toBe(false)
+    expect(isCredentialRequestSubmittable({ status: 'pending' })).toBe(false)
+    expect(isCredentialRequestSubmittable({ status: 'pending', canSubmit: false }, ['admin'])).toBe(false)
+    expect(isCredentialRequestSubmittable({ status: 'submitted', canSubmit: true }, ['admin'])).toBe(false)
     expect(isCredentialRequestSubmittable({ status: 'pending' }, ['admin', 'chat'])).toBe(true)
-    expect(isCredentialRequestSubmittable({ status: 'pending' }, [])).toBe(true)
+    expect(isCredentialRequestSubmittable({ status: 'pending' }, [])).toBe(false)
     expect(isCredentialRequestSubmittable({ status: 'pending' }, ['chat', 'tasks:read'])).toBe(false)
     expect(isCredentialRequestSubmittable({ status: 'pending', canSubmit: true }, ['chat'])).toBe(false)
     expect(isConflictError(new ApiError(409, 'conflict', 'already handled'))).toBe(true)
@@ -188,7 +190,7 @@ describe('CredentialRequestCard rendering', () => {
       expect(html).not.toContain(tx('永久允许'))
       expect(html).not.toContain(tx('取消'))
     } finally {
-      mockConnection.scopes = []
+      mockConnection.scopes = ['admin']
     }
   })
 
@@ -210,10 +212,11 @@ describe('CredentialRequestCard rendering', () => {
 
   it('freezes into a read-only summary after submission', () => {
     const html = renderToStaticMarkup(wrap(createElement(CredentialRequestCard, {
-      request: request({ status: 'submitted', grantScope: 'always', resolvedSummary: 'Linear API · ••••9f2a · 永久允许' }),
+      request: request({ status: 'submitted', grantScope: 'always', accountPreset: 'alice@example.com', resolvedSummary: 'Linear API · ••••9f2a · 永久允许' }),
     })))
-    expect(html).toContain(tx('已保存'))
-    expect(html).toContain('Linear API · ••••9f2a · 永久允许')
+    expect(html.match(new RegExp(tx('已安全保存'), 'g'))?.length).toBe(1)
+    expect(html).not.toContain('Linear API · ••••9f2a · 永久允许')
+    expect(html).not.toContain('alice@example.com')
     expect(html).toContain(tx('授权范围：{0}', tx('永久允许')))
     expect(html).not.toContain('<input')
   })
@@ -297,5 +300,71 @@ describe('credential use approval cards and NeedsYou', () => {
     }])
     expect(tickets[0]!.approvals[0]!.credentialUse).toBe(true)
     expect(tickets[0]!.approvals[0]!.standing).toBe(true)
+  })
+})
+
+describe('AC-03 admin-only credential approvals in the client', () => {
+  it('shows a read-only prompt on non-admin devices and the buttons on admin devices', () => {
+    const ticket = baseTicket({ approvals: [{ ...credentialApproval(true), adminOnly: true }] })
+    mockConnection.scopes = ['approvals']
+    const nonAdmin = renderToStaticMarkup(wrap(createElement(NeedsYou, { t: ticket, onAnswer: () => {} })))
+    expect(nonAdmin).toContain(tx('请在管理员设备确认此凭据操作'))
+    expect(nonAdmin).not.toContain(tx('仅本次'))
+    expect(nonAdmin).not.toContain(tx('永久允许'))
+
+    mockConnection.scopes = ['admin']
+    const admin = renderToStaticMarkup(wrap(createElement(NeedsYou, { t: ticket, onAnswer: () => {} })))
+    expect(admin).not.toContain(tx('请在管理员设备确认此凭据操作'))
+    expect(admin).toContain(tx('仅本次'))
+    mockConnection.scopes = ['admin']
+  })
+})
+
+
+describe('R1 AC-01/03 admin inference, no duplicate saved label and cancelled/expired states', () => {
+  it('infers admin-only credential approvals from credentialUse/write/exception/input ids and tool names', () => {
+    mockConnection.scopes = ['approvals']
+    try {
+      for (const approval of [
+        { id: 'apv_c', command: 'GET', reason: 'use', risk: 'external', createdAt: 1, credentialUse: true },
+        { id: 'apv_w', command: 'POST', reason: 'write', risk: 'external', createdAt: 1, credentialWrite: true },
+        { id: 'apv_e', command: 'GET', reason: 'exception', risk: 'external', createdAt: 1, credentialException: true },
+        { id: 'apv_id', command: 'GET', reason: 'id', risk: 'external', createdAt: 1, input: { credentialId: 'crd_x' } },
+      ]) {
+        const ticket = baseTicket({ approvals: [approval as any] })
+        const html = renderToStaticMarkup(wrap(createElement(NeedsYou, { t: ticket, onAnswer: () => {} })))
+        expect(html, approval.id).toContain(tx('请在管理员设备确认此凭据操作'))
+        expect(html, approval.id).not.toContain(tx('仅本次'))
+      }
+      // Plain non-credential approval still renders buttons for an approvals-only device.
+      const plain = baseTicket({ approvals: [{ id: 'apv_plain', command: 'echo hi', reason: '普通审批', risk: 'external', createdAt: 1 }] })
+      const plainHtml = renderToStaticMarkup(wrap(createElement(NeedsYou, { t: plain, onAnswer: () => {} })))
+      expect(plainHtml).toContain(tx('本次允许'))
+    } finally {
+      mockConnection.scopes = ['admin']
+    }
+  })
+
+  it('maps credentialWrite/exception/credentialId/tool into adminOnly and credentialUse in approvalsToTickets', () => {
+    const tickets = approvalsToTickets([
+      { id: 'apv_1', ticketId: 'tkt_1', taskId: 'tkt_1', task: 't', tool: 'credential_fetch', action: 'GET', risk: 'external', reason: 'r', createdAt: 1 },
+      { id: 'apv_2', ticketId: 'tkt_1', taskId: 'tkt_1', task: 't', tool: 'mcp', action: 'x', risk: 'external', reason: 'r', createdAt: 2, input: { credentialWrite: true } },
+      { id: 'apv_3', ticketId: 'tkt_1', taskId: 'tkt_1', task: 't', tool: 'mcp', action: 'x', risk: 'external', reason: 'r', createdAt: 3, input: { credentialException: true } },
+      { id: 'apv_4', ticketId: 'tkt_1', taskId: 'tkt_1', task: 't', tool: 'mcp', action: 'x', risk: 'external', reason: 'r', createdAt: 4, input: { credential_id: 'crd_1' } },
+    ])
+    const approvals = tickets[0]!.approvals
+    expect(approvals.every(a => a.adminOnly === true && a.credentialUse === true)).toBe(true)
+    expect(approvals.map(a => a.id).sort()).toEqual(['apv_1', 'apv_2', 'apv_3', 'apv_4'])
+  })
+
+  it('does not claim saved for cancelled/expired credential requests', () => {
+    for (const status of ['cancelled', 'expired']) {
+      const html = renderToStaticMarkup(wrap(createElement(CredentialRequestCard, {
+        request: request({ status, resolvedSummary: 'Linear API · ••••9f2a · 仅本次' }),
+      })))
+      expect(html, status).not.toContain(tx('已安全保存'))
+      expect(html, status).toContain(status === 'cancelled' ? tx('已取消') : tx('已过期'))
+      expect(html, status).not.toContain('••••9f2a')
+    }
   })
 })

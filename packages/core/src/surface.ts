@@ -14,6 +14,207 @@ import type { ModelHub, RoleId } from '@nuonuo/models'
 import { z } from 'zod'
 import { generateStructured } from './structured'
 
+// ── Sensitive Secret Collection Guard (AC-06 / AC-07 / AC-08) ────────────────
+
+const SECRET_EN_WORDS = new Set([
+  'password', 'passwd', 'pwd', 'passphrase', 'passcode', 'secret', 'secrets', 'token', 'tokens',
+  'bearer', 'mnemonic', 'otp', 'apikey', 'pin',
+])
+const SECRET_EN_PAIRS = new Set([
+  'api key', 'private key', 'ssh key', 'signing key', 'secret key', 'access token', 'refresh token',
+  'auth token', 'id token', 'client secret', 'app secret', 'seed phrase', 'pin code', 'verification code',
+  'access key', 'app key', 'auth key', 'master key',
+])
+const SECRET_EN_FLAT = new Set([
+  'apikey', 'accesstoken', 'refreshtoken', 'authtoken', 'idtoken', 'privatekey', 'sshkey', 'signingkey',
+  'clientsecret', 'appsecret', 'secretkey', 'accesskey', 'appkey', 'masterkey', 'password', 'passwd',
+  'passphrase', 'passcode', 'verificationcode', 'seedphrase', 'pincode', 'mnemonic', 'otp', 'pin',
+])
+const SECRET_ZH_RE = /密码|口令|密钥|秘钥|私钥|令牌|助记词|授权码|验证码|动态码/
+const NON_SECRET_FLAT = new Set([
+  'username', 'account', 'loginname', 'email', 'nickname', 'remark', 'note', 'title', 'city',
+  'keyword', 'keywords', 'tokenlimit', 'maxtokens', 'maxtoken', 'name', 'address', 'description',
+  'reason', 'service', 'domain', 'host', 'hosts', 'url', 'endpoint', 'purpose', 'selected', 'pick',
+  'choice', 'option', 'options', 'date', 'startdate', 'enddate', 'enabled', 'quantity', 'count',
+])
+const NON_SECRET_ZH_RE = /用户名|账号|邮箱|昵称|备注|说明|标题|城市|关键词|名称|名字|地址|描述|原因|用途|服务|域名/
+
+/** ASCII word tokens only (Chinese characters act as separators, so "请输入API Key" yields api/key). */
+function fieldTokens(raw: string): string[] {
+  return raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/g)
+    .filter(Boolean)
+}
+
+/** Whether a label / placeholder / bind / id / text requests a secret value (password, API key, token, secret key…). */
+export function containsSecretSignal(raw: string): boolean {
+  const text = String(raw ?? '').trim()
+  if (!text) return false
+  if (SECRET_ZH_RE.test(text)) return true
+  const tokens = fieldTokens(text)
+  if (!tokens.length) return false
+  const flat = tokens.join('')
+  if (NON_SECRET_FLAT.has(flat)) return false
+  if (SECRET_EN_FLAT.has(flat)) return true
+  if (tokens.length === 1 && (tokens[0] === 'token' || tokens[0] === 'tokens')
+    && /数量|上限|限制|用量|配额|预算|长度|最大|最多|模型|limit|count|usage|max|budget/i.test(text)) return false
+  const tokenUsage = (i: number) => {
+    const word = tokens[i]
+    if (word !== 'token' && word !== 'tokens') return false
+    const next = tokens[i + 1]
+    const prev = tokens[i - 1]
+    return (Boolean(next) && ['limit', 'count', 'length', 'budget', 'price', 'cost', 'usage'].includes(next!))
+      || (Boolean(prev) && ['max', 'min', 'total'].includes(prev!))
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    if (SECRET_EN_WORDS.has(tokens[i]!) && !tokenUsage(i)) return true
+  }
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (SECRET_EN_PAIRS.has(`${tokens[i]} ${tokens[i + 1]}`)) return true
+  }
+  return false
+}
+
+function containsNonSecretSignal(raw: string): boolean {
+  const text = String(raw ?? '').trim()
+  if (!text) return false
+  if (NON_SECRET_ZH_RE.test(text)) return true
+  const tokens = fieldTokens(text)
+  const flat = tokens.join('')
+  if (!flat) return false
+  if (NON_SECRET_FLAT.has(flat)) return true
+  return tokens.some(t => ['username', 'account', 'email', 'nickname', 'remark', 'keyword', 'keywords', 'city', 'title', 'note', 'name', 'address', 'description', 'reason', 'service', 'domain', 'host', 'hosts', 'url', 'endpoint', 'purpose', 'selected', 'pick', 'choice', 'option', 'options', 'date', 'enabled'].includes(t))
+}
+
+/** Whether a values/bind key is clearly non-secret metadata (username, account, remark, choice…) rather than a secret. */
+export function isNonSecretFieldName(raw: string): boolean {
+  const key = String(raw ?? '').replace(/^@/, '')
+  if (!key || containsSecretSignal(key)) return false
+  return containsNonSecretSignal(key)
+}
+
+export interface SurfaceFieldSpec {
+  bind?: string
+  id?: string
+  label?: string
+  placeholder?: string
+}
+
+/** Whether a single field's trusted spec (bind / id / label / placeholder) collects a secret. */
+export function isSensitiveFieldSpec(spec: SurfaceFieldSpec): boolean {
+  const candidates: string[] = []
+  if (spec.bind) {
+    const segs = normalizeBindPath(spec.bind)
+    if (segs.length) candidates.push(...segs)
+    candidates.push(spec.bind.replace(/^@/, ''))
+  }
+  if (spec.id) candidates.push(spec.id)
+  if (spec.label) candidates.push(spec.label)
+  if (spec.placeholder) candidates.push(spec.placeholder)
+  return candidates.some(c => containsSecretSignal(c))
+}
+
+function isExplicitNonSecretField(spec: SurfaceFieldSpec): boolean {
+  if (isSensitiveFieldSpec(spec)) return false
+  return [spec.bind, spec.id, spec.label, spec.placeholder].some(v => Boolean(v) && containsNonSecretSignal(String(v)))
+}
+
+export interface SensitiveSurfaceDetection {
+  hasSensitiveInput: boolean
+  /** Original `bind` strings (e.g. `@apiKey`) of sensitive inputs. */
+  sensitiveBinds: string[]
+  sensitiveComponents: string[]
+}
+
+interface SurfaceDetectionInput {
+  components: NuonuoSurface['components']
+  root?: string
+  dataModel?: Record<string, unknown>
+  resolution?: { summary?: string; label?: string; values?: Record<string, unknown> }
+}
+
+/**
+ * Detects whether a Surface collects secrets in an ordinary TextField (by trusted bind/id/label/placeholder, by the
+ * card's own secret-collection context, by a secret summary, or by stored/submitted values keys). Non-secret metadata
+ * fields such as username, account, email, remarks or `max_tokens` are explicitly exempt.
+ */
+export function detectSensitiveSurface(
+  surface: SurfaceDetectionInput,
+  submittedValues?: Record<string, unknown>,
+): SensitiveSurfaceDetection {
+  const sensitiveBinds: string[] = []
+  const sensitiveComponents: string[] = []
+  const components = Array.isArray(surface?.components)
+    ? surface.components.filter((comp): comp is NuonuoSurface['components'][number] => Boolean(comp) && typeof comp === 'object')
+    : []
+  const cardTexts: string[] = []
+  for (const comp of components) {
+    if (comp.component === 'Card') {
+      cardTexts.push(comp.title)
+      if (comp.subtitle) cardTexts.push(comp.subtitle)
+      if (comp.badge) cardTexts.push(comp.badge)
+    } else if (comp.component === 'Text') {
+      cardTexts.push(comp.text)
+    } else if (comp.component === 'KeyValue') {
+      cardTexts.push(comp.label, comp.value)
+    }
+  }
+  const summarySensitive = containsSecretSignal(surface?.resolution?.summary ?? '') || containsSecretSignal(surface?.resolution?.label ?? '')
+  const contextSensitive = summarySensitive || cardTexts.some(t => containsSecretSignal(t))
+  for (const comp of components) {
+    if (comp.component !== 'TextField') continue
+    const spec: SurfaceFieldSpec = { bind: comp.bind, id: comp.id, ...(comp.label ? { label: comp.label } : {}), ...(comp.placeholder ? { placeholder: comp.placeholder } : {}) }
+    const explicit = isSensitiveFieldSpec(spec)
+    const contextual = contextSensitive && !isExplicitNonSecretField(spec)
+    if (explicit || contextual) {
+      if (!sensitiveBinds.includes(comp.bind)) sensitiveBinds.push(comp.bind)
+      if (!sensitiveComponents.includes(comp.id)) sensitiveComponents.push(comp.id)
+    }
+  }
+  const addBind = (bind: string) => { if (!sensitiveBinds.includes(bind)) sensitiveBinds.push(bind) }
+  const scanKeys = (value: unknown, depth: number): void => {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || depth > 4) return
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (containsSecretSignal(key) || (summarySensitive && !isNonSecretFieldName(key))) {
+        addBind(key.startsWith('@') ? key : `@${key}`)
+      }
+      if (child && typeof child === 'object') scanKeys(child, depth + 1)
+    }
+  }
+  scanKeys(surface?.dataModel, 0)
+  scanKeys(surface?.resolution?.values, 0)
+  scanKeys(submittedValues, 0)
+  return { hasSensitiveInput: sensitiveBinds.length > 0 || summarySensitive, sensitiveBinds, sensitiveComponents }
+}
+
+/** Whether a SurfaceBrief asks the model to build a card that collects a password / API key / token / secret. */
+export function isSensitiveSurfaceBrief(brief: Pick<SurfaceBrief, 'goal' | 'data' | 'interactive'>): boolean {
+  if (brief.interactive === false) return false
+  const goal = String(brief.goal ?? '')
+  // Verb is not required: any secret-collection signal in an interactive brief is rejected.
+  if (containsSecretSignal(goal)) return true
+  const data = brief.data
+  if (data !== undefined && data !== null) {
+    const walk = (value: unknown, depth: number): boolean => {
+      if (typeof value === 'string') return containsSecretSignal(value)
+      if (!value || typeof value !== 'object' || depth > 6) return false
+      if (Array.isArray(value)) return value.some(item => walk(item, depth + 1))
+      for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+        if (containsSecretSignal(key)) return true
+        if (walk(child, depth + 1)) return true
+      }
+      return false
+    }
+    if (walk(data, 0)) return true
+  }
+  return false
+}
+
+export const SURFACE_SECRET_FORBIDDEN_MESSAGE = '普通交互卡片禁止收集密码、API Key 或令牌；请使用专用安全凭据卡 request_credential 或引导前往设置页配置'
+export const SURFACE_SUBMIT_SECRET_FORBIDDEN_MESSAGE = '普通表单禁止提交密码、API Key 或令牌，请使用管理员专用凭据卡或在「设置 → 凭据」中配置'
+
 export const SURFACE_PROTOCOL_VERSION = '1.0' as const
 export const NUONUO_CATALOG_ID = 'https://nuonuo.ai/catalogs/core/v1/catalog.json' as const
 export const MAX_SURFACE_COMPONENTS = 24
@@ -465,7 +666,7 @@ function sanitizeDataObject(input: Record<string, unknown>): Record<string, unkn
  * Validates raw JSON into a canonical `NuonuoSurface`. Throws `SurfaceValidationError` if any schema or structural
  * guardrail fails (missing root Card, nested Card, cycle, depth > 3, dangling child id, invalid Slider bounds, etc.).
  */
-export function validateSurface(raw: unknown, opts: { fallbackId?: string } = {}): NuonuoSurface {
+export function validateSurface(raw: unknown, opts: { fallbackId?: string; allowLegacySensitiveRead?: boolean } = {}): NuonuoSurface {
   const parsed = NuonuoSurfaceSchema.safeParse(raw)
   if (!parsed.success) {
     throw new SurfaceValidationError(parsed.error.issues.map(i => `${i.path.join('.') || 'surface'}: ${i.message}`).join('; '))
@@ -545,7 +746,7 @@ export function validateSurface(raw: unknown, opts: { fallbackId?: string } = {}
   const surfaceId = data.surfaceId ?? opts.fallbackId ?? newId('srf')
   const status = data.status ?? (interactive ? 'pending' : undefined)
 
-  return {
+  const surface: NuonuoSurface = {
     version: SURFACE_PROTOCOL_VERSION,
     surfaceId,
     catalogId: data.catalogId || NUONUO_CATALOG_ID,
@@ -558,6 +759,10 @@ export function validateSurface(raw: unknown, opts: { fallbackId?: string } = {}
     ...(recommended ? { recommended } : {}),
     ...(recommendedReason ? { reason: recommendedReason } : {}),
   }
+  if (!opts.allowLegacySensitiveRead && detectSensitiveSurface(surface).hasSensitiveInput) {
+    throw new SurfaceValidationError(SURFACE_SECRET_FORBIDDEN_MESSAGE)
+  }
+  return surface
 }
 
 /** Helper for first-party & plugin code to construct a validated `NuonuoSurface`. */
@@ -696,6 +901,7 @@ export function summarizeSurfaceResolution(
   let merged = sanitizeDataObject(surface.dataModel)
   const sanitizedValues: Record<string, unknown> = {}
   const pieces: string[] = []
+  const textBinds: string[] = []
 
   for (const comp of surface.components) {
     if (
@@ -745,19 +951,410 @@ export function summarizeSurfaceResolution(
       const str = typeof rawVal === 'string' ? rawVal.trim().slice(0, 500) : ''
       merged = setSurfaceValue(merged, comp.bind, str)
       sanitizedValues[comp.bind] = str
-      if (str) pieces.push(comp.label ? `${comp.label}: ${str}` : str)
+      textBinds.push(comp.bind)
+      // Ordinary free-text input is never echoed into the summary or dynamic action label.
     }
   }
 
-  const evaluatedLabel = evaluateSurfaceText(action.label, merged).trim() || action.label
+  let labelModel = merged
+  for (const bind of textBinds) labelModel = setSurfaceValue(labelModel, bind, '')
+  const evaluatedLabel = evaluateSurfaceText(action.label, labelModel).trim() || action.label
   const detail = pieces.filter(Boolean).join(' · ')
-  const summary = detail ? `${evaluatedLabel}（${detail}）` : evaluatedLabel
+  const summary = detail ? `${evaluatedLabel}（${detail}）` : textBinds.length ? '已提交' : evaluatedLabel
   return {
     label: evaluatedLabel.slice(0, 120),
     summary: summary.slice(0, 240),
     sanitizedValues,
     mergedDataModel: merged,
   }
+}
+
+// ── Read-Time Projection & Redaction (AC-07 / AC-08) ─────────────────────────
+
+export type SurfaceReadMode = 'ui' | 'export' | 'model'
+export const HIDDEN_SENSITIVE_SUMMARY = '已隐藏历史敏感输入（未存入凭据库）'
+
+const SUMMARY_SECRET_LABEL = String.raw`(?<![A-Za-z_])(?:API\s*Key|Secret\s*Key|Access\s*Token|Refresh\s*Token|Password|Passphrase|Passcode|Token|Secret|密钥|秘钥|密码|口令|私钥|令牌|验证码|动态码)(?![A-Za-z_])`
+
+/** Redacts `SecretLabel: value` pairs inside a summary line while keeping usernames and unrelated text. */
+export function redactSecretSummary(text: string): string {
+  if (!text || !containsSecretSignal(text)) return text
+  const re = new RegExp(String.raw`(${SUMMARY_SECRET_LABEL})(\s*[:：=]\s*)(["']?)([^\s·，,；;）)"']+)(\3)`, 'gi')
+  return text.replace(re, (_m, label: string, sep: string, quote: string) => `${label}${sep}${quote}[REDACTED]${quote}`)
+}
+
+function redactSensitiveSummary(summary: string, sensitive: boolean): string {
+  if (!summary) return summary
+  const redacted = redactSecretSummary(summary)
+  if (redacted !== summary) return redacted
+  if (!sensitive) return summary
+  if (/[（(].+[）)]/.test(summary)) return '提交（敏感字段已隐藏）'
+  return summary
+}
+
+function looksLikeSummaryLine(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed || /^<[a-z_]+[\s>]/i.test(trimmed)) return false
+  return /[（(].+[）)]/.test(trimmed) && /[:：]/.test(trimmed)
+}
+
+function redactSummaryLines(segment: string, sensitive: boolean, forceSignal: boolean): string {
+  if (!segment) return segment
+  return segment.split('\n').map(line => {
+    const trimmed = line.trim()
+    if (!trimmed) return line
+    if (/^<[a-z_]+[\s>]/i.test(trimmed) && trimmed.endsWith('>')) return line
+    const lineSensitive = containsSecretSignal(line) || (forceSignal && looksLikeSummaryLine(line))
+    if (!lineSensitive) return line
+    const indent = line.slice(0, line.indexOf(trimmed))
+    const redacted = redactSecretSummary(line)
+    if (redacted !== line) return indent + redacted.trim()
+    if (sensitive || forceSignal) {
+      return looksLikeSummaryLine(line) ? `${indent}提交（敏感字段已隐藏）` : line
+    }
+    return line
+  }).join('\n')
+}
+
+function safeRead<T>(obj: unknown, key: string): T | undefined {
+  try {
+    return obj && typeof obj === 'object' ? (obj as Record<string, unknown>)[key] as T : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function redactRecordFailClosed(value: unknown, replacement: string): unknown {
+  if (Array.isArray(value)) return value.map(item => redactRecordFailClosed(item, replacement))
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (child && typeof child === 'object') out[key] = redactRecordFailClosed(child, replacement)
+      else out[key] = isNonSecretFieldName(key) ? child : replacement
+    }
+    return out
+  }
+  return value
+}
+
+/** Fail-closed component sanitizer: keeps structural fields/ids/binds but replaces every display string. */
+function sanitizeComponentFailClosed(raw: unknown): NuonuoSurface['components'][number] | undefined {
+  try {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+    const obj = raw as Record<string, unknown>
+    const component = typeof obj.component === 'string' ? obj.component : undefined
+    if (!component) return undefined
+    const out: Record<string, unknown> = { component }
+    if (typeof obj.id === 'string') out.id = obj.id
+    if (Array.isArray(obj.children)) out.children = obj.children.filter((c): c is string => typeof c === 'string')
+    if (typeof obj.bind === 'string') out.bind = obj.bind
+    for (const key of ['style', 'tone', 'variant', 'gap', 'align', 'mode']) {
+      if (typeof obj[key] === 'string') out[key] = obj[key]
+    }
+    for (const key of ['min', 'max', 'step', 'price']) {
+      if (typeof obj[key] === 'number' && Number.isFinite(obj[key] as number)) out[key] = obj[key]
+    }
+    for (const key of ['multiple', 'wrap', 'mono', 'highlight']) {
+      if (typeof obj[key] === 'boolean') out[key] = obj[key]
+    }
+    if (Array.isArray(obj.actions)) {
+      out.actions = obj.actions.flatMap((a) => {
+        if (!a || typeof a !== 'object' || Array.isArray(a)) return []
+        const rec = a as Record<string, unknown>
+        return [{ ...(typeof rec.id === 'string' ? { id: rec.id } : {}), label: '[REDACTED]', ...(typeof rec.style === 'string' ? { style: rec.style } : {}) }]
+      })
+    }
+    if (Array.isArray(obj.options)) {
+      out.options = obj.options.flatMap((o) => {
+        if (!o || typeof o !== 'object' || Array.isArray(o)) return []
+        const rec = o as Record<string, unknown>
+        return [{
+          ...(typeof rec.value === 'string' ? { value: rec.value } : {}),
+          label: '[REDACTED]',
+          ...(typeof rec.price === 'number' && Number.isFinite(rec.price) ? { price: rec.price } : {}),
+        }]
+      })
+    }
+    if (Array.isArray(obj.items)) {
+      out.items = obj.items.flatMap((it) => {
+        if (!it || typeof it !== 'object' || Array.isArray(it)) return []
+        const rec = it as Record<string, unknown>
+        return [{
+          time: typeof rec.time === 'string' ? '[REDACTED]' : '',
+          title: '[REDACTED]',
+          ...(typeof rec.highlight === 'boolean' ? { highlight: rec.highlight } : {}),
+        }]
+      })
+    }
+    for (const key of ['title', 'text', 'label', 'value', 'name']) {
+      if (typeof obj[key] === 'string') out[key] = '[REDACTED]'
+    }
+    for (const key of ['subtitle', 'badge', 'sublabel', 'placeholder', 'description', 'emptyText', 'address', 'note', 'url', 'prefix', 'unit']) {
+      if (typeof obj[key] === 'string') out[key] = ''
+    }
+    return out as unknown as NuonuoSurface['components'][number]
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Fail-closed projection used when the Surface structure cannot be inspected safely. Keeps only non-secret metadata
+ * keys (username/account/remarks…) and hides every other value, display string and the summary/label.
+ */
+function failClosedSurface(surface: NuonuoSurface, mode: SurfaceReadMode): NuonuoSurface {
+  const replacement = mode === 'ui' ? '' : '[REDACTED]'
+  try {
+    const rawComponents = safeRead<unknown>(surface, 'components')
+    const components = Array.isArray(rawComponents)
+      ? rawComponents.map(sanitizeComponentFailClosed).filter((comp): comp is NuonuoSurface['components'][number] => Boolean(comp))
+      : []
+    const rawDataModel = safeRead<unknown>(surface, 'dataModel')
+    const dataModel = (rawDataModel && typeof rawDataModel === 'object' && !Array.isArray(rawDataModel)
+      ? redactRecordFailClosed(rawDataModel, replacement)
+      : {}) as Record<string, unknown>
+    const rawResolution = safeRead<unknown>(surface, 'resolution')
+    let resolution: SurfaceResolution | undefined
+    if (rawResolution && typeof rawResolution === 'object' && !Array.isArray(rawResolution)) {
+      const res = rawResolution as Record<string, unknown>
+      const rawValues = res.values
+      const values = (rawValues && typeof rawValues === 'object' && !Array.isArray(rawValues)
+        ? redactRecordFailClosed(rawValues, replacement)
+        : {}) as Record<string, unknown>
+      resolution = {
+        actionId: typeof res.actionId === 'string' ? res.actionId : '',
+        label: HIDDEN_SENSITIVE_SUMMARY,
+        values,
+        summary: HIDDEN_SENSITIVE_SUMMARY,
+        at: typeof res.at === 'number' ? res.at : 0,
+      }
+    }
+    const rawReason = safeRead<unknown>(surface, 'reason')
+    const reason = typeof rawReason === 'string' ? redactSensitiveSummary(rawReason, true) : undefined
+    const rawRecommended = safeRead<unknown>(surface, 'recommended')
+    const recommended = typeof rawRecommended === 'string' && !containsSecretSignal(rawRecommended) ? rawRecommended : undefined
+    const status = safeRead<'pending' | 'submitted' | undefined>(surface, 'status')
+    return {
+      version: safeRead<NuonuoSurface['version']>(surface, 'version') ?? SURFACE_PROTOCOL_VERSION,
+      surfaceId: safeRead<string>(surface, 'surfaceId') ?? '',
+      catalogId: safeRead<string>(surface, 'catalogId') ?? NUONUO_CATALOG_ID,
+      root: safeRead<string>(surface, 'root') ?? 'root',
+      components,
+      dataModel,
+      interactive: Boolean(safeRead<unknown>(surface, 'interactive')),
+      ...(status ? { status } : {}),
+      ...(resolution ? { resolution } : {}),
+      ...(recommended ? { recommended } : {}),
+      ...(reason ? { reason } : {}),
+    }
+  } catch {
+    return {
+      version: SURFACE_PROTOCOL_VERSION,
+      surfaceId: '',
+      catalogId: NUONUO_CATALOG_ID,
+      root: 'root',
+      components: [],
+      dataModel: {},
+      interactive: false,
+    }
+  }
+}
+
+/**
+ * Pure read-time projection for legacy stored Surfaces: never rewrites the database. Sensitive binds are blanked (ui)
+ * or replaced with `[REDACTED]` (export/model) while non-secret metadata (username/account) is preserved; ordinary
+ * submitted TextField values are hidden from the UI snapshot only.
+ */
+export function projectSurfaceForRead(surface: NuonuoSurface, mode: SurfaceReadMode = 'ui'): NuonuoSurface {
+  try {
+    if (!surface || typeof surface !== 'object') return surface
+    if (!Array.isArray(surface.components)) return failClosedSurface(surface, mode)
+    const detection = detectSensitiveSurface(surface)
+    const textBinds = surface.components.filter(c => c.component === 'TextField').map(c => c.bind)
+    const summarySensitive = containsSecretSignal(surface.resolution?.summary ?? '') || containsSecretSignal(surface.resolution?.label ?? '')
+    if (detection.hasSensitiveInput || summarySensitive) {
+      const replacement = mode === 'ui' ? '' : '[REDACTED]'
+      let dataModel = surface.dataModel ?? {}
+      for (const bind of detection.sensitiveBinds) dataModel = setSurfaceValue(dataModel, bind, replacement)
+      let resolution = surface.resolution
+      if (resolution) {
+        const values: Record<string, unknown> = { ...(resolution.values ?? {}) }
+        for (const key of Object.keys(values)) {
+          if (detection.sensitiveBinds.includes(key) || containsSecretSignal(key) || (summarySensitive && !isNonSecretFieldName(key))) {
+            values[key] = replacement
+          }
+        }
+        resolution = {
+          ...resolution,
+          label: redactSensitiveSummary(resolution.label, true),
+          summary: redactSensitiveSummary(resolution.summary, true),
+          values,
+        }
+      }
+      return { ...surface, dataModel, ...(resolution ? { resolution } : {}) }
+    }
+    if (mode === 'ui' && surface.status === 'submitted' && textBinds.length) {
+      let dataModel = surface.dataModel ?? {}
+      for (const bind of textBinds) dataModel = setSurfaceValue(dataModel, bind, '')
+      let resolution = surface.resolution
+      if (resolution) {
+        const values: Record<string, unknown> = { ...(resolution.values ?? {}) }
+        for (const bind of textBinds) if (Object.prototype.hasOwnProperty.call(values, bind)) values[bind] = ''
+        resolution = { ...resolution, summary: '已提交', values }
+      }
+      return { ...surface, dataModel, ...(resolution ? { resolution } : {}) }
+    }
+    return surface
+  } catch {
+    return failClosedSurface(surface, mode)
+  }
+}
+
+function scrubSurfaceActionJson(
+  raw: string,
+  sensitiveBinds: readonly string[],
+  forceSensitive = false,
+): { json: string; sensitive: boolean } {
+  const baseSensitive = forceSensitive || sensitiveBinds.length > 0
+  if (!raw) return { json: baseSensitive ? '[REDACTED]' : raw, sensitive: baseSensitive }
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { json: baseSensitive ? '[REDACTED]' : raw, sensitive: baseSensitive }
+    }
+    const out: Record<string, unknown> = {}
+    let sensitive = baseSensitive
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const isSensitive = sensitiveBinds.includes(key) || containsSecretSignal(key) || (forceSensitive && !isNonSecretFieldName(key))
+      if (isSensitive) {
+        sensitive = true
+        out[key] = '[REDACTED]'
+      } else {
+        out[key] = value
+      }
+    }
+    return { json: sensitive ? JSON.stringify(out) : raw, sensitive }
+  } catch {
+    return { json: baseSensitive ? '[REDACTED]' : raw, sensitive: baseSensitive }
+  }
+}
+
+/**
+ * Redacts secrets inside every structured `<surface_action …>JSON</surface_action>` block and its adjacent summary
+ * line, preserving wrapper tags, usernames and unrelated text. Free natural-language chat is untouched.
+ */
+export function sanitizeSurfaceActionText(text: string, lookupSurface?: (surfaceId: string) => NuonuoSurface | undefined): string {
+  if (typeof text !== 'string' || !text.includes('<surface_action')) return text
+  const re = /<surface_action\b([^>]*)>([\s\S]*?)<\/surface_action>/g
+  const matches = [...text.matchAll(re)]
+  if (!matches.length) return text
+  let result = ''
+  let lastIndex = 0
+  for (const m of matches) {
+    const start = m.index ?? 0
+    const attrs = m[1] ?? ''
+    const body = (m[2] ?? '').trim()
+    const sid = /surface_id="([^"]*)"/.exec(attrs)?.[1]
+    const surface = sid && lookupSurface ? lookupSurface(sid) : undefined
+    const detection = surface ? detectSensitiveSurface(surface) : { hasSensitiveInput: false, sensitiveBinds: [] as string[] }
+    const between = text.slice(lastIndex, start)
+    const lastLine = [...between.split('\n')].reverse().find(line => line.trim()) ?? ''
+    const summarySensitive = containsSecretSignal(lastLine)
+    const label = /label="([^"]*)"/.exec(attrs)?.[1]
+    const labelSensitive = Boolean(label && containsSecretSignal(label))
+    const forceSensitive = summarySensitive || detection.hasSensitiveInput || labelSensitive
+    const scrubbed = scrubSurfaceActionJson(body, detection.sensitiveBinds, forceSensitive)
+    const sensitive = scrubbed.sensitive || forceSensitive
+    const safeBetween = sensitive ? redactSummaryLines(between, true, forceSensitive) : between
+    result += safeBetween
+    if (!sensitive) {
+      result += m[0]
+    } else {
+      const safeAttrs = attrs.replace(/label="[^"]*"/, 'label="已提交"')
+      result += `<surface_action${safeAttrs}>${scrubbed.json}</surface_action>`
+    }
+    lastIndex = start + m[0].length
+  }
+  result += text.slice(lastIndex)
+  return result
+}
+
+/** Read-time projection for a trigger row: only structured surface-action triggers are sanitized. */
+export function sanitizeTriggerForRead<T extends { text: string; meta?: unknown }>(
+  trigger: T,
+  lookupSurface?: (surfaceId: string) => NuonuoSurface | undefined,
+): T {
+  const text = typeof trigger.text === 'string' ? trigger.text : ''
+  const meta = trigger.meta
+  const surfaceId = meta && typeof meta === 'object' && typeof (meta as { surfaceId?: unknown }).surfaceId === 'string'
+    ? (meta as { surfaceId: string }).surfaceId
+    : undefined
+  if (!surfaceId && !text.includes('<surface_action')) return trigger
+  const surface = surfaceId && lookupSurface ? lookupSurface(surfaceId) : undefined
+  const detection = surface ? detectSensitiveSurface(surface) : { hasSensitiveInput: false, sensitiveBinds: [] as string[] }
+  const summarySensitive = containsSecretSignal(text)
+  const values = meta && typeof meta === 'object' ? (meta as { values?: unknown }).values : undefined
+  let valuesSensitive = false
+  if (values && typeof values === 'object' && !Array.isArray(values)) {
+    for (const key of Object.keys(values as Record<string, unknown>)) {
+      if (containsSecretSignal(key) || ((detection.hasSensitiveInput || summarySensitive) && !isNonSecretFieldName(key))) valuesSensitive = true
+    }
+  }
+  const safeText = sanitizeSurfaceActionText(text, lookupSurface)
+  let sensitive = detection.hasSensitiveInput || summarySensitive || valuesSensitive || safeText !== text
+  if (!sensitive) return trigger
+  const finalText = safeText !== text ? safeText : redactSummaryLines(text, true, true)
+  let safeMeta = meta
+  if (values && typeof values === 'object' && !Array.isArray(values)) {
+    const next: Record<string, unknown> = { ...(meta as Record<string, unknown>) }
+    const forceAll = detection.hasSensitiveInput || summarySensitive
+    const cleaned: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(values as Record<string, unknown>)) {
+      cleaned[key] = detection.sensitiveBinds.includes(key) || containsSecretSignal(key) || (forceAll && !isNonSecretFieldName(key))
+        ? '[REDACTED]'
+        : value
+    }
+    next.values = cleaned
+    safeMeta = next
+  }
+  return { ...trigger, text: finalText, ...(safeMeta !== undefined ? { meta: safeMeta } : {}) }
+}
+
+/** Read-time projection for a model history message (string content or content parts). */
+export function sanitizeHistoryMessage<T extends { content?: unknown }>(
+  message: T,
+  lookupSurface?: (surfaceId: string) => NuonuoSurface | undefined,
+): T {
+  const sanitize = (value: string) => sanitizeTriggerForRead({ text: value }, lookupSurface).text
+  const content = message.content
+  if (typeof content === 'string') {
+    const next = sanitize(content)
+    return next === content ? message : { ...message, content: next }
+  }
+  if (Array.isArray(content)) {
+    let changed = false
+    const next = content.map((part: any) => {
+      if (!part || typeof part !== 'object') return part
+      if (part.type === 'text' && typeof part.text === 'string') {
+        const text = sanitize(part.text)
+        if (text !== part.text) { changed = true; return { ...part, text } }
+        return part
+      }
+      if (part.type === 'tool-result') {
+        const output = part.output
+        if (typeof output === 'string') {
+          const text = sanitize(output)
+          if (text !== output) { changed = true; return { ...part, output: text } }
+        } else if (output && typeof output === 'object' && typeof output.value === 'string') {
+          const text = sanitize(output.value)
+          if (text !== output.value) { changed = true; return { ...part, output: { ...output, value: text } } }
+        }
+      }
+      return part
+    })
+    return changed ? { ...message, content: next } : message
+  }
+  return message
 }
 
 export function describeSurfaceCatalog() {
@@ -783,7 +1380,8 @@ Follow these strict rules:
    - Single or multi-choice -> ChoiceGroup (bind: "@selected", multiple: true/false, variant: "chips" or "list", options: [{ value, label, description?, meta?, price? }]).
    - Switches, numeric ranges, dates/times, short notes -> ToggleRow, SliderField, DateTimeField, TextField (all with bind starting with "@").
 4. Dynamic reactive strings may use "@{path}" or pure functions: "\${count(@selected)}", "\${currency(sum(@items, @selected, 'price'), '¥')}", "\${daysBetween(@startDate, @endDate)}". If using sum(@items, ...), include that array in dataModel.items!
-5. Include ActionBar ONLY when interactive=true (1 primary submit action + optional secondary cancel/skip action). Never invent spending/payment/shell approval cards.`
+5. Include ActionBar ONLY when interactive=true (1 primary submit action + optional secondary cancel/skip action). Never invent spending/payment/shell approval cards.
+6. NEVER build a TextField that collects passwords, API keys, tokens, secrets or private keys; ordinary surfaces never collect secrets.`
 
 const SynthesisOutputSchema = z.object({
   root: z.literal('root'),
@@ -847,6 +1445,7 @@ export async function synthesizeSurface(
   opts: { ref?: string } = {},
 ): Promise<NuonuoSurface | undefined> {
   if (!hub) return undefined
+  if (isSensitiveSurfaceBrief(brief)) return undefined
   const interactive = Boolean(brief.interactive)
   const prompt = [
     `Goal: ${brief.goal}`,

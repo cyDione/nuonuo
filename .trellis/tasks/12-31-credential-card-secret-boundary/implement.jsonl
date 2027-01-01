@@ -1,0 +1,10 @@
+{"file": ".trellis/tasks/12-31-credential-card-secret-boundary/research/surface-secret-audit.md", "reason": "截图复现路径（SurfaceView/submitSurfaceAction/recent）与 exportAll、/v1/approvals/:id 全触点审计坐标"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨 core/daemon/web 三层依赖方向、DTO 投影与双语同步红线"}
+{"file": ".trellis/spec/core/backend/index.md", "reason": "@nuonuo/core 开发前检查清单与验证命令"}
+{"file": ".trellis/spec/core/backend/voice-structured-surface.md", "reason": "Surface v1 协议、validateSurface/synthesizeSurface 校验与物理安全隔离规范"}
+{"file": ".trellis/spec/core/backend/security-and-memory.md", "reason": "CredentialVault、Reviewer 审批绑定与代码层硬编码安全红线"}
+{"file": ".trellis/spec/core/backend/engine-and-agents.md", "reason": "submitSurfaceAction、Router/Worker 上下文组装与无执行工具红线"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "默认拒绝 RBAC、admin vs approvals 作用域边界"}
+{"file": ".trellis/spec/daemon/backend/http-sse-and-errors.md", "reason": "/v1/* 响应脱敏、EventHub SSE 帧投影、data.ts 导出零密钥与错误信封规范"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "SurfaceView 14 组件渲染、CredentialRequestCard 物理隔离与非 admin fail-closed 规范"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "单行镜像类型保护、tx(...) 常规软件用语与 i18n.en.ts 零漏译/零孤儿键守卫"}

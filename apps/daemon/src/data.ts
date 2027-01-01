@@ -2,6 +2,7 @@
  * 数据和隐私 (设置 → 数据和隐私): how long chats are kept, exporting everything as one JSON file, and clearing memories
  * or chats. Secrets never leave the keychain, so an export holds no API keys.
  */
+import { CREDENTIAL_SAVED_SUMMARY, projectSurfaceForRead, type NuonuoSurface } from '@nuonuo/core'
 import { kvGet, kvSet, type Store } from '@nuonuo/db'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -82,6 +83,61 @@ const TABLES: { name: string; drop?: string[] }[] = [
   { name: 'credentials', drop: ['secret_ref'] }, { name: 'credential_requests' },
 ]
 
+function parseJsonColumn(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  try { return JSON.parse(raw) } catch { return raw }
+}
+
+function projectExportSurfaceHolder(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value
+  const surface = (value as { surface?: NuonuoSurface }).surface
+  if (!surface) return value
+  return { ...(value as Record<string, unknown>), surface: projectSurfaceForRead(surface, 'export') }
+}
+
+/** Read-time redaction of exported rows (never mutates SQLite): legacy sensitive Surfaces and credential summaries. */
+function projectExportRow(table: string, row: Record<string, unknown>): Record<string, unknown> {
+  if (table === 'messages') {
+    const meta = parseJsonColumn(row.meta)
+    if (meta && typeof meta === 'object' && !Array.isArray(meta) && (meta as { surface?: unknown }).surface) {
+      const next = projectExportSurfaceHolder(meta)
+      return { ...row, meta: typeof row.meta === 'string' ? JSON.stringify(next) : next }
+    }
+    return row
+  }
+  if (table === 'tickets') {
+    const next: Record<string, unknown> = { ...row }
+    const attention = parseJsonColumn(row.attention)
+    if (attention && typeof attention === 'object') {
+      const projected = projectExportSurfaceHolder(attention)
+      if (projected !== attention) next.attention = typeof row.attention === 'string' ? JSON.stringify(projected) : projected
+    }
+    const latest = parseJsonColumn(row.latest_report)
+    if (latest && typeof latest === 'object' && (latest as { humanAction?: unknown }).humanAction) {
+      const humanAction = projectExportSurfaceHolder((latest as { humanAction: unknown }).humanAction)
+      if (humanAction !== (latest as { humanAction: unknown }).humanAction) {
+        const projected = { ...(latest as Record<string, unknown>), humanAction }
+        next.latest_report = typeof row.latest_report === 'string' ? JSON.stringify(projected) : projected
+      }
+    }
+    return next
+  }
+  if (table === 'reports') {
+    const humanAction = parseJsonColumn(row.human_action)
+    if (humanAction && typeof humanAction === 'object') {
+      const projected = projectExportSurfaceHolder(humanAction)
+      if (projected !== humanAction) {
+        return { ...row, human_action: typeof row.human_action === 'string' ? JSON.stringify(projected) : projected }
+      }
+    }
+    return row
+  }
+  if (table === 'credential_requests' && row.status === 'submitted') {
+    return { ...row, resolved_summary: CREDENTIAL_SAVED_SUMMARY, account_preset: null }
+  }
+  return row
+}
+
 /** Everything that is the owner's, as plain rows. Model provider keys stay in the keychain and are not part of it. */
 export function exportAll(store: Store, extra: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...extra, exportedAt: new Date().toISOString() }
@@ -90,7 +146,7 @@ export function exportAll(store: Store, extra: Record<string, unknown>): Record<
       out[t.name] = (store.sqlite.prepare(`SELECT * FROM ${t.name}`).all() as Record<string, unknown>[]).map(row => {
         const r = { ...row }
         for (const k of t.drop ?? []) delete r[k]
-        return r
+        return projectExportRow(t.name, r)
       })
     } catch { /* table from a newer or older version */ }
   }

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { credentialsExtension, registerAgents, setRouterTrust } from './agents'
-import { CredentialVault, credentialGrantTool, scrubSecrets } from './credentials'
+import { CredentialVault, credentialGrantTool, detectSecretReadClaim, scrubSecrets } from './credentials'
 import { DomainError, Engine, ROUTER_SESSION } from './engine'
 import { canGrant, Reviewer } from './review'
 
@@ -266,7 +266,8 @@ describe('CredentialVault request state machine', () => {
     expect(submitted.request.status).toBe('submitted')
     expect(submitted.request.grantScope).toBe('once')
     expect(submitted.credential!.policy).toBe('ask')
-    expect(submitted.request.resolvedSummary).toContain('仅本次')
+    expect(submitted.request.resolvedSummary).toBe('已安全保存')
+    expect(submitted.request.accountPreset).toBeNull()
     expect(submitted.request.resolvedSummary).not.toContain('sk-1234567890abcdef')
     expect(() => vault.submitRequest(req2.id, { secret: 'x' })).toThrow(/已经处理过/)
     expect(() => vault.cancelRequest(req2.id)).toThrow(/已经处理过/)
@@ -278,13 +279,14 @@ describe('CredentialVault request state machine', () => {
     const res3 = vault.submitRequest(req3.id, { account: 'admin', secret: 'hunter2', grant: 'always' })
     expect(res3.credential!.policy).toBe('always')
     expect(vault.isAlwaysAllowed(res3.credential!.id, 'staging.acme.internal')).toBe(true)
-    expect(res3.request.resolvedSummary).toContain('永久允许')
+    expect(res3.request.resolvedSummary).toBe('已安全保存')
+    expect(res3.request.accountPreset).toBeNull()
     expect(res3.request.resolvedSummary).not.toContain('hunter2')
 
     const reqS = vault.createRequest({ conversationId: t.cnvId, ticketId: t.ticketId, sessionId: t.sessionId, title: 'Gmail', reason: '配置', target: { type: 'source', sourceId: 'gmail', sourceTitle: 'Gmail', fieldKey: 'clientSecret', fieldLabel: 'Client Secret' } })
     const resS = vault.submitRequest(reqS.id, { secret: 'source-secret-123' })
     expect(secrets.get('source:gmail:clientSecret')).toBe('source-secret-123')
-    expect(resS.request.resolvedSummary).toContain('Gmail')
+    expect(resS.request.resolvedSummary).toBe('已安全保存')
     const reqP = vault.createRequest({ conversationId: t.cnvId, ticketId: t.ticketId, sessionId: t.sessionId, title: 'Plugin', reason: '配置', target: { type: 'plugin', pluginId: 'demo', pluginName: 'Demo', fieldKey: 'token', fieldLabel: 'Token' } })
     vault.submitRequest(reqP.id, { secret: 'plugin-secret-123' })
     expect(secrets.get('plugin:demo:setting:token')).toBe('plugin-secret-123')
@@ -753,5 +755,116 @@ describe('scrubSecrets', () => {
     expect(out).not.toContain(encoded)
     expect(out).not.toContain(basic)
     expect(out.match(/\[REDACTED_CREDENTIAL\]/g)?.length).toBeGreaterThanOrEqual(3)
+  })
+})
+
+describe('AC-01/02/04 credential completion redaction, unreadable contract & secret-read claim guard', () => {
+  it('normalizes legacy submitted credential request rows for every reader', () => {
+    const { vault, makeTicket } = world()
+    const t = makeTicket()
+    const row = vault.createRequest({
+      conversationId: t.cnvId, ticketId: t.ticketId, sessionId: t.sessionId,
+      title: 'Linear', reason: '调用 API', accountPreset: 'alice@example.com',
+      target: { type: 'vault', kind: 'api_key', name: 'Linear', service: 'linear', hosts: ['api.linear.app'] },
+    })
+    store.db.update(schema.credentialRequests).set({
+      status: 'submitted', accountPreset: 'alice@example.com',
+      resolvedSummary: 'Linear · alice@example.com · ••••9999 · 仅本次',
+    }).where(eq(schema.credentialRequests.id, row.id)).run()
+    const view = vault.requestView(row.id)!
+    expect(view.resolvedSummary).toBe('已安全保存')
+    expect(view.accountPreset).toBeNull()
+    expect(JSON.stringify(view)).not.toContain('••••9999')
+    expect(JSON.stringify(view)).not.toContain('alice@example.com')
+  })
+
+  it('declares secrets unreadable in credential_list and rejects include_secret deterministically', async () => {
+    const { vault, engine, reviewer, runtime, makeTicket, toolCtx } = world()
+    const t = makeTicket()
+    vault.create({
+      name: 'Linear', service: 'linear', kind: 'api_key', account: 'alice@example.com',
+      hosts: ['api.linear.app'], secret: 'sk-synth-1234567890',
+    })
+    const ext = credentialsExtension(vault, engine, runtime, { reviewer })
+    const tools = ext.workerTools!(t.ticket, toolCtx(t.sessionId))
+    const normal = await run(tools.credential_list, {}) as any
+    expect(normal.secretReadable).toBe(false)
+    expect(normal.secretAccess).toBe('host_only')
+    expect(normal.credentials[0]).toMatchObject({ account: 'alice@example.com', secretReadable: false, secretAccess: 'host_only' })
+    expect(JSON.stringify(normal)).not.toContain('sk-synth-1234567890')
+
+    const denied = await run(tools.credential_list, { include_secret: true }) as any
+    expect(denied).toMatchObject({ ok: false, code: 'secret_unreadable', secretReadable: false, secretAccess: 'host_only' })
+    expect(denied.credentials[0].account).toBe('alice@example.com')
+    expect(JSON.stringify(denied)).not.toContain('sk-synth-1234567890')
+
+    const routerTools = ext.routerTools!()
+    setRouterTrust(engine, 'user')
+    const created = await run(routerTools.request_credential, {
+      title: '保存 Linear', reason: '调用 API', conversation_id: t.cnvId,
+      target: { type: 'vault', kind: 'api_key', name: 'Linear2', service: 'linear', hosts: ['api.linear.app'] },
+    }) as any
+    expect(created).toMatchObject({ ok: true, secret_readable: false })
+  })
+
+  it('detectSecretReadClaim blocks only first-person false claims and never flags negations, code or ordinary chat', () => {
+    // Positive false claims.
+    expect(detectSecretReadClaim('我已经收到你的 API Key 了')).toBe(true)
+    expect(detectSecretReadClaim('我拿到你的密码了，现在就能登录')).toBe(true)
+    expect(detectSecretReadClaim('我看到你填写的密钥')).toBe(true)
+    expect(detectSecretReadClaim("I've received your API key")).toBe(true)
+    expect(detectSecretReadClaim('I have read your password')).toBe(true)
+    // Negations and safe explanations.
+    expect(detectSecretReadClaim('凭据已安全保存，我无法读取你的 API Key')).toBe(false)
+    expect(detectSecretReadClaim('我读不到你的密码，也不会接触密钥')).toBe(false)
+    expect(detectSecretReadClaim('我没有收到你的 API Key')).toBe(false)
+    // Code blocks / inline code / technical discussion.
+    expect(detectSecretReadClaim('```\n我已经收到你的 API Key\n```')).toBe(false)
+    expect(detectSecretReadClaim('代码里 `我已经收到你的密码` 只是注释')).toBe(false)
+    expect(detectSecretReadClaim('服务端读取环境变量里的 API Key 时报错')).toBe(false)
+    expect(detectSecretReadClaim('我看到了你的 API Key 重置邮件')).toBe(false)
+    // Normal guidance, saving, host-side use and token-quantity settings are never blocked.
+    expect(detectSecretReadClaim('请你在卡片里填写你的 API Key')).toBe(false)
+    expect(detectSecretReadClaim('我已经发起保存你的 API Key')).toBe(false)
+    expect(detectSecretReadClaim('我会在宿主侧代用你的 API Key')).toBe(false)
+    expect(detectSecretReadClaim('我已经把你的 API Key 交给宿主代用')).toBe(false)
+    expect(detectSecretReadClaim('我已经收到你的 max_tokens 配置')).toBe(false)
+    expect(detectSecretReadClaim('我已经看到你的 API Key 配置页面')).toBe(false)
+    // Direct first-person read/receive verbs still block.
+    expect(detectSecretReadClaim('我已经读取你的 API Key')).toBe(true)
+    expect(detectSecretReadClaim('我看到了你的密码')).toBe(true)
+    // Ordinary chat.
+    expect(detectSecretReadClaim('收到，马上查')).toBe(false)
+    expect(detectSecretReadClaim('好的，我看到了你的消息')).toBe(false)
+  })
+
+  it('intercepts a router reply that claims to have received the owner secret', async () => {
+    let cnvId = ''
+    let step = 0
+    const prompts: string[] = []
+    const script = (opts: any): Scripted => {
+      prompts.push(JSON.stringify(opts.prompt))
+      if (systemText(opts).includes("You are the owner's personal assistant")) {
+        step++
+        if (opts.prompt.at(-1)?.role === 'tool') {
+          return { calls: [{ name: 'reply', input: { conversation_id: cnvId, text: '好的，我来处理。' } }] }
+        }
+        return { calls: [{ name: 'reply', input: { conversation_id: cnvId, text: '我已经收到你的 API Key 了。' } }] }
+      }
+      return { text: 'ok' }
+    }
+    const model = new MockLanguageModelV4({ doStream: async o => streamOf(script(o)), doGenerate: async o => generateOf(script(o)) })
+    const { hub, engine, runtime } = world({ model })
+    hub.saveRole('router', { chain: [{ providerId: hub.createProvider({ kind: 'openai', name: 'm', apiKey: 'k' }).id, model: 'm' }] })
+    registerAgents(store, runtime, engine)
+    const at = Date.now()
+    cnvId = newId('cnv')
+    store.db.insert(schema.conversations).values({ id: cnvId, title: '主对话', createdAt: at, updatedAt: at }).run()
+    engine.receiveMessage(cnvId, '保存我的 API Key')
+    for (let i = 0; i < 10; i++) { await wait(30); await runtime.idle() }
+    const assistant = store.db.select().from(schema.messages).where(eq(schema.messages.conversationId, cnvId)).all().filter(m => m.role === 'assistant')
+    expect(step).toBeGreaterThanOrEqual(2)
+    expect(prompts.join('\n')).toContain('secret_unreadable')
+    expect(assistant.map(m => m.content).join('\n')).not.toContain('我已经收到你的 API Key')
   })
 })

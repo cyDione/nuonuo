@@ -12,7 +12,7 @@ import { LocalAccess } from './access'
 import { gatedToolsExtension, mcpExtension, registerAgents } from './agents'
 import { Engine } from './engine'
 import { ToolGate } from './gate'
-import { canGrant, classifyShell, extractApprovalDetails, Reviewer, spending } from './review'
+import { canGrant, classifyShell, extractApprovalDetails, isCredentialApproval, isCredentialExceptionApproval, Reviewer, spending } from './review'
 import { CredentialVault } from './credentials'
 import { sandboxApplies, sandboxCommand } from './sandbox'
 
@@ -792,5 +792,43 @@ describe('credential-use approvals (仅本次 / 永久允许) and external-write
     reviewer.decide(approvalId, true, undefined, 'always')
     expect(vault.get(credential.id)!.policy).toBe('ask')
     expect(store.db.select().from(schema.standingGrants).all().filter(g => g.tool === `credential:${credential.id}`)).toEqual([])
+  })
+})
+
+
+describe('AC-03 credential approval classification and one-time host exception', () => {
+  it('classifies credential use, external writes and one-time exceptions as admin-only credential approvals', () => {
+    expect(isCredentialApproval({ tool: 'credential_fetch', input: {} })).toBe(true)
+    expect(isCredentialApproval({ tool: 'browser_fill_credential', input: {} })).toBe(true)
+    expect(isCredentialApproval({ tool: 'mcp', input: { credentialUse: true } })).toBe(true)
+    expect(isCredentialApproval({ tool: 'mcp', input: { credentialWrite: true } })).toBe(true)
+    expect(isCredentialApproval({ tool: 'mcp', input: { credentialException: true } })).toBe(true)
+    expect(isCredentialApproval({ tool: 'mcp', input: { credentialId: 'crd_x' } })).toBe(true)
+    expect(isCredentialApproval({ tool: 'mcp', input: { args: { q: 1 } } })).toBe(false)
+    expect(isCredentialApproval({ tool: 'shell', input: { command: 'ls' } })).toBe(false)
+    expect(isCredentialExceptionApproval({ tool: 'credential_fetch', input: { credentialException: true } })).toBe(true)
+    expect(isCredentialExceptionApproval({ tool: 'credential_fetch', input: { credentialUse: true } })).toBe(false)
+  })
+
+  it('forces one-time scope, forbids permanent grants and emits deterministic purpose/target/action facts', () => {
+    const { reviewer, start } = setup(() => ({ text: 'allow' }))
+    const ticket = start()
+    const decision = reviewer.askCredential(ticket, ticket.sessionId, 'credential_fetch', 'GET https://api.example.com/me', {
+      credentialException: true, credentialUse: true, purpose: '核对当前账号配额', host: 'api.example.com',
+      credentialAction: '宿主代签 GET 请求', credentialId: 'crd_synth',
+    }, '需要宿主一次性代用凭据')
+    expect(decision.action).toBe('escalate')
+    const approval = reviewer.pending(ticket.id).find(a => a.id === (decision as { approvalId: string }).approvalId)!
+    expect(canGrant(approval)).toBe(false)
+    const details = extractApprovalDetails(approval.tool, approval.input, String(approval.input.command ?? ''))
+    expect(details.rows.find(r => r.label === '用途')?.value).toContain('核对当前账号配额')
+    expect(details.rows.find(r => r.label === '目标')?.value).toBe('api.example.com')
+    expect(details.rows.find(r => r.label === '动作')?.value).toBe('宿主代签 GET 请求')
+
+    const decided = reviewer.decide(approval.id, true, undefined, 'always')
+    expect(decided.status).toBe('approved')
+    expect(decided.grantId).toBeUndefined()
+    expect(store.db.select().from(schema.standingGrants).all()).toEqual([])
+    expect(store.db.select().from(schema.grants).all()).toEqual([])
   })
 })

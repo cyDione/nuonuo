@@ -57,6 +57,8 @@ export interface CredentialRequestView {
 }
 
 export const CREDENTIAL_MASK = '••••••'
+/** Fixed completion summary for every submitted credential request (never echoes account, hint or secret). */
+export const CREDENTIAL_SAVED_SUMMARY = '已安全保存'
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1'])
 const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -247,12 +249,43 @@ export function credentialView(row: CredentialRow, hasSecret = true): Credential
 }
 
 export function credentialRequestView(row: CredentialRequestRow): CredentialRequestView {
+  const submitted = row.status === 'submitted'
   return {
     id: row.id, conversationId: row.conversationId, ticketId: row.ticketId, sessionId: row.sessionId, title: row.title,
-    reason: row.reason, target: row.target as CredentialTarget, accountPreset: row.accountPreset, status: row.status,
+    reason: row.reason, target: row.target as CredentialTarget,
+    accountPreset: submitted ? null : row.accountPreset, status: row.status,
     grantScope: (row.grantScope as CredentialGrantScope | null) ?? null, credentialId: row.credentialId,
-    resolvedSummary: row.resolvedSummary, decidedBy: row.decidedBy, createdAt: row.createdAt, resolvedAt: row.resolvedAt,
+    resolvedSummary: submitted ? CREDENTIAL_SAVED_SUMMARY : row.resolvedSummary, decidedBy: row.decidedBy,
+    createdAt: row.createdAt, resolvedAt: row.resolvedAt,
   }
+}
+
+/**
+ * Purely lexical first-person guard: catches an assistant claiming it received/read the owner's secret (password, API
+ * key, token…). Never reads the SecretStore. Code blocks and inline code are stripped; negated statements, technical
+ * discussion and ordinary chat are left untouched.
+ */
+export function detectSecretReadClaim(text: string): boolean {
+  const raw = String(text ?? '')
+  if (!raw) return false
+  const withoutCode = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+  const secretObject = String.raw`(?<![A-Za-z_])(?:API\s*Key|密钥|秘钥|密码|口令|私钥|访问令牌|Access\s*Token|Refresh\s*Token|令牌|Secret\s*Key|Secret|Token|验证码|动态码)(?![A-Za-z_])`
+  const readVerb = String.raw`(?:收到|拿到|读到|读取|看到|查看|获取到|获取|记下了|记下|得到了|得到|读到了|收到了|拿到了|看到了)`
+  const possessive = String.raw`(?:你的|你填写的|你输入的|你提交的|你给的|你发来的|你填的|你写的)`
+  const cnClaim = new RegExp(
+    String.raw`我(?:已经|已|刚刚|刚|这边已|这边已经|这边刚刚)?\s*${readVerb}(?:了|到)?\s*${possessive}\s*${secretObject}(?!\s*(?:重置|配置|设置|请求|页面|页|邮件|卡片|状态|入口|说明|按钮|输入框|表单|文档|教程|示例|规则|列表|管理))`,
+    'i',
+  )
+  const enClaim = /\bI(?:'ve|\s+have|\s+just)?\s+(?:received|read|seen|got|obtained|retrieved)\s+your\s+(?:API\s*Key|password|passphrase|secret|token|private\s+key|access\s+token|credentials?)\b(?!\s*(?:reset|configuration|settings?|request|page|email|card|status|form|docs?|example))/i
+  const negated = /无法|不能|不会|不可|没法|没有|未|读不到|看不到|拿不到|收不到|不接触|cannot|can't|never|\bnot\b|\bunable\b|\bdon't\b|\bdidn't\b|\bwon't\b/i
+  const clauses = withoutCode.split(/[。！？!?\n；;，,]+/).map(s => s.trim()).filter(Boolean)
+  for (const clause of clauses) {
+    if (negated.test(clause)) continue
+    if (cnClaim.test(clause) || enClaim.test(clause)) return true
+  }
+  return false
 }
 
 /** Validates a URL against the credential's exact bound hosts and protocol rules. */
@@ -762,7 +795,7 @@ export class CredentialVault {
     try {
       this.store.atomic(() => {
         const updated = this.store.db.update(schema.credentialRequests)
-          .set({ status: 'submitted', grantScope: grant, decidedBy, resolvedAt: at })
+          .set({ status: 'submitted', grantScope: grant, decidedBy, resolvedAt: at, accountPreset: null })
           .where(and(eq(schema.credentialRequests.id, id), eq(schema.credentialRequests.status, 'pending'))).run()
         if (updated.changes === 0) throw new DomainError('conflict', '这个凭据请求已经处理过了')
         if (target.type === 'vault') {
@@ -782,17 +815,13 @@ export class CredentialVault {
             }, at, writes)
           }
           if (grant === 'once' && row.ticketId) this.issueOnceToken(row.ticketId, credentialRow.id, credentialRow.hosts, credentialRow.account)
-          resolvedSummary = [credentialRow.name, credentialRow.account, credentialRow.secretHint, grant === 'always' ? '永久允许' : '仅本次'].filter(Boolean).join(' · ')
-          this.store.db.update(schema.credentialRequests).set({ credentialId: credentialRow.id, resolvedSummary }).where(eq(schema.credentialRequests.id, id)).run()
+          resolvedSummary = CREDENTIAL_SAVED_SUMMARY
+          this.store.db.update(schema.credentialRequests).set({ credentialId: credentialRow.id, resolvedSummary, accountPreset: null }).where(eq(schema.credentialRequests.id, id)).run()
         } else {
           const ref = targetSecretRef(target)
           this.stageSecret(writes, ref, secret)
-          resolvedSummary = target.type === 'source'
-            ? `${target.sourceTitle} · ${target.fieldLabel} · 已保存`
-            : target.type === 'plugin'
-              ? `${target.pluginName} · ${target.fieldLabel} · 已保存`
-              : `MCP ${target.serverName} · ${target.slot === 'env' ? '环境变量' : '请求头'} ${target.key} · 已保存`
-          this.store.db.update(schema.credentialRequests).set({ resolvedSummary }).where(eq(schema.credentialRequests.id, id)).run()
+          resolvedSummary = CREDENTIAL_SAVED_SUMMARY
+          this.store.db.update(schema.credentialRequests).set({ resolvedSummary, accountPreset: null }).where(eq(schema.credentialRequests.id, id)).run()
         }
       })
     } catch (error) {

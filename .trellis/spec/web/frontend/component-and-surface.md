@@ -114,18 +114,19 @@ api.post(`/computers/${encodeURIComponent(c.id)}/desktop`, { viewOnly: true })
 - **`groupOwnerAsks` 防吞卡（`S3-B1`）**：
   - `groupOwnerAsks` 在检查 `attentionDeferredAt` 与归入 `questions` 之前，必须将 `pendingCredentialRequests(t).length > 0` 归入 `priority`，确保 Worker 同时带 `attention` 时仍由 `NeedsYou` 渲染 `<CredentialRequestCard />` 而不会落入 `GroupedQuestions` 暴露 `/tickets/:id/answer` 明文输入框；右侧栏 `ActivityTab` 等待项 `detailLine` 同步回退展示 `pendingCredentialRequests(t)[0]?.title`。
 - **`scopes` 与 `standing` 双重 Fail-Closed（`S3-B2`）**：
-  - `isCredentialRequestSubmittable(view, scopes)`：当 `r.status !== 'pending'`、`r.canSubmit === false` **或** `scopes && scopes.length > 0 && !scopes.includes('admin')` 时一律返回 `false`，非 `admin` 配对设备即使收到缺省 `canSubmit` 载荷也绝不闪现 `<input>` 表单。
-  - `credentialApprovalScopes(a)`：仅当 `a.credentialUse && a.standing === true` 时返回 `['once', 'always']`，`standing` 为 `false` 或 `undefined` 时仅返回 `['once']`。
+  - `isCredentialRequestSubmittable(view, scopes)`：必须显式 `hasAdminScope(scopes)`（`scopes.includes('admin')`）；`r.status !== 'pending'`、`r.canSubmit === false`、`scopes` 为 `undefined`/`[]`/未知或不含 `admin` 时一律返回 `false`，绝不闪现 `<input>` 表单。
+  - `credentialApprovalScopes(a)`：`credentialWrite` 或 `credentialException` 恒返回 `['once']`；仅当 `credentialUse && standing === true` 时返回 `['once', 'always']`，`standing` 为 `false`/`undefined` 仅返回 `['once']`。
+  - `isCredentialApprovalItem(a)` 覆盖 `adminOnly`、`credentialUse`、`credentialWrite`、`credentialException`、`input.credentialId`/`credential_id` 及 `tool` 为 `credential_fetch`/`browser_fill_credential`；`NeedsYou` 先于 plain `card` 分支路由凭据审批，`approvalsToTickets` 同步映射 `credentialWrite`/`Exception`/`Id`/工具名到 `credentialUse` 与 `adminOnly`。
 - **单行镜像类型与双语软件文案**：
   - 修改 `apps/web/src/api.ts` 时保持 `ProviderKind`、`RoleId`、`FeedIcon`、`LocalApp` 等单行 `export type` 不折行；所有新增中文文案使用简洁常规软件用语（无 AI 自述）、以静态字面量 `tx('...')` 包裹并同步 `apps/web/src/i18n.en.ts` 的 `{0}`/`{1}` 占位符。
 
 ### 4. Validation & Error Matrix
-- 提交或取消凭据卡/凭据审批收到 HTTP `409 Conflict`（他端已提交或请求已过期） → `isConflictError(e)` 立即清空本地 `secret` 状态并失效 `['messages']`、`['tickets']`、`['approvals']`、`['credentials']`、`['grants']` 对齐服务端只读快照。
+- 提交或取消凭据卡/凭据审批收到 HTTP `409 Conflict`（他端已提交或请求已过期） → `isConflictError(e)` 立即清空本地 `secret`、`account`、`showSecret` 并卸载表单（凭据卡显示 `正在同步最新状态…`，Surface 立即锁定完成态），同时失效 `['messages']`、`['tickets']`、`['approvals']`、`['credentials']`、`['grants']` 对齐服务端真实只读快照，绝不先保留输入框再重取。
 - 非 `admin` 设备查看设置页 `#/settings/credentials` 或对话内待填 `<CredentialRequestCard />` → 直接展示只读提示文案，不渲染任何表单 `<input>`，不发起触发 `403` 的管理请求。
 - 编辑已保存凭据修改绑定域名但未重填密钥 → 前端提交前直接拦截提示，与服务端 `400` 校验一致。
 
 ### 5. Good/Base/Bad Cases
-- Good: Worker 调用 `request_credential` 并以 `report(status: 'waiting', human_action)` 挂起，`groupOwnerAsks` 将其放入 `priority` 渲染 `<CredentialRequestCard />`；管理员在桌面端选择「仅本次」保存后原地冻结，手机端只读卡片同步变为「已保存」。
+- Good: Worker 调用 `request_credential` 并以 `report(status: 'waiting', human_action)` 挂起，`groupOwnerAsks` 将其放入 `priority` 渲染 `<CredentialRequestCard />`；管理员在桌面端选择「仅本次」保存后原地冻结为单次 `已安全保存`，手机端只读卡片同步且不显示账号/hint/原始摘要。
 - Base: `/v1/approvals` 降级合成或外部写/花钱凭据审批携带 `standing: false`（或缺省 `standing`），`credentialApprovalScopes` 仅返回 `['once']`，界面不渲染「永久允许」。
 - Bad: `groupOwnerAsks` 漏判 `pendingCredentialRequests` 导致工单落入 `GroupedQuestions` 诱使用户把密钥输进明文回答框；`isCredentialRequestSubmittable` 仅判 `canSubmit !== false` 导致非 `admin` 设备收到缺省字段时闪现密码框；或 `credentialApprovalScopes` 写 `a.standing === false ? ['once'] : ['once', 'always']` 在 `undefined` 时 fail-open。
 
@@ -146,9 +147,60 @@ export const credentialApprovalScopes = (a: { standing?: boolean; credentialUse?
 ```ts
 // 正确 1：待填凭据卡工单一律归入 priority 走 NeedsYou 硬编码卡片
 if (t.approvals.length > 0 || pendingCredentialRequests(t).length > 0 || t.attention?.kind === 'handoff' || !t.attention) { priority.push(t); continue }
-// 正确 2：结合客户端 scopes 与显式 standing === true 双重 fail-closed
+// 正确 2：显式 admin 与 standing === true 双重 fail-closed
+export const hasAdminScope = (scopes?: readonly string[]) => Array.isArray(scopes) && scopes.includes('admin')
 export const isCredentialRequestSubmittable = (r: Pick<CredentialRequestView, 'status' | 'canSubmit'>, scopes?: readonly string[]) =>
-  r.status === 'pending' && r.canSubmit !== false && !(scopes && scopes.length > 0 && !scopes.includes('admin'))
-export const credentialApprovalScopes = (a: { standing?: boolean; credentialUse?: boolean }) =>
-  !a.credentialUse ? [] : a.standing === true ? ['once', 'always'] : ['once']
+  r.status === 'pending' && r.canSubmit !== false && hasAdminScope(scopes)
+export const credentialApprovalScopes = (a: { standing?: boolean; credentialUse?: boolean; credentialWrite?: boolean; credentialException?: boolean }) =>
+  !a.credentialUse && !a.credentialWrite && !a.credentialException ? [] : (a.credentialWrite || a.credentialException || a.standing !== true) ? ['once'] : ['once', 'always']
+```
+
+
+## Scenario: Strict Admin Fail-Closed, Credential Completion/409 Unmount & Surface Three-State Rendering (R1)
+
+### 1. Scope / Trigger
+- Trigger: 修改 `apps/web/src/{api.ts,tasks.tsx,surface.tsx,settings/Credentials.tsx,i18n.en.ts}` 中凭据卡/凭据审批/凭据设置页权限门禁、完成态或普通生成式 Surface 渲染时触发。
+
+### 2. Signatures
+- `hasAdminScope(scopes?: readonly string[]): boolean`
+- `isCredentialApprovalItem(a): boolean`
+- `isCredentialRequestSubmittable(r, scopes): boolean`
+- `credentialApprovalScopes(a): ('once' | 'always')[]`
+- `detectSensitiveSurface(surface, submittedValues?): { hasSensitiveInput: boolean; sensitiveBinds: string[]; sensitiveComponents: string[] }`
+- `SurfaceView({ surface }: { surface: NuonuoSurface }): JSX.Element`
+
+### 3. Contracts
+- **显式 `admin` 与响应式权限**：`Credentials`、`<CredentialRequestCard />`、`<CredentialUseCard />`、`NeedsYou` 凭据分支全部要求 `hasAdminScope(scopes)`；`[]`、`undefined`、`['approvals']` 等一律只读提示（凭据卡 `请在管理员设备填写此凭据`、审批 `请在管理员设备确认此凭据操作`、设置页 `请在管理员设备查看和管理凭据`），并随 `useConnection()` 权限变化即时切换。普通非凭据审批仍保留通用 `approvals` 单次批准。
+- **凭据审批入口全覆盖**：`isCredentialApprovalItem` 依据 `adminOnly`、`credentialUse`/`credentialWrite`/`credentialException`、`input.credentialId`/`credential_id` 及 `tool` 名识别；`NeedsYou` 在 plain `card` 分支之前处理凭据审批；`approvalsToTickets` 将上述字段映射为 `credentialUse` 与 `adminOnly`。
+- **凭据卡完成态与 409**：`submitted` 仅展示一次 `tx('已安全保存')`（头部不再重复状态标签），绝不渲染 `account`/`secretHint`/`secret`/原始 `resolvedSummary`；`cancelled`/`expired` 显示 `已取消`/`已过期` 与原因，不误报保存。提交/取消/409 立即清空 `secret`、`account`、`showSecret`；409 在重取前即卸载表单并展示 `tx('正在同步最新状态…')`，待服务端状态回传后同步真实完成态。
+- **Surface 三态**：
+  1. 识别为敏感表单（`detectSensitiveSurface` 命中 `components`、卡片上下文、`resolution.summary/label` 或 `dataModel`/`resolution.values` 键）：未提交时不渲染任何敏感 `<input>`/`<textarea>`/提交按钮，展示阻断提示与 `#/settings/credentials` 入口；历史已提交展示“内容已隐藏且未存入凭据库”诚实提示与设置入口，绝不显示 `已安全保存`。
+  2. 普通含 `TextField` 且 `submitted`：清空本地文本绑定值，卸载输入框；标题/副标题/徽标使用剔除文本绑定后的模型求值；底部只显示一次紧凑 `tx('已提交')`，不显示原值；409 立即锁定完成态并清空卸载，再随查询同步真实状态。
+  3. 无 `TextField` 的普通交互/展示卡片：保持原交互与完成态展示。
+
+### 4. Validation & Error Matrix
+- 任意凭据入口在 `scopes=[]` / 未知 / `['approvals']` → 只读提示、零 `<input>`、零批准按钮、不发管理请求；切换为 `['admin']` 后同一组件响应式出现表单/按钮。
+- 凭据卡或 Surface 提交收到 `409` → 立即清空卸载并显示同步态；凭据卡不得残留输入框或先展示旧摘要。
+- 历史敏感 Surface 或摘要含秘密信号/通用 `@value` 的 Surface → 不渲染原秘密，给出设置入口；普通非敏感 `TextField` 正例仍可输入并提交。
+
+### 5. Good/Base/Bad Cases
+- Good: 桌面与 375×812 移动视口下，`[]`/`approvals` 设备看到只读凭据卡/审批/设置页，切换 `admin` 后出现表单；凭据卡 409 后输入框立即消失，同步后只出现一次 `已安全保存`。
+- Base: 普通含备注 `TextField` 的表单提交后，输入框卸载、只出现一次 `已提交`，无动态标题泄漏备注原文。
+- Bad: 凭据审批带 `card` 时先走 plain 审批分支导致非管理员看到按钮；`scopes=[]` 被当作本机管理员而渲染密码框；409 后先保留输入框等待 refetch。
+
+### 6. Tests Required
+- `apps/web/src/credentials.test.ts` & `apps/web/src/surface.test.ts`：断言 `[]`/未知/`approvals` fail-closed、`admin` 显示表单与审批按钮、`credentialUse/write/exception/id/tool` 推断、`approvalsToTickets` 映射、取消/过期不误报保存、`已安全保存` 仅一次、Surface 三态与单次 `已提交`。
+- 隔离浏览器（真实组件 + 合成数据）：桌面与 375×812 覆盖 `[]`/`approvals`/`admin`、409 即时卸载同步、`#/settings/credentials` 跳转与零横向溢出。
+
+### 7. Wrong vs Correct
+#### Wrong
+```tsx
+const isAdmin = scopes.length === 0 || scopes.includes('admin') // [] 被误判为管理员
+if (t.approvals[0]?.card) return renderApprovalCard(t) // 凭据审批带 card 时绕过 admin 门禁
+```
+#### Correct
+```tsx
+const isAdmin = hasAdminScope(scopes) // 仅显式 admin
+if (first && isCredentialApprovalItem(first)) return <CredentialUseCard a={first} onLearned={onLearned} />
+if (first?.card) return renderApprovalCard(t, { onEdit, onLearned })
 ```

@@ -111,6 +111,8 @@ export class AgentRuntime {
   private stopped = false
   private idleWaiters: (() => void)[] = []
   private resolvers = new Map<string, (ref: string, page?: number) => string | undefined>()
+  /** Optional read-time projection applied to every replayed history message (set by the domain layer). */
+  private historyProjector?: (message: ModelMessage) => ModelMessage
   readonly options: Required<Omit<RuntimeOptions, 'compactAtTokens'>> & Pick<RuntimeOptions, 'compactAtTokens'>
 
   constructor(private store: Store, readonly hub: ModelHub, readonly bus: Bus, options: RuntimeOptions = {}) {
@@ -128,6 +130,11 @@ export class AgentRuntime {
   /** Lets the domain answer `recall` for its own id prefixes (`tkt`, `trg`, `cnv`, ...). */
   registerResolver(prefix: string, resolve: (ref: string, page?: number) => string | undefined): void {
     this.resolvers.set(prefix, resolve)
+  }
+
+  /** Registers a generic read-time projection for replayed history (never mutates stored events). */
+  setHistoryProjector(project: (message: ModelMessage) => ModelMessage): void {
+    this.historyProjector = project
   }
 
   recall(ref: string, page?: number): string {
@@ -337,8 +344,9 @@ export class AgentRuntime {
     const rows = this.store.db.select().from(schema.sessionEvents)
       .where(and(eq(schema.sessionEvents.sessionId, sessionId), eq(schema.sessionEvents.kind, 'message'), gt(schema.sessionEvents.id, after)))
       .orderBy(asc(schema.sessionEvents.id)).all()
-    const messages = rows.map(r => r.payload as ModelMessage)
-    if (compaction) messages.unshift({ role: 'user', content: `<compacted_history>\n以下是此前对话的压缩摘要：\n${compaction.payload.summary}\n</compacted_history>` })
+    const project = this.historyProjector ?? ((message: ModelMessage) => message)
+    const messages = rows.map(r => project(r.payload as ModelMessage))
+    if (compaction) messages.unshift(project({ role: 'user', content: `<compacted_history>\n以下是此前对话的压缩摘要：\n${compaction.payload.summary}\n</compacted_history>` }))
     return messages
   }
 

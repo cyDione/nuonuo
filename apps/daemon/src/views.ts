@@ -1,6 +1,6 @@
 /** Shapes the domain for the web UI: ticket rows, a ticket's page with its worker transcript, and what waits for the owner. */
 import type { AgentRuntime } from '@nuonuo/agent-runtime'
-import { canGrant, cleanSpokenBubbles, sourceOfThread, STAGE_LABEL, type CredentialRequestView, type Engine, type Ticket, type TicketFollowupSummary } from '@nuonuo/core'
+import { canGrant, cleanSpokenBubbles, isCredentialApproval, projectSurfaceForRead, sanitizeTriggerForRead, sourceOfThread, STAGE_LABEL, type CredentialRequestView, type Engine, type NuonuoSurface, type Ticket, type TicketFollowupSummary } from '@nuonuo/core'
 import { schema, type Store } from '@nuonuo/db'
 import { desc, eq } from 'drizzle-orm'
 import {
@@ -10,6 +10,23 @@ import {
   type CurrentStep,
   type StepIconKind,
 } from './activity-runs'
+
+function projectSurfaceHolder(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value
+  const surface = (value as { surface?: NuonuoSurface }).surface
+  if (!surface) return value
+  return { ...(value as Record<string, unknown>), surface: projectSurfaceForRead(surface, 'ui') }
+}
+
+function projectReportForRead<T>(report: T): T {
+  if (!report || typeof report !== 'object') return report
+  const rec = report as unknown as Record<string, unknown>
+  const humanAction = rec.humanAction
+  if (!humanAction || typeof humanAction !== 'object') return report
+  const projected = projectSurfaceHolder(humanAction)
+  if (projected === humanAction) return report
+  return { ...rec, humanAction: projected } as unknown as T
+}
 
 const ENDED_STEP_CACHE_MAX = 500
 const endedStepCache = new Map<string, {
@@ -40,7 +57,7 @@ export function ticketView(
     currentStep = cached.currentStep
     iconKind = cached.iconKind
   } else {
-    const items = rtAgents ? transcript(rtAgents, t.sessionId) : []
+    const items = rtAgents ? transcript(rtAgents, t.sessionId, { lookupSurface: id => engine.surfaceForRead(id) }) : []
     const summary = summarizeTranscriptSteps(items, {
       workDir: t.directory,
       stage,
@@ -59,8 +76,10 @@ export function ticketView(
     }
   }
   const runningJobs = rtAgents && (!t.ended || isSessionRunning) ? rtAgents.jobs.running(t.sessionId).length : 0
+  const attention = (projectSurfaceHolder(t.attention) ?? null) as Ticket['attention']
+  const latestReport = projectReportForRead(t.latestReport)
   return {
-    approvals: approvals.map(a => ({ id: a.id, command: String(a.input.command ?? ''), reason: a.reason, risk: a.risk, createdAt: a.createdAt, card: (a.input.card as object | undefined) ?? null, standing: canGrant(a), credentialUse: Boolean(a.input.credentialUse || a.input.credentialWrite), ...(a.input._details ? { details: a.input._details as object } : {}) })),
+    approvals: approvals.map(a => ({ id: a.id, command: String(a.input.command ?? ''), reason: a.reason, risk: a.risk, createdAt: a.createdAt, card: (a.input.card as object | undefined) ?? null, standing: canGrant(a), credentialUse: Boolean(a.input.credentialUse || a.input.credentialWrite || a.input.credentialException), adminOnly: isCredentialApproval(a), ...(a.input._details ? { details: a.input._details as object } : {}) })),
     ...(credentialRequests.length ? { credentialRequests } : {}),
     id: t.id,
     kind: 'ticket' as 'ticket' | 'action',
@@ -72,8 +91,8 @@ export function ticketView(
     conversationId: engine.conversationOfThread(t.threadId) ?? null,
     source: sourceOfThread(t.threadId),
     directory: t.directory,
-    latestReport: t.latestReport,
-    attention: t.attention,
+    latestReport,
+    attention,
     attentionDeferredAt: engine.attentionDeferredAt(t.id),
     ended: t.ended,
     createdAt: t.createdAt,
@@ -98,7 +117,7 @@ export type TicketView = Omit<ReturnType<typeof ticketView>, 'attentionDeferredA
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…（共 ${s.length} 字符）` : s)
 
 /** A worker session's events as display items; tool outputs are clipped (the full text stays in the session log). */
-export function transcript(agents: AgentRuntime, sessionId: string, opts?: { store?: Store; recentLimit?: number }) {
+export function transcript(agents: AgentRuntime, sessionId: string, opts?: { store?: Store; recentLimit?: number; lookupSurface?: (surfaceId: string) => NuonuoSurface | undefined }) {
   const rawEvents = opts?.store && opts.recentLimit
     ? opts.store.db.select().from(schema.sessionEvents)
         .where(eq(schema.sessionEvents.sessionId, sessionId))
@@ -154,12 +173,12 @@ export function transcript(agents: AgentRuntime, sessionId: string, opts?: { sto
     }
     if (event.kind === 'compaction') { items.push({ id: `${event.id}`, kind: 'compaction', summary: event.payload.summary, at: event.at }); continue }
     const m = event.payload
-    if (m.role === 'user') { items.push({ id: `${event.id}`, kind: 'input', text: clip(String(m.content), 6_000), at: event.at }); continue }
+    if (m.role === 'user') { items.push({ id: `${event.id}`, kind: 'input', text: clip(sanitizeTriggerForRead({ text: String(m.content) }, opts?.lookupSurface).text, 6_000), at: event.at }); continue }
     const parts = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content
     parts.forEach((p: any, i: number) => {
       const id = `${event.id}.${i}`
-      if (p.type === 'text' && p.text) items.push({ id, kind: 'text', text: p.text, at: event.at })
-      else if (p.type === 'reasoning' && p.text) items.push({ id, kind: 'reasoning', text: clip(p.text, 4_000), at: event.at })
+      if (p.type === 'text' && p.text) items.push({ id, kind: 'text', text: sanitizeTriggerForRead({ text: p.text }, opts?.lookupSurface).text, at: event.at })
+      else if (p.type === 'reasoning' && p.text) items.push({ id, kind: 'reasoning', text: clip(sanitizeTriggerForRead({ text: p.text }, opts?.lookupSurface).text, 4_000), at: event.at })
       else if (p.type === 'tool-call') items.push({ id, kind: 'tool-call', callId: p.toolCallId, tool: p.toolName, input: p.input, ...(Array.isArray(p.input?.bubbles) ? { bubbles: cleanSpokenBubbles(p.input.bubbles) } : {}), at: event.at })
       else if (p.type === 'tool-result') {
         const v = p.output?.type === 'json' || p.output?.type === 'text' ? p.output.value : p.output?.type === 'error-text' || p.output?.type === 'error-json' ? { error: p.output.value } : p.output
@@ -172,6 +191,7 @@ export function transcript(agents: AgentRuntime, sessionId: string, opts?: { sto
 
 export function reportsOf(store: Store, ticketId: string) {
   return store.db.select().from(schema.reports).where(eq(schema.reports.ticketId, ticketId)).orderBy(desc(schema.reports.at)).limit(50).all()
+    .map(report => projectReportForRead(report))
 }
 
 /** What became of an event, in plain words for the activity log. */

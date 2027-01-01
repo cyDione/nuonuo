@@ -12,7 +12,9 @@ import {
   credentialApprovalScopes,
   credentialRequestGrantOptions,
   credentialTargetHosts,
+  hasAdminScope,
   isConflictError,
+  isCredentialApprovalItem,
   isCredentialRequestPending,
   isCredentialRequestSubmittable,
   type ApprovalDetails,
@@ -32,6 +34,12 @@ import { Button } from './ui'
 import { tx } from './i18n'
 
 const LazyHandoffModal = lazy(() => import('./handoff').then(m => ({ default: m.HandoffModal })))
+
+/** Reactive connection scopes in the browser; server-side rendering falls back to the current snapshot. */
+function useDeviceScopes(): readonly string[] {
+  if (typeof window === 'undefined') return getConnection().scopes
+  return useConnection().scopes
+}
 
 /** Synthesizes lightweight `Ticket` views from `/v1/approvals` when a paired client lacks `tasks:read`. */
 export function approvalsToTickets(approvals: readonly ApprovalItem[]): Ticket[] {
@@ -64,7 +72,11 @@ export function approvalsToTickets(approvals: readonly ApprovalItem[]): Ticket[]
       approvals: list.map(a => {
         const card = a.card ?? a.input?.card ?? null
         const standing = a.standing ?? a.input?.standing
-        const credentialUse = Boolean(a.credentialUse || a.input?.credentialUse)
+        const credentialUse = Boolean(a.credentialUse || a.input?.credentialUse || a.input?.credentialWrite || a.input?.credentialException
+          || a.input?.credentialId || a.input?.credential_id || a.tool === 'credential_fetch' || a.tool === 'browser_fill_credential')
+        const credentialWrite = Boolean(a.credentialWrite || a.input?.credentialWrite)
+        const credentialException = Boolean(a.credentialException || a.input?.credentialException)
+        const adminOnly = Boolean(a.adminOnly || credentialUse || credentialWrite || credentialException)
         return {
           id: a.id,
           command: a.command ?? a.input?.command ?? a.action ?? a.tool,
@@ -74,6 +86,9 @@ export function approvalsToTickets(approvals: readonly ApprovalItem[]): Ticket[]
           ...(card ? { card } : {}),
           ...(typeof standing === 'boolean' ? { standing } : {}),
           ...(credentialUse ? { credentialUse: true } : {}),
+          ...(credentialWrite ? { credentialWrite: true } : {}),
+          ...(credentialException ? { credentialException: true } : {}),
+          ...(adminOnly ? { adminOnly: true } : {}),
           ...(a.status ? { status: a.status } : {}),
           ...(a.details ? { details: a.details } : {}),
         }
@@ -321,7 +336,7 @@ const credentialTargetConnection = (t: CredentialTarget): string => {
 }
 
 const credentialStatusLabel = (status: string): string =>
-  status === 'submitted' ? tx('已保存') : status === 'cancelled' ? tx('已取消') : status === 'expired' ? tx('已过期') : tx('待填写')
+  status === 'submitted' ? tx('已安全保存') : status === 'cancelled' ? tx('已取消') : status === 'expired' ? tx('已过期') : tx('待填写')
 
 /**
  * A hard-coded secure credential input card, physically separate from `SurfaceView` and chat Markdown. It submits only
@@ -329,13 +344,14 @@ const credentialStatusLabel = (status: string): string =>
  */
 export function CredentialRequestCard({ request }: { request: CredentialRequestView }) {
   const qc = useQueryClient()
-  const scopes = useConnection().scopes
+  const scopes = useDeviceScopes()
   const [resolved, setResolved] = useState<CredentialRequestView | null>(null)
   const [secret, setSecret] = useState('')
   const [showSecret, setShowSecret] = useState(false)
   const [account, setAccount] = useState(request.accountPreset ?? '')
   const [grant, setGrant] = useState<CredentialGrantScope>('once')
   const [error, setError] = useState<string | null>(null)
+  const [conflict, setConflict] = useState(false)
   const view = resolved ?? request
 
   useEffect(() => {
@@ -345,9 +361,15 @@ export function CredentialRequestCard({ request }: { request: CredentialRequestV
     setAccount(request.accountPreset ?? '')
     setGrant('once')
     setError(null)
+    setConflict(false)
   }, [request.id])
   useEffect(() => {
-    if (!isCredentialRequestPending(view)) setSecret('')
+    if (!isCredentialRequestPending(view)) {
+      setSecret('')
+      setAccount('')
+      setShowSecret(false)
+      setConflict(false)
+    }
   }, [view.status])
 
   const refreshAll = () => {
@@ -361,8 +383,10 @@ export function CredentialRequestCard({ request }: { request: CredentialRequestV
     if (isConflictError(e)) {
       // Another device already submitted or the request expired: drop the typed secret and sync to the server state.
       setSecret('')
+      setAccount('')
       setShowSecret(false)
       setError(null)
+      setConflict(true)
       refreshAll()
       return
     }
@@ -374,6 +398,7 @@ export function CredentialRequestCard({ request }: { request: CredentialRequestV
     onSuccess: r => {
       setResolved(r.request)
       setSecret('')
+      setAccount('')
       setShowSecret(false)
       refreshAll()
     },
@@ -384,6 +409,7 @@ export function CredentialRequestCard({ request }: { request: CredentialRequestV
     onSuccess: r => {
       setResolved(r.request)
       setSecret('')
+      setAccount('')
       setShowSecret(false)
       refreshAll()
     },
@@ -395,9 +421,11 @@ export function CredentialRequestCard({ request }: { request: CredentialRequestV
       <div className="flex items-center gap-2 text-sm font-semibold">
         <Tile>{view.status === 'submitted' ? <CheckCircle2 size={15} /> : <KeyRound size={15} />}</Tile>
         <span className="min-w-0 flex-1 break-words">{view.title}</span>
-        <span className="shrink-0 text-xs font-medium text-muted">{credentialStatusLabel(view.status)}</span>
+        {view.status !== 'submitted' && <span className="shrink-0 text-xs font-medium text-muted">{credentialStatusLabel(view.status)}</span>}
       </div>
-      <div className="mt-1.5 text-sm break-words text-muted">{view.resolvedSummary ?? view.reason}</div>
+      <div className="mt-1.5 text-sm break-words text-muted">
+        {view.status === 'submitted' ? tx('已安全保存') : view.reason}
+      </div>
       {view.target.type === 'vault' && view.grantScope && <div className="mt-1 text-xs text-faint">
         {tx('授权范围：{0}', view.grantScope === 'always' ? tx('永久允许') : tx('仅本次'))}
       </div>}
@@ -414,6 +442,14 @@ export function CredentialRequestCard({ request }: { request: CredentialRequestV
       <dt className="text-faint">{tx('目标类型')}</dt><dd className="min-w-0 break-words font-medium text-fg">{credentialTargetKind(target)}</dd>
     </dl>
   </div>
+
+  if (conflict) {
+    return <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">
+      <div className="flex items-center gap-2 text-sm font-semibold"><Tile><KeyRound size={15} /></Tile><span className="min-w-0 flex-1 break-words">{view.title}</span></div>
+      {facts}
+      <div className="mt-3 rounded-xl bg-sunken px-3 py-2.5 text-xs text-muted">{tx('正在同步最新状态…')}</div>
+    </div>
+  }
 
   if (!isCredentialRequestSubmittable(view, scopes)) {
     return <div className="max-w-xl rounded-[22px] bg-card px-5 py-4">
@@ -478,6 +514,9 @@ export function CredentialRequestCard({ request }: { request: CredentialRequestV
 /** Credential-use confirmation: 「仅本次」 / 「永久允许」 (hidden for external writes and spending) / 「取消」. */
 function CredentialUseCard({ a, onLearned }: { a: Ticket['approvals'][number]; onLearned?: ((l: Learned) => void) | undefined }) {
   const qc = useQueryClient()
+  const deviceScopes = useDeviceScopes()
+  const isAdmin = hasAdminScope(deviceScopes)
+  const adminBlocked = isCredentialApprovalItem(a) ? !isAdmin : Boolean(a.adminOnly) && !isAdmin
   const [done, setDone] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const scopes = credentialApprovalScopes(a)
@@ -509,12 +548,14 @@ function CredentialUseCard({ a, onLearned }: { a: Ticket['approvals'][number]; o
     <ApprovalFacts details={a.details} />
     {!a.details && <pre className="mt-2 overflow-x-auto rounded-xl bg-sunken px-3 py-2 font-mono text-xs whitespace-pre-wrap">{a.command}</pre>}
     {error && <div className="mt-2 text-xs text-danger">{error}</div>}
-    <div className="mt-3 flex flex-wrap gap-1.5">
-      <Button size="sm" variant="primary" disabled={decide.isPending || done} onClick={() => decide.mutate({ approve: true, scope: 'once' })}>{done ? tx('已提交') : tx('仅本次')}</Button>
-      {canAlways && !done && <Button size="sm" disabled={decide.isPending} title={tx('仅限绑定域名，外部写操作与付款仍需确认')} onClick={() => decide.mutate({ approve: true, scope: 'always' })}>{tx('永久允许')}</Button>}
-      {!done && <Button size="sm" variant="ghost" disabled={decide.isPending} onClick={() => decide.mutate({ approve: false })}>{tx('取消')}</Button>}
-    </div>
-    {canAlways && !done && <div className="mt-1.5 text-xs leading-5 text-faint">{tx('永久允许仅限绑定域名读取或登录填表，外部写操作与付款仍需确认。')}</div>}
+    {adminBlocked
+      ? <div className="mt-3 rounded-xl bg-sunken px-3 py-2.5 text-xs text-muted">{tx('请在管理员设备确认此凭据操作')}</div>
+      : <div className="mt-3 flex flex-wrap gap-1.5">
+        <Button size="sm" variant="primary" disabled={decide.isPending || done} onClick={() => decide.mutate({ approve: true, scope: 'once' })}>{done ? tx('已提交') : tx('仅本次')}</Button>
+        {canAlways && !done && <Button size="sm" disabled={decide.isPending} title={tx('仅限绑定域名，外部写操作与付款仍需确认')} onClick={() => decide.mutate({ approve: true, scope: 'always' })}>{tx('永久允许')}</Button>}
+        {!done && <Button size="sm" variant="ghost" disabled={decide.isPending} onClick={() => decide.mutate({ approve: false })}>{tx('取消')}</Button>}
+      </div>}
+    {!adminBlocked && canAlways && !done && <div className="mt-1.5 text-xs leading-5 text-faint">{tx('永久允许仅限绑定域名读取或登录填表，外部写操作与付款仍需确认。')}</div>}
   </div>
 }
 
@@ -524,6 +565,8 @@ function CredentialUseCard({ a, onLearned }: { a: Ticket['approvals'][number]; o
  */
 export function NeedsYou({ t, hideSurface, hideCredentialIds, onAnswer, onEdit, onLearned, onDefer }: { t: Ticket; hideSurface?: boolean; hideCredentialIds?: ReadonlySet<string>; onAnswer(text: string, ticketId: string): void; onEdit?(text: string): void; onLearned?(l: Learned): void; onDefer?: ((ticketId: string) => void) | undefined }) {
   const qc = useQueryClient()
+  const deviceScopes = useDeviceScopes()
+  const isAdmin = hasAdminScope(deviceScopes)
   const refresh = () => { qc.invalidateQueries({ queryKey: ['tickets'] }); qc.invalidateQueries({ queryKey: ['approvals'] }) }
   const decide = useMutation({ mutationFn: (v: { id: string; approve: boolean; note?: string; scope?: Scope }) => api.post<Decided>(`/approvals/${v.id}`, { approve: v.approve, ...(v.note ? { note: v.note } : {}), ...(v.scope ? { scope: v.scope } : {}) }),
     onSuccess: (r, v) => {
@@ -542,10 +585,19 @@ export function NeedsYou({ t, hideSurface, hideCredentialIds, onAnswer, onEdit, 
     ? <div className="space-y-2">{cards.map(r => <CredentialRequestCard key={r.id} request={r} />)}{node}</div>
     : node
 
-  if (t.approvals[0]?.card) return withCards(renderApprovalCard(t, { onEdit, onLearned }))
+  const firstApproval = t.approvals[0]
+  if (firstApproval && isCredentialApprovalItem(firstApproval)) {
+    return withCards(<CredentialUseCard a={firstApproval} onLearned={onLearned} />)
+  }
+  if (firstApproval?.card) return withCards(renderApprovalCard(t, { onEdit, onLearned }))
   if (t.approvals.length) {
     const a = t.approvals[0]!
-    if (a.credentialUse) return withCards(<CredentialUseCard a={a} onLearned={onLearned} />)
+    if (a.adminOnly && !isAdmin) return withCards(shell(<>
+      <div className="flex items-center gap-2 text-sm font-semibold"><Tile><ShieldAlert size={15} /></Tile>{tx('此操作需要确认')}</div>
+      <div className="mt-2 text-sm text-pretty text-muted">{a.reason}</div>
+      <ApprovalFacts details={a.details} />
+      <div className="mt-3 rounded-xl bg-sunken px-3 py-2.5 text-xs text-muted">{tx('请在管理员设备确认此凭据操作')}</div>
+    </>))
     return withCards(shell(<>
       <div className="flex items-center gap-2 text-sm font-semibold"><Tile><ShieldAlert size={15} /></Tile>{tx('此操作需要确认')}{a.risk === 'destructive' ? tx('（不可撤销）') : ''}</div>
       <div className="mt-2 text-sm text-pretty text-muted">{a.reason}</div>
@@ -672,7 +724,7 @@ export function renderApprovalCard(
  */
 function ApprovalCardView({ t, onEdit, onLearned }: { t: Ticket; onEdit?: ((text: string) => void) | undefined; onLearned?: ((l: Learned) => void) | undefined }) {
   const a = t.approvals[0]!
-  if (a.credentialUse) return <CredentialUseCard a={a} onLearned={onLearned} />
+  if (isCredentialApprovalItem(a)) return <CredentialUseCard a={a} onLearned={onLearned} />
   return <PlainApprovalCardView t={t} onEdit={onEdit} onLearned={onLearned} />
 }
 

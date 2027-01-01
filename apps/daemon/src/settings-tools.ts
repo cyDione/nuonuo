@@ -583,6 +583,8 @@ export function settingsTools(deps: SettingsToolsDeps): ToolSet {
         authConfig: v.authConfig,
         policy: v.policy,
         hasSecret: v.hasSecret,
+        secretReadable: false,
+        secretAccess: 'host_only',
         lastUsedAt: v.lastUsedAt,
         updatedAt: v.updatedAt,
       }))

@@ -1,0 +1,10 @@
+{"file": ".trellis/tasks/12-31-credential-card-secret-boundary/research/surface-secret-audit.md", "reason": "逐点核对截图泄露路径、历史回读投影、exportAll 导出与 /v1/approvals/:id 权限触点"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨包依赖方向、协议兼容性与双语门禁"}
+{"file": ".trellis/spec/core/backend/voice-structured-surface.md", "reason": "核验 Surface 禁收秘密、非敏感表单功能保留与完成态折叠契约"}
+{"file": ".trellis/spec/core/backend/security-and-memory.md", "reason": "核验凭据库秘密不可读、例外代用单次审批与零批量取密边界"}
+{"file": ".trellis/spec/core/backend/quality-guidelines.md", "reason": "核验真实模型入参捕获测试、pnpm eval 与跨端一致性"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "核验 /v1/approvals/:id 凭据/例外代用仅限 admin 且保留普通非凭据 approvals"}
+{"file": ".trellis/spec/daemon/backend/quality-guidelines.md", "reason": "核验 harness.test.ts、web-types.test.ts、SSE 与 exportAll 脱敏测试"}
+{"file": ".trellis/spec/web/frontend/component-and-surface.md", "reason": "核验 SurfaceView 与 CredentialRequestCard 完成态/历史态 DOM 零残留及诚实提示"}
+{"file": ".trellis/spec/web/frontend/type-safety-and-i18n.md", "reason": "核验中英双语翻译对齐与单行镜像类型"}
+{"file": ".trellis/spec/web/frontend/quality-guidelines.md", "reason": "核验静态渲染测试与 375x812 隔离浏览器验收"}

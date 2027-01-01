@@ -16,9 +16,9 @@ import { proactiveSettings, saveProactiveSettings } from './proactive'
 import type { Memory, MemoryTrust } from './memory'
 import { sandboxApplies, sandboxCommand, type SandboxMount } from './sandbox'
 import { spending, type GateDecision, type Reviewer } from './review'
-import { credentialTargetSchema, executeCredentialFetch, scrubSecrets, validateCredentialUrl, isWriteMethod, type CredentialRow, type CredentialVault } from './credentials'
+import { credentialTargetSchema, detectSecretReadClaim, executeCredentialFetch, scrubSecrets, validateCredentialUrl, isWriteMethod, type CredentialRow, type CredentialVault } from './credentials'
 import { shouldBypassVoice, VoiceRenderer } from './voice'
-import { SurfaceBriefSchema, synthesizeSurface, validateSurface, type NuonuoSurface } from './surface'
+import { containsSecretSignal, detectSensitiveSurface, isSensitiveSurfaceBrief, projectSurfaceForRead, sanitizeHistoryMessage, sanitizeTriggerForRead, SurfaceBriefSchema, synthesizeSurface, validateSurface, type NuonuoSurface } from './surface'
 
 const CONTEXT_MESSAGES = 10
 /** Lightweight compaction threshold cap for the persistent router session so casual chats stay fast and lean. */
@@ -97,8 +97,11 @@ export interface AgentExtensions {
 
 export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engine, ext: AgentExtensions = {}): { reportedThisTurn: Set<string> } {
   const reportedThisTurn = new Set<string>()
-  const voiceRenderer = ext.voice ?? new VoiceRenderer(store, () => runtime.hub)
+  const voiceRenderer = ext.voice ?? new VoiceRenderer(store, () => runtime.hub, id => engine.surfaceForRead(id))
   runtime.createSession('router', 'router', { id: ROUTER_SESSION })
+  // Read-time projection for replayed session history (never mutates stored events): legacy surface-action wrappers
+  // and their adjacent summaries are redacted before any model step sees them.
+  runtime.setHistoryProjector(message => sanitizeHistoryMessage(message, id => engine.surfaceForRead(id)))
 
   // Extensions may share a tool across roles and turns. Only replace entries in this step's tool map.
   type Execute = NonNullable<ToolSet[string]['execute']>
@@ -160,19 +163,43 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
 
   const conversationTitle = (id: string) => store.db.select({ t: schema.conversations.title }).from(schema.conversations).where(eq(schema.conversations.id, id)).get()?.t ?? ''
 
+  /** Lookup a stored Surface by id (message meta or ticket attention) for read-time redaction. */
+  const lookupSurface = (surfaceId: string): NuonuoSurface | undefined => engine.surfaceForRead(surfaceId)
+  const sanitizeText = (text: string) => sanitizeTriggerForRead({ text }, lookupSurface).text
+
   /** Recent messages of a conversation as compact lines (Inline & Spill: long ones clipped, full text via recall). */
   const recent = (conversationId: string, before?: number, n = CONTEXT_MESSAGES) => {
     const rows = store.db.select().from(schema.messages).where(eq(schema.messages.conversationId, conversationId))
       .orderBy(desc(schema.messages.createdAt)).limit(n + 1).all().filter(m => before === undefined || m.createdAt < before).slice(0, n).reverse()
     return rows.map(m => {
       if (m.role === 'event') return ''
-      const meta = m.meta as { actor?: string; source?: string; surface?: NuonuoSurface; attachments?: { id: string; name: string }[]; result?: { files?: { id: string; name: string }[] } }
+      const meta = m.meta as { actor?: string; source?: string; surface?: NuonuoSurface; credentialRequestId?: string; attachments?: { id: string; name: string }[]; result?: { files?: { id: string; name: string }[] } }
       const actor = meta.actor
       const who = m.role === 'user' ? (actor && actor !== 'owner' ? `${actor} (${meta.source})` : 'owner') : 'agent'
-      const cardRes = meta.surface?.resolution ? ` [owner submitted card: ${meta.surface.resolution.summary} ${JSON.stringify(meta.surface.resolution.values)}]` : ''
+      let cardRes = ''
+      const rawSurface = meta.surface
+      if (rawSurface?.resolution) {
+        const detection = detectSensitiveSurface(rawSurface, rawSurface.resolution.values)
+        if (detection.hasSensitiveInput) {
+          const safeValues: Record<string, unknown> = {}
+          for (const [key, value] of Object.entries(rawSurface.resolution.values ?? {})) {
+            if (!detection.sensitiveBinds.includes(key)) safeValues[key] = value
+          }
+          cardRes = ` [owner submitted card: secret_redacted=true ${JSON.stringify(safeValues)}]`
+        } else {
+          const projected = projectSurfaceForRead(rawSurface, 'model')
+          cardRes = projected.resolution ? ` [owner submitted card: ${projected.resolution.summary} ${JSON.stringify(projected.resolution.values)}]` : ''
+        }
+      }
+      const credentialRequestId = typeof meta.credentialRequestId === 'string' ? meta.credentialRequestId : undefined
+      const credentialRow = credentialRequestId
+        ? store.db.select({ id: schema.credentialRequests.id, status: schema.credentialRequests.status }).from(schema.credentialRequests)
+          .where(eq(schema.credentialRequests.id, credentialRequestId)).get()
+        : undefined
+      const credentialTag = credentialRow ? ` [credential card ${credentialRow.id}: status=${credentialRow.status}, secret_readable=false]` : ''
       const msgFiles = meta.attachments?.length ? meta.attachments : meta.result?.files
       const fileTag = msgFiles?.length ? ` [files: ${msgFiles.map(f => `${f.name} (${f.id})`).join(', ')}]` : ''
-      return `  ${who}${m.triggerId ? ` (${m.triggerId})` : ''}: ${clip(m.content.replace(/\s+/g, ' '), 300)}${fileTag}${cardRes}`
+      return `  ${who}${m.triggerId ? ` (${m.triggerId})` : ''}: ${clip(sanitizeText(m.content).replace(/\s+/g, ' '), 300)}${fileTag}${cardRes}${credentialTag}`
     }).filter(Boolean).join('\n')
   }
 
@@ -199,13 +226,13 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       info ? `thread: ${info}` : '',
       cnv ? `recent context:\n${recent(cnv, trigger.at) || '  （新对话）'}` : '',
       tasks ? `tasks in this conversation:\n${tasks}` : '',
-      `text:\n${trigger.text}`, `</${tag}>`].filter(Boolean).join('\n')
+      `text:\n${sanitizeText(trigger.text)}`, `</${tag}>`].filter(Boolean).join('\n')
   }
 
   runtime.registerResolver('tkt', ref => { try { return engine.describeTicket(engine.ticket(ref)) } catch { return undefined } })
   runtime.registerResolver('trg', ref => {
     const t = store.db.select().from(schema.triggers).where(eq(schema.triggers.id, ref)).get()
-    return t && `<trigger id="${t.id}" source="${t.source}" from="${t.actor}" thread="${t.threadId}" conversation="${engine.conversationOfThread(t.threadId) ?? ''}" at="${new Date(t.at).toISOString()}" disposition='${JSON.stringify(t.disposition)}'>\n${t.text}\n</trigger>`
+    return t && `<trigger id="${t.id}" source="${t.source}" from="${t.actor}" thread="${t.threadId}" conversation="${engine.conversationOfThread(t.threadId) ?? ''}" at="${new Date(t.at).toISOString()}" disposition='${JSON.stringify(t.disposition)}'>\n${sanitizeText(t.text)}\n</trigger>`
   })
   runtime.registerResolver('cnv', (ref, page = 1) => {
     const rows = store.db.select().from(schema.messages).where(eq(schema.messages.conversationId, ref)).orderBy(asc(schema.messages.createdAt)).all()
@@ -217,7 +244,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     // Page 1 is the most recent.
     const slice = rows.slice(Math.max(0, rows.length - p * per), rows.length - (p - 1) * per)
     return `<conversation id="${ref}" title="${conversationTitle(ref)}" page="${p}/${pages}">\n${slice.map(m =>
-      m.role === 'event' ? `[task card ${m.ticketId}]` : `${m.role === 'user' ? ((m.meta as { actor?: string }).actor ?? 'owner') : 'agent'}${m.triggerId ? ` (${m.triggerId})` : ''}: ${clip(m.content, 2_000)}`).join('\n')}\n</conversation>`
+      m.role === 'event' ? `[task card ${m.ticketId}]` : `${m.role === 'user' ? ((m.meta as { actor?: string }).actor ?? 'owner') : 'agent'}${m.triggerId ? ` (${m.triggerId})` : ''}: ${clip(sanitizeText(m.content), 2_000)}`).join('\n')}\n</conversation>`
   })
 
   // Chain of recall (article §3.3): trigger → thread → task → session → another thread.
@@ -231,7 +258,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
       ext.threadInfo?.(ref) ?? '',
       tasks.length ? `work on this thread: ${tasks.map(t => `${t.id} "${t.title}" ${t.ended ? `ended:${t.ended.outcome}` : engine.stage(t)} session=${t.sessionId}`).join('; ')}` : '',
       'events (oldest first):',
-      ...events.map(e => `- ${e.id} ${new Date(e.at).toISOString()} ${e.actor}${e.human ? '' : ' (bot)'}: ${clip(e.text.replace(/\s+/g, ' '), 300)}`),
+      ...events.map(e => `- ${e.id} ${new Date(e.at).toISOString()} ${e.actor}${e.human ? '' : ' (bot)'}: ${clip(sanitizeText(e.text).replace(/\s+/g, ' '), 300)}`),
       '</thread>'].filter(Boolean).join('\n')
   })
   runtime.registerResolver('ses', (ref, page = 1) => {
@@ -247,9 +274,9 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     for (const e of runtime.events(ref)) {
       if (e.kind !== 'message') continue
       const m = e.payload
-      if (typeof m.content === 'string') { lines.push(`${m.role}: ${clipKeepingBlobs(m.content, 600)}`); continue }
+      if (typeof m.content === 'string') { lines.push(`${m.role}: ${clipKeepingBlobs(sanitizeText(m.content), 600)}`); continue }
       for (const p of m.content as any[]) {
-        if (p.type === 'text' && p.text) lines.push(`${m.role}: ${clipKeepingBlobs(p.text, 600)}`)
+        if (p.type === 'text' && p.text) lines.push(`${m.role}: ${clipKeepingBlobs(sanitizeText(p.text), 600)}`)
         else if (p.type === 'tool-call') lines.push(`→ ${p.toolName} ${clip(JSON.stringify(p.input), 240)}`)
         else if (p.type === 'tool-result') lines.push(`  ↳ ${clipKeepingBlobs(JSON.stringify(p.output?.value ?? p.output) ?? '', 300)}`)
       }
@@ -392,7 +419,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           detailed: z.boolean().optional().describe('Only when the owner explicitly asked for a long, detailed answer in chat'),
           open: OpenLink.optional().describe('A 带你去 chip under the message that opens a place in the app, when the owner asked where something is or needs to change a setting'),
           card: ChatCard.optional().describe('ONLY when a task hit "macOS 还没允许访问": a system card that opens macOS Privacy Settings at that app'),
-          surface_brief: SurfaceBriefSchema.optional().describe('Optional generative UI card under the message (for a day\'s schedule, a reminder, a place, a structured comparison, or an interactive choice/form; never for spending or shell approvals)'),
+          surface_brief: SurfaceBriefSchema.optional().describe('Optional generative UI card under the message (for a day\'s schedule, a reminder, a place, a structured comparison, or an interactive choice/form; never for spending or shell approvals; NEVER use an ordinary card to collect passwords, API keys or tokens — use request_credential instead)'),
           surface_id: z.string().optional().describe('Optional surfaceId returned by a plugin tool in this turn'),
           credential_request_id: z.string().optional().describe('Optional crq_* id returned by request_credential in this turn; binds the secure credential input card under this message'),
         }),
@@ -400,6 +427,9 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           const cleanedBubbles = bubbles?.length ? cleanSpokenBubbles(bubbles) : undefined
           const bodyText = cleanedBubbles?.length ? cleanedBubbles.join('\n') : (text ?? '').trim()
           if (!bodyText && !files?.length) return { ok: false, error: 'Provide non-empty bubbles, text, or files' }
+          if (detectSecretReadClaim(bodyText)) {
+            return { ok: false, code: 'secret_unreadable', secret_readable: false, error: '你无法读取主人的密码、API Key 或令牌，也不要声称已收到或读到密钥；请如实说明凭据只在宿主侧使用。' }
+          }
           const conversationId = conversation_id ?? (ticket_id ? engine.conversationOfTicket(ticket_id) : undefined)
           if (!conversationId) return { ok: false, error: 'conversation_id is required without ticket_id' }
           const requestedCredentialId = credential_request_id ?? turnCredentialRequests.get(engine)
@@ -408,6 +438,22 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             const row = store.db.select().from(schema.credentialRequests).where(eq(schema.credentialRequests.id, requestedCredentialId)).get()
             if (!row || row.conversationId !== conversationId) return { ok: false, error: 'No credential request with this id in this conversation.' }
             credentialRequestId = row.id
+          }
+          let effectiveBrief = surface_brief
+          let effectiveSurfaceId = surface_id
+          const pluginSurfaceCandidate = surface_id ? turnPluginSurfaces.get(surface_id) : undefined
+          const sensitiveBrief = Boolean(surface_brief && isSensitiveSurfaceBrief(surface_brief))
+          const sensitivePluginSurface = Boolean(pluginSurfaceCandidate && detectSensitiveSurface(pluginSurfaceCandidate).hasSensitiveInput)
+          if (sensitiveBrief || sensitivePluginSurface) {
+            if (!credentialRequestId) {
+              return {
+                ok: false,
+                code: 'surface_secret_forbidden',
+                error: '普通交互卡片禁止收集密码、API Key 或 Token。若已知确切服务与绑定域名（或已注册来源/插件/MCP 密钥字段）且当前为主人直聊，请改调 request_credential；若无法确定绑定目标，请改用 reply 附带 open: { route: "settings/credentials", label: "打开凭据" }（或 settings/providers、settings/sources、settings/mcp）引导主人手动配置。',
+              }
+            }
+            if (sensitiveBrief) effectiveBrief = undefined
+            if (sensitivePluginSurface) effectiveSurfaceId = undefined
           }
           if (!ticket_id && !files?.length) {
             const undelivered = engine.undeliveredTickets(conversationId)
@@ -439,7 +485,10 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           let finalText = bodyText
           let finalBubbles = forceSingleBubble ? undefined : cleanedBubbles
           let earlyMessageId: string | undefined
-          const canStreamFirstBubble = isChat && source === 'webchat' && !detailed && !forceSingleBubble && !surface_brief && !surface_id
+          // Early first-bubble streaming is disabled whenever the draft mentions secrets, so the claim guard can reject
+          // before any write; for ordinary chat the first bubble is validated before it is persisted.
+          const canStreamFirstBubble = isChat && source === 'webchat' && !detailed && !forceSingleBubble
+            && !effectiveBrief && !effectiveSurfaceId && !containsSecretSignal(bodyText)
           if (isChat && !detailed && bodyText) {
             const rendered = await voiceRenderer.render({
               conversationId,
@@ -451,6 +500,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
               detailed,
               ...(canStreamFirstBubble ? {
                 onFirstBubble: (firstBubble: string) => {
+                  if (detectSecretReadClaim(firstBubble)) return
                   earlyMessageId = engine.reply({
                     conversationId,
                     text: firstBubble,
@@ -472,6 +522,17 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
           if (forceSingleBubble) {
             finalBubbles = undefined
           }
+          if (detectSecretReadClaim(finalText)) {
+            if (earlyMessageId) {
+              // Never reject after an early bubble was already persisted: replace it with a safe message instead.
+              const safe = '我无法读取你的密码、API Key 或令牌。'
+              engine.updateReplyBubbles(earlyMessageId, [safe])
+              finalText = safe
+              finalBubbles = [safe]
+            } else {
+              return { ok: false, code: 'secret_unreadable', secret_readable: false, error: '你无法读取主人的密码、API Key 或令牌，也不要声称已收到或读到密钥；请如实说明凭据只在宿主侧使用。' }
+            }
+          }
           let messageId: string
           if (earlyMessageId) {
             if (finalBubbles && finalBubbles.length > 1) {
@@ -479,9 +540,9 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             }
             messageId = earlyMessageId
           } else {
-            let surface: NuonuoSurface | undefined = surface_id ? turnPluginSurfaces.get(surface_id) : undefined
-            if (!surface && surface_brief) {
-              surface = await synthesizeSurface(runtime.hub, 'router', surface_brief, { ref: conversationId })
+            let surface: NuonuoSurface | undefined = effectiveSurfaceId ? turnPluginSurfaces.get(effectiveSurfaceId) : undefined
+            if (!surface && effectiveBrief) {
+              surface = await synthesizeSurface(runtime.hub, 'router', effectiveBrief, { ref: conversationId })
             }
             messageId = engine.reply({ conversationId, text: finalText, ...(finalBubbles ? { bubbles: finalBubbles } : {}), ...(files?.length ? { files } : {}), callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}), ...(reply_to ? { replyTo: reply_to } : {}),
               ...(open || card || surface || credentialRequestId ? { extra: { ...(open ? { open } : {}), ...(card ? { card } : {}), ...(surface ? { surface } : {}), ...(credentialRequestId ? { credentialRequestId } : {}) } } : {}) })
@@ -528,6 +589,9 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         inputSchema: z.object({ text: z.string().min(1), ticket_id: z.string().optional().describe('The work it is about') }),
         execute: async ({ text, ticket_id }, { toolCallId }) => {
           if (chatLength(text) > CHAT_LIMIT) return { ok: false, error: `Not sent: chat messages must stay under ${CHAT_LIMIT} words.` }
+          if (detectSecretReadClaim(text)) {
+            return { ok: false, code: 'secret_unreadable', secret_readable: false, error: '你无法读取主人的密码、API Key 或令牌，也不要声称已收到或读到密钥；请如实说明凭据只在宿主侧使用。' }
+          }
           return { ok: true, message_id: engine.reply({ conversationId: engine.mainConversation(), text, callId: toolCallId, ...(ticket_id ? { ticketId: ticket_id } : {}) }), delivered: text.trim() }
         },
       }),
@@ -648,7 +712,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
     const rows = store.db.select().from(schema.triggers).where(inArray(schema.triggers.id, triggerIds)).all()
     if (!rows.length) return ''
     try {
-      const block = await ext.inlineContext(rows.map(r => r.text).join('\n').slice(0, 4_000), engine.scopeOfThread(rows.at(-1)!.threadId))
+      const block = await ext.inlineContext(rows.map(r => sanitizeText(r.text)).join('\n').slice(0, 4_000), engine.scopeOfThread(rows.at(-1)!.threadId))
       return block ? `\n\n${block}` : ''
     } catch { return '' }
   }
@@ -747,6 +811,13 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             files: z.array(z.string()).max(20).optional().describe('Deliverable files the work produced (paths relative to the working directory); automatically attached to the assistant\'s chat reply and saved in the file library'),
           }),
           execute: async ({ status, summary, human_action, files }) => {
+            const claimText = [summary, human_action?.question, ...(human_action?.options ?? [])].filter(Boolean).join('\n')
+            if (detectSecretReadClaim(claimText)) {
+              return { ok: false, code: 'secret_unreadable', secret_readable: false, error: '你无法读取主人的密码、API Key 或令牌，也不要声称已收到或读到密钥；请如实说明凭据只在宿主侧使用。' }
+            }
+            if (status === 'waiting' && human_action?.surface_brief && isSensitiveSurfaceBrief(human_action.surface_brief)) {
+              return { ok: false, code: 'surface_secret_forbidden', error: '普通交互卡片禁止收集密码、API Key 或 Token。已知绑定目标请改调 request_credential 并结束本轮；无法安全确定目标时请用纯文本说明并引导主人在设置页或通过浏览器接管手动完成。' }
+            }
             let humanAction: { question: string; options?: string[]; surface?: NuonuoSurface; recommended?: string; reason?: string } | undefined
             if (human_action) {
               const surface = status === 'waiting' && human_action.surface_brief
@@ -839,7 +910,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             info ? `thread: ${info}` : `thread: ${t.threadId}`,
             `why the owner's strategy picked it: ${(t.mandate as Mandate).reason ?? ''}`,
             otherWork(t),
-            `the event (not addressed to the assistant):\n${origin.map(o => `(${o.id}, ${o.source} @${o.actor}${o.human ? '' : ' bot'}) ${o.text}`).join('\n\n')}`,
+            `the event (not addressed to the assistant):\n${origin.map(o => `(${o.id}, ${o.source} @${o.actor}${o.human ? '' : ' bot'}) ${sanitizeText(o.text)}`).join('\n\n')}`,
             '</assignment>'].filter(Boolean).join('\n')
         }
         if (p.reason === 'start') {
@@ -852,7 +923,7 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
             t.note ? `routing note: ${t.note}` : '',
             cnv ? `conversation context before the request:\n${recent(cnv, origin[0]?.at) || '  （无）'}` : '',
             otherWork(t),
-            `original request from the owner:\n${origin.map(o => `(${o.id}${o.source !== 'webchat' ? `, ${o.source} @${o.actor}` : ''}) ${o.text}`).join('\n\n')}`,
+            `original request from the owner:\n${origin.map(o => `(${o.id}${o.source !== 'webchat' ? `, ${o.source} @${o.actor}` : ''}) ${sanitizeText(o.text)}`).join('\n\n')}`,
             '</assignment>'].filter(Boolean).join('\n')
         }
         if (p.reason === 'resume') return `<resume task_id="${t.id}">任务因主人的新消息恢复（见下一条）。</resume>`
@@ -864,9 +935,9 @@ export function registerAgents(store: Store, runtime: AgentRuntime, engine: Engi
         if (trigger && (trigger.source !== 'webchat' || trigger.actor !== 'owner')) {
           if (!engine.isOwnerTrigger(trigger.id)) engine.taint(sessionId)
           const url = (trigger.meta as { url?: string }).url
-          return `<message trigger_id="${p.triggerId}" source="${trigger.source}" from="${trigger.actor}"${trigger.human ? '' : ' bot="true"'}${url ? ` url="${url}"` : ''}${p.note ? ` routing_note="${String(p.note).replace(/"/g, "'")}"` : ''}>\n${trigger.text}\n</message>`
+          return `<message trigger_id="${p.triggerId}" source="${trigger.source}" from="${trigger.actor}"${trigger.human ? '' : ' bot="true"'}${url ? ` url="${url}"` : ''}${p.note ? ` routing_note="${String(p.note).replace(/"/g, "'")}"` : ''}>\n${sanitizeText(trigger.text)}\n</message>`
         }
-        return `<owner_message trigger_id="${p.triggerId}"${p.note ? ` routing_note="${String(p.note).replace(/"/g, "'")}"` : ''}>\n${trigger?.text ?? ''}\n</owner_message>`
+        return `<owner_message trigger_id="${p.triggerId}"${p.note ? ` routing_note="${String(p.note).replace(/"/g, "'")}"` : ''}>\n${sanitizeText(trigger?.text ?? '')}\n</owner_message>`
       }
       case 'note': return `<note from="${p.from ?? 'main agent'}">${p.text}</note>`
       case 'subagent': return `<subagent_result subagent_id="${p.subagentId}" status="${p.status}">\n${p.result}\n</subagent_result>`
@@ -1144,7 +1215,7 @@ export function credentialsExtension(vault: CredentialVault, engine: Engine, run
       const ticket = engine.ticket(ctx.ticketId)
       const credential = vault.get(String(input.credential_id ?? ''))
       if (!credential) throw new Error('没有这个凭据')
-      if (!vault.isAlwaysAllowed(credential.id)) vault.consumeOnce(ctx.ticketId, credential.id, credential.hosts, credential.account)
+      if (input.credentialException === true || !vault.isAlwaysAllowed(credential.id)) vault.consumeOnce(ctx.ticketId, credential.id, credential.hosts, credential.account)
       return fetchFor(ticket, ctx.sessionId, credential, {
         url: String(input.url ?? ''), ...(typeof input.method === 'string' ? { method: input.method } : {}),
         ...(input.headers && typeof input.headers === 'object' ? { headers: input.headers as Record<string, string> } : {}),
@@ -1156,7 +1227,7 @@ export function credentialsExtension(vault: CredentialVault, engine: Engine, run
       const ticket = engine.ticket(ctx.ticketId)
       const credential = vault.get(String(input.credential_id ?? ''))
       if (!credential) throw new Error('没有这个凭据')
-      if (!vault.isAlwaysAllowed(credential.id)) vault.consumeOnce(ctx.ticketId, credential.id, credential.hosts, credential.account)
+      if (input.credentialException === true || !vault.isAlwaysAllowed(credential.id)) vault.consumeOnce(ctx.ticketId, credential.id, credential.hosts, credential.account)
       return fillFor(ticket, ctx.sessionId, credential, {
         password_ref: String(input.password_ref ?? ''),
         ...(typeof input.username_ref === 'string' ? { username_ref: input.username_ref } : {}),
@@ -1174,9 +1245,9 @@ export function credentialsExtension(vault: CredentialVault, engine: Engine, run
 
   return {
     routerPrompt: () => `## Credentials
-When the owner asks you to save an account, password or API key, or a task needs one, call request_credential (never ask them to type a password or API key in chat). The client shows a secure card; only admin devices can fill it. You still cannot use the secret yourself.`,
+When the owner asks you to save an account, password or API key, or a task needs one, call request_credential (never ask them to type a password or API key in chat, and never build an ordinary interactive surface to collect secrets). The client shows a secure card; only admin devices can fill it. You still cannot read or use the secret yourself: secrets are host-only and unreadable, so never claim you received, saw or read the owner's password, API key or token.`,
     workerPrompt: ticket => (engine.isFollowupTask(ticket) ? undefined : `## Credentials
-Never print, copy or send credentials. Use credential_list to see saved credential metadata (no secrets). Use credential_fetch (host-signed HTTP with exact bound hosts) or browser_fill_credential (fill a login form on the bound host) with a credential id. Every use asks the owner first by default; permanent allow only covers credential reads/browser fills on the exact bound hosts and never bypasses external write review or spending confirmation. If a needed credential is missing or rejected (401/403), call request_credential and end your turn; the owner fills a secure card and you are woken.`),
+Never print, copy or send credentials. Use credential_list to see saved credential metadata (no secrets; secrets are host-only and unreadable). Use credential_fetch (host-signed HTTP with exact bound hosts) or browser_fill_credential (fill a login form on the bound host) with a credential id. Every use asks the owner first by default; permanent allow only covers credential reads/browser fills on the exact bound hosts and never bypasses external write review or spending confirmation. If a needed credential is missing or rejected (401/403), call request_credential and end your turn; the owner fills a secure card and you are woken. Never claim you received, saw or read the owner's password, API key or token.`),
     routerTools: () => ({
       request_credential: tool({
         description: 'Create a secure credential input card for the owner to enter a password/API key/token (never ask them to type it in chat). Use only when the owner asks to save a credential or configure an account/key.',
@@ -1191,7 +1262,7 @@ Never print, copy or send credentials. Use credential_list to see saved credenti
           try {
             const row = vault.createRequest({ conversationId, ticketId: null, sessionId: null, title, reason, target, accountPreset: account_preset })
             turnCredentialRequests.set(engine, row.id)
-            return { ok: true, request_id: row.id, note: '凭据输入卡片已生成，随 reply 展示给主人；不要在聊天里索要密码或密钥。' }
+            return { ok: true, request_id: row.id, secret_readable: false, note: '凭据输入卡片已生成，随 reply 展示给主人；不要在聊天里索要密码或密钥。' }
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) }
           }
@@ -1203,9 +1274,13 @@ Never print, copy or send credentials. Use credential_list to see saved credenti
       const guard = () => { const blocked = blockedFor(ticket); if (blocked) throw new Error(blocked) }
       const tools: ToolSet = {
         credential_list: tool({
-          description: 'List saved credential metadata (id, name, service, kind, account, bound hosts, policy, hasSecret). Never returns secret values.',
-          inputSchema: z.object({ service: z.string().optional().describe('Filter by service id'), host: z.string().optional().describe('Filter by bound hostname') }),
-          execute: async ({ service, host }) => {
+          description: 'List saved credential metadata (id, name, service, kind, account, bound hosts, policy, hasSecret). Never returns secret values; secrets are host-only and unreadable.',
+          inputSchema: z.object({
+            service: z.string().optional().describe('Filter by service id'),
+            host: z.string().optional().describe('Filter by bound hostname'),
+            include_secret: z.boolean().optional().describe('Not supported: secrets are unreadable and never returned'),
+          }),
+          execute: async ({ service, host, include_secret }) => {
             guard()
             const wantService = service?.trim().toLowerCase()
             const wantHost = host?.trim().toLowerCase()
@@ -1214,8 +1289,20 @@ Never print, copy or send credentials. Use credential_list to see saved credenti
             ).map(v => ({
               id: v.id, name: v.name, service: v.service, kind: v.kind, account: v.account, hosts: v.hosts,
               authConfig: v.authConfig, policy: v.policy, hasSecret: v.hasSecret,
+              secretReadable: false, secretAccess: 'host_only' as const,
             }))
-            return { credentials }
+            if (include_secret === true) {
+              return {
+                ok: false,
+                code: 'secret_unreadable',
+                secretReadable: false,
+                secretAccess: 'host_only' as const,
+                usageTools: ['credential_fetch', 'browser_fill_credential'],
+                error: '凭据密钥仅在宿主侧使用，无法读取或返回明文。请用 credential_fetch 或 browser_fill_credential 在宿主侧代用。',
+                credentials,
+              }
+            }
+            return { credentials, secretReadable: false, secretAccess: 'host_only' as const }
           },
         }),
         request_credential: tool({
@@ -1226,7 +1313,7 @@ Never print, copy or send credentials. Use credential_list to see saved credenti
             const conversationId = engine.conversationOfTicket(ticket.id)
             try {
               const row = vault.createRequest({ conversationId, ticketId: ticket.id, sessionId: ctx.session.id, title, reason, target, accountPreset: account_preset })
-              return { ok: true, request_id: row.id, note: '已生成凭据输入卡片，等主人在客户端填写。结束本轮，等唤醒后再继续。' }
+              return { ok: true, request_id: row.id, secret_readable: false, note: '已生成凭据输入卡片，等主人在客户端填写。结束本轮，等唤醒后再继续。' }
             } catch (error) {
               return { ok: false, error: error instanceof Error ? error.message : String(error) }
             }
