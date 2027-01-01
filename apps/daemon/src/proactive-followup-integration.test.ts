@@ -130,34 +130,38 @@ describe('P3 cross-phase integration (AC-01 ~ AC-12)', () => {
     expect(resumed.status).toBe(200)
 
     // Vacation receipt with an explicit return date → deterministic recommendation on row/summary/meta.
+    // Anchor the return date to next UTC year so the expected due time stays in the future across calendar years.
+    const returnYear = new Date().getUTCFullYear() + 1
+    const returnDate = `${returnYear}-01-15`
+    const expectedRecommendedDueAt = Date.UTC(returnYear, 0, 16, 2, 0) // 10:00 Asia/Shanghai the day after return
     const anchor: FollowupThreadMessage = {
       id: 'anchor-int', from: 'Me <me@example.com>', to: ['xiaolin@example.com'], recipients: [{ email: 'xiaolin@example.com', name: '小林' }],
       subject: '询价单 #42', sentAt: s.at - 60_000, labelIds: ['SENT'], isDraft: false, isSent: true, body: '请确认报价',
     }
     const vacation: FollowupThreadMessage = {
       id: 'r1', from: 'Xiao Lin <xiaolin@example.com>', to: ['me@example.com'], sentAt: s.at - 1_000, labelIds: ['INBOX'], isDraft: false, isSent: false, autoReply: true,
-      body: 'Out of office, I will be back on 2026-12-31.',
+      body: `Out of office, I will be back on ${returnDate}.`,
     }
     const snap: FollowupThreadSnapshot = { status: 'ok', checkedAt: Date.now(), messages: [anchor, vacation] }
     const f = rt.followups.get(s.followupId)!
     const outcome = classifyFollowupThread(f, snap)
     expect(outcome).toMatchObject({ kind: 'needs_decision', reason: 'vacation' })
-    expect((outcome as any).recommendedDueAt).toBe(Date.UTC(2027, 0, 1, 2, 0))
+    expect((outcome as any).recommendedDueAt).toBe(expectedRecommendedDueAt)
     ;(rt.followups as any).options.runner = { run: async () => outcome }
     rt.store.db.update(schema.followups).set({ dueAt: Date.now() - 1_000 }).where(eq(schema.followups.id, f.id)).run()
     rt.effects.enqueue('followup.due', f.id, { followupId: f.id, version: f.version }, 0)
     await rt.effects.tick()
     const afterVacation = await (await call('/v1/tickets')).json() as any
     const summary = afterVacation.tickets.find((t: any) => t.id === s.ticketId).followup
-    expect(summary).toMatchObject({ status: 'needs_decision', outcomeReason: 'vacation', recommendedDueAt: Date.UTC(2027, 0, 1, 2, 0) })
-    expect(summary.recommendedReason).toContain('2026-12-31')
+    expect(summary).toMatchObject({ status: 'needs_decision', outcomeReason: 'vacation', recommendedDueAt: expectedRecommendedDueAt })
+    expect(summary.recommendedReason).toContain(returnDate)
     const card = rt.store.db.select().from(schema.messages).all().find(m => m.conversationId === s.cnv && (m.meta as any)?.followup)
-    expect((card?.meta as any).followup.recommendedDueAt).toBe(Date.UTC(2027, 0, 1, 2, 0))
+    expect((card?.meta as any).followup.recommendedDueAt).toBe(expectedRecommendedDueAt)
 
     // Accepting the recommendation = normal reschedule; recommendation clears.
     const accepted = await call(`/v1/tickets/${s.ticketId}/followup/reschedule`, json('POST', { version: summary.version, dueAt: summary.recommendedDueAt, timezone: summary.timezone }))
     expect(accepted.status).toBe(200)
-    expect(((await accepted.json()) as any).followup).toMatchObject({ status: 'waiting', dueAt: Date.UTC(2027, 0, 1, 2, 0) })
+    expect(((await accepted.json()) as any).followup).toMatchObject({ status: 'waiting', dueAt: expectedRecommendedDueAt })
 
     // Next check: no reply → exactly one in-chat draft card, never sent.
     ;(rt.followups as any).options.runner = { run: async (ff: any) => ({ kind: 'no_reply', checkedAt: Date.now(), draft: `给 ${ff.targetLabel} 的催信草稿` }) }
