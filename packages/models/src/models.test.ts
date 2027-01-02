@@ -186,6 +186,22 @@ describe('isSecretEnvName', () => {
     expect(isSecretEnvName('PUBLIC_URL', 'https://example.com/@team')).toBe(false)
     expect(isSecretEnvName('HOME', '/Users/me')).toBe(false)
   })
+  it('strips the entire Huawei Push configuration namespace from worker environments', () => {
+    for (const name of [
+      'NUONUO_HUAWEI_PUSH_PROJECT_ID',
+      'NUONUO_HUAWEI_PUSH_KEY_ID',
+      'NUONUO_HUAWEI_PUSH_SUB_ACCOUNT',
+      'NUONUO_HUAWEI_PUSH_PRIVATE_KEY',
+      'NUONUO_HUAWEI_PUSH_SERVICE_ACCOUNT',
+      'NUONUO_HUAWEI_PUSH_TOKEN_PEPPER',
+      'NUONUO_HUAWEI_PUSH_TOKEN_AES_KEY',
+      'NUONUO_HUAWEI_PUSH_BUNDLE_ALLOWLIST',
+      'NUONUO_HUAWEI_PUSH_OAUTH_URL',
+      'NUONUO_HUAWEI_PUSH_API_BASE',
+    ]) {
+      expect(isSecretEnvName(name), name).toBe(true)
+    }
+  })
 })
 
 describe('keychain names', () => {

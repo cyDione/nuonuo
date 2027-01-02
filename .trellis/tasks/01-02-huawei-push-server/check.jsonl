@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/daemon/backend/index.md", "reason": "daemon 入口与开发前检查"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "认证、设备归属、RBAC 与会话生命周期级联约束"}
+{"file": ".trellis/spec/daemon/backend/http-sse-and-errors.md", "reason": "HTTP 路由、错误信封和日志脱敏"}
+{"file": ".trellis/spec/daemon/backend/quality-guidelines.md", "reason": "daemon 验收与 pnpm check"}
+{"file": ".trellis/spec/db/backend/database-guidelines.md", "reason": "SQLite 迁移追加、事务原子性与 Effects outbox 规范"}
+{"file": ".trellis/spec/db/backend/quality-guidelines.md", "reason": "migration 与数据库验收"}
+{"file": "/Users/wuchunyu/Documents/MyProjects/nuonuo-harmony/.trellis/tasks/01-02-harmony-cloud-push-device-check/server-push-contract.md", "reason": "鸿蒙端完整服务端契约与联调清单"}

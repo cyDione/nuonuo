@@ -110,7 +110,7 @@ describe('kv and migrations', () => {
     store = openStore(':memory:')
     kvSet(store, 'a', { x: 1 })
     expect(kvGet(store, 'a')).toEqual({ x: 1 })
-    expect(store.sqlite.pragma("user_version", { simple: true })).toBe(20)
+    expect(store.sqlite.pragma("user_version", { simple: true })).toBe(21)
   })
 
   it('upgrades a v14 database compatibly: preserves active entries, marks legacy pending as unknown, and tolerates legacy inserts', () => {
@@ -130,7 +130,7 @@ describe('kv and migrations', () => {
 
       // First open migrates 14 -> 15 and backfills legacy pending rows to pending_reason = 'unknown'
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       const act = store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_act_old')).get()!
       const pnd = store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_pnd_old')).get()!
       expect(act).toMatchObject({ status: 'active', pendingReason: null, evidence: [] })
@@ -157,7 +157,7 @@ describe('kv and migrations', () => {
       store.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       expect(store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_pnd_old')).get()!.pendingReason).toBe('unknown')
       expect(store.db.select().from(schema.memories).where(eq(schema.memories.id, 'mem_obs_new')).get()).toMatchObject({
         pendingReason: 'observing',
@@ -200,7 +200,7 @@ describe('kv and migrations', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       expect(store.db.select().from(schema.followups).where(eq(schema.followups.id, 'fup_terminal')).get()).toMatchObject({
         status: 'cancelled', resentAnchorMessageId: null, resentAnchorSentAt: null,
       })
@@ -233,7 +233,7 @@ describe('kv and migrations', () => {
 
       // Reopen is idempotent.
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       expect(store.db.select().from(schema.followups).all().map(f => f.id).sort()).toEqual(['fup_active', 'fup_new', 'fup_terminal'])
     } finally {
       store?.close()
@@ -259,7 +259,7 @@ describe('kv and migrations', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       expect(store.db.select().from(schema.tickets).where(eq(schema.tickets.id, 'tkt_old')).get()).toMatchObject({ title: '旧任务' })
       expect(store.db.select().from(schema.followups).all()).toEqual([])
 
@@ -292,7 +292,7 @@ describe('kv and migrations', () => {
 
       // Reopen is idempotent and keeps the data.
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       expect(store.db.select().from(schema.followups).all().map(f => f.id).sort()).toEqual(['fup_1', 'fup_2'])
     } finally {
       store?.close()
@@ -313,7 +313,7 @@ describe('kv and migrations', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       // Legacy feed row keeps working with new nullable/defaulted metadata columns.
       const oldFeed = store.db.select().from(schema.feed).where(eq(schema.feed.id, 'fed_old')).get()!
       expect(oldFeed).toMatchObject({ title: '旧动态', matterKey: null, source: '', scope: '', qualify: true, eventSeq: 0 })
@@ -337,7 +337,7 @@ describe('kv and migrations', () => {
       store.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       expect(store.db.select().from(schema.matters).all().map(m => m.id)).toEqual(['mat_1'])
       expect(store.db.select().from(schema.backgroundPauses).all().map(p => p.id).sort()).toEqual(['psc_1', 'psc_2'])
     } finally {
@@ -436,13 +436,13 @@ describe('persistent effects queue', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       const cols = (store.sqlite.prepare('PRAGMA table_info(followups)').all() as { name: string }[]).map(c => c.name)
       expect(cols).toEqual(expect.arrayContaining(['recommended_due_at', 'recommended_reason']))
       store.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
     } finally {
       store?.close()
       rmSync(dir, { recursive: true, force: true })
@@ -461,7 +461,7 @@ describe('persistent effects queue', () => {
       legacy.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       const credCols = (store.sqlite.prepare('PRAGMA table_info(credentials)').all() as { name: string }[]).map(c => c.name)
       expect(credCols).toEqual(expect.arrayContaining(['id', 'name', 'service', 'kind', 'account', 'hosts', 'auth_config', 'policy', 'secret_ref', 'secret_hint', 'last_used_at', 'created_at', 'updated_at']))
       const reqCols = (store.sqlite.prepare('PRAGMA table_info(credential_requests)').all() as { name: string }[]).map(c => c.name)
@@ -480,9 +480,55 @@ describe('persistent effects queue', () => {
       store.close()
 
       store = openStore(file)
-      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(20)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
       expect(store.db.select().from(schema.credentials).all().map(c => c.id)).toEqual(['crd_1'])
       expect(store.db.select().from(schema.credentialRequests).all().map(r => r.id)).toEqual(['crq_1'])
+    } finally {
+      store?.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('upgrades a v20 database to v21: adds push_registrations and push_deliveries with active-only unique indexes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nuonuo-mig21-'))
+    const file = join(dir, 'state.db')
+    try {
+      const legacy = new Database(file)
+      for (let i = 0; i < 20; i++) {
+        legacy.exec(MIGRATIONS[i]!)
+        legacy.pragma(`user_version = ${i + 1}`)
+      }
+      legacy.close()
+
+      store = openStore(file)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
+      const regCols = (store.sqlite.prepare('PRAGMA table_info(push_registrations)').all() as { name: string }[]).map(c => c.name)
+      expect(regCols).toEqual(expect.arrayContaining(['id', 'device_id', 'provider', 'platform', 'bundle_name', 'environment', 'token_digest', 'token_ciphertext', 'token_nonce', 'token_tag', 'version', 'created_at', 'updated_at', 'revoked_at']))
+      const delCols = (store.sqlite.prepare('PRAGMA table_info(push_deliveries)').all() as { name: string }[]).map(c => c.name)
+      expect(delCols).toEqual(expect.arrayContaining(['id', 'idempotency_key', 'device_id', 'provider', 'status', 'code', 'request_id', 'reason_key', 'attempt', 'test_message', 'created_at', 'updated_at']))
+      const indexes = (store.sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('push_registrations','push_deliveries')").all() as { name: string }[]).map(i => i.name)
+      expect(indexes).toEqual(expect.arrayContaining(['push_registrations_active_digest', 'push_registrations_active_device', 'push_registrations_device', 'push_deliveries_idempotency', 'push_deliveries_request', 'push_deliveries_device_created']))
+
+      const insertReg = store.sqlite.prepare(`INSERT INTO push_registrations (id, device_id, provider, platform, bundle_name, environment, token_digest, token_ciphertext, token_nonce, token_tag, version, created_at, updated_at, revoked_at)
+        VALUES (?, ?, 'huawei', 'harmonyos', 'com.nuonuo.DioneStudio', 'production', ?, 'ct', 'nonce', 'tag', 1, 1, 1, ?)`)
+      insertReg.run('psh_1', 'dev_1', 'digest_a', null)
+      // A revoked row may share the digest; a second active row with the same digest is rejected.
+      insertReg.run('psh_2', 'dev_2', 'digest_a', 5)
+      expect(() => insertReg.run('psh_3', 'dev_3', 'digest_a', null)).toThrow()
+      // Active device uniqueness: only one active row per (device, provider).
+      expect(() => insertReg.run('psh_4', 'dev_1', 'digest_b', null)).toThrow()
+      insertReg.run('psh_5', 'dev_1', 'digest_b', 6)
+
+      store.sqlite.prepare(`INSERT INTO push_deliveries (id, idempotency_key, device_id, status, attempt, test_message, created_at, updated_at)
+        VALUES ('pdl_1', 'k1', 'dev_1', 'pending', 0, 0, 1, 1)`).run()
+      expect(() => store.sqlite.prepare(`INSERT INTO push_deliveries (id, idempotency_key, device_id, created_at, updated_at)
+        VALUES ('pdl_2', 'k1', 'dev_1', 1, 1)`).run()).toThrow()
+      store.close()
+
+      store = openStore(file)
+      expect(store.sqlite.pragma('user_version', { simple: true })).toBe(21)
+      expect(store.db.select().from(schema.pushRegistrations).all().map(r => r.id).sort()).toEqual(['psh_1', 'psh_2', 'psh_5'])
+      expect(store.db.select().from(schema.pushDeliveries).all().map(r => r.id)).toEqual(['pdl_1'])
     } finally {
       store?.close()
       rmSync(dir, { recursive: true, force: true })

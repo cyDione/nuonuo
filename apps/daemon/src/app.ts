@@ -42,6 +42,7 @@ import {
 } from './settings-tools'
 import type { Updater } from './update'
 import { allowsResourceTicket, eventAllowedForScopes, requiredScopeFor } from './v1-rbac'
+import { stripKnownSecrets } from './push-crypto'
 
 const PricesSchema = z.record(z.string(), z.object({ input: z.number().min(0).optional(), output: z.number().min(0).optional(),
   cacheRead: z.number().min(0).optional(), cacheWrite: z.number().min(0).optional() }).strict())
@@ -82,6 +83,47 @@ const ClientPrefsBody = z.object({
 
 export class HttpError extends Error {
   constructor(readonly status: 400 | 403 | 404 | 409, readonly code: string, message: string) { super(message) }
+}
+
+const PushRegisterSchema = z.object({
+  provider: z.literal('huawei'),
+  platform: z.literal('harmonyos'),
+  token: z.string().max(4096),
+  bundleName: z.string().trim().min(1).max(128),
+  environment: z.enum(['production', 'debug']),
+}).strict()
+
+const PushTestSchema = z.object({
+  idempotencyKey: z.string().trim().min(1).max(200).optional(),
+  testMessage: z.boolean().optional(),
+  ttlSeconds: z.number().int().min(1).max(86_400).optional(),
+}).strict().optional().default({})
+
+/** Validation message for PUT /push that never echoes unknown key names/values or token-like input. */
+function pushRegisterError(issues: readonly { code?: string; path?: PropertyKey[]; message: string }[], raw: unknown): string {
+  const secrets: string[] = []
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const token = (raw as Record<string, unknown>).token
+    if (typeof token === 'string') {
+      secrets.push(token)
+      if (token.trim()) secrets.push(token.trim())
+    }
+  }
+  const parts = issues.map(issue => {
+    if (issue.code === 'unrecognized_keys') return 'body: 包含不支持的字段'
+    const path = (issue.path ?? []).map(segment => {
+      const key = String(segment)
+      return /^[A-Za-z0-9_]{1,32}$/.test(key) ? key : 'body'
+    }).join('.') || 'body'
+    return `${path}: ${issue.message}`
+  })
+  return stripKnownSecrets(parts.join('; '), secrets)
+}
+
+const deliveryLimit = (raw: string | undefined): number | undefined => {
+  if (raw === undefined || raw.trim() === '') return undefined
+  const n = Number(raw)
+  return Number.isFinite(n) ? Math.floor(n) : undefined
 }
 
 async function body<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
@@ -160,7 +202,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
     }
   }
 
-  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'attention', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1', 'credentials.v1'] as const
+  const V1_FEATURES = ['messages', 'chat.stop', 'events.sse', 'uploads', 'notices', 'approvals', 'tasks', 'tickets.timeline', 'attention', 'settings', 'idempotency', 'speech', 'transcribe', 'surfaces.v1', 'credentials.v1', 'push.huawei.v1'] as const
 
   api.get('/hello', c => {
     const p = persona(rt.store)
@@ -180,6 +222,7 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
         : f === 'tasks' || f === 'tickets.timeline' || f === 'attention' ? hasScope(scopes, 'tasks:read')
         : f === 'settings' ? hasScope(scopes, 'admin')
         : f === 'speech' || f === 'transcribe' ? Boolean(rt.hub.resolve(f))
+        : f === 'push.huawei.v1' ? rt.push.isReady()
         : true),
       limits: { maxUpload: MAX_UPLOAD, maxText: 100_000 },
     })
@@ -197,6 +240,87 @@ export function createApp(rt: Runtime, localAdminKey?: string, webRoot?: string,
       ...(isAdmin ? { home: rt.config.home, pid: process.pid, secrets: rt.secrets.backend, effects: rt.effects.health() } : {}),
     })
   })
+
+  // ── Huawei Push device registration, receipts and idempotent test trigger ──────────────────────────────────
+  const canManagePush = (c: Context<AuthEnv>, deviceId: string) =>
+    c.get('principal').deviceId === deviceId || hasScope(c.get('principal').scopes, 'admin')
+
+  api.put('/devices/:deviceId/push', async c => {
+    const deviceId = c.req.param('deviceId')
+    const principal = c.get('principal')
+    if (principal.deviceId !== deviceId) throw new HttpError(403, 'forbidden', '只能为当前设备注册推送')
+    if (!rt.push.isReady()) throw new HttpError(409, 'push_not_configured', '服务端未配置华为推送')
+    const device = rt.auth.getDevice(deviceId)
+    if (!device || device.revokedAt !== null) throw new HttpError(403, 'forbidden', '设备不可用或已吊销')
+    const rawBody = await c.req.json().catch(() => undefined)
+    const parsed = PushRegisterSchema.safeParse(rawBody)
+    if (!parsed.success) throw new HttpError(400, 'invalid', pushRegisterError(parsed.error.issues, rawBody))
+    const input = parsed.data
+    const token = input.token.trim()
+    if (token.length < 32 || token.length > 512) throw new HttpError(400, 'invalid', 'token 长度需在 32 到 512 字符之间')
+    const allowlist = rt.push.config?.bundleAllowlist ?? []
+    if (!allowlist.includes(input.bundleName)) throw new HttpError(400, 'invalid', 'bundleName 不在允许列表内')
+    const result = rt.push.register(deviceId, {
+      provider: 'huawei',
+      platform: 'harmonyos',
+      token,
+      bundleName: input.bundleName,
+      environment: input.environment,
+    })
+    return c.json(result)
+  })
+
+  api.delete('/devices/:deviceId/push', c => {
+    const deviceId = c.req.param('deviceId')
+    if (!canManagePush(c, deviceId)) throw new HttpError(403, 'forbidden', '只能撤销当前设备或由管理员操作')
+    return c.json(rt.push.unregister(deviceId))
+  })
+
+  api.get('/devices/:deviceId/push/deliveries', c => {
+    const deviceId = c.req.param('deviceId')
+    if (!canManagePush(c, deviceId)) throw new HttpError(403, 'forbidden', '只能查看当前设备或由管理员查看')
+    const deliveries = rt.push.listDeliveries({
+      deviceId,
+      requestId: c.req.query('requestId')?.trim() || undefined,
+      idempotencyKey: c.req.query('idempotencyKey')?.trim() || undefined,
+      limit: deliveryLimit(c.req.query('limit')),
+    })
+    return c.json({ deliveries })
+  })
+
+  api.get('/push/deliveries', c => c.json({
+    deliveries: rt.push.listDeliveries({
+      requestId: c.req.query('requestId')?.trim() || undefined,
+      idempotencyKey: c.req.query('idempotencyKey')?.trim() || undefined,
+      deviceId: c.req.query('deviceId')?.trim() || undefined,
+      limit: deliveryLimit(c.req.query('limit')),
+    }),
+  }))
+
+  api.post('/devices/:deviceId/push/test', async c => {
+    const deviceId = c.req.param('deviceId')
+    if (!canManagePush(c, deviceId)) throw new HttpError(403, 'forbidden', '只能为当前设备或由管理员触发测试推送')
+    if (!rt.push.isReady()) throw new HttpError(409, 'push_not_configured', '服务端未配置华为推送')
+    const input = await body(c, PushTestSchema)
+    const key = input.idempotencyKey?.trim() || undefined
+    if (key) {
+      const existing = rt.push.findDeliveryByKey(key)
+      if (existing && existing.deviceId !== deviceId) throw new HttpError(409, 'conflict', '幂等键已被其他设备使用')
+      if (existing) return c.json({ ok: true, delivery: existing, deduplicated: true })
+    }
+    if (!rt.push.activeRegistrationFor(deviceId)) throw new HttpError(404, 'push_not_registered', '该设备尚未注册推送 Token')
+    const result = await rt.push.triggerTest(deviceId, {
+      ...(key ? { idempotencyKey: key } : {}),
+      // Server-fixed test copy: clients can never inject title/body/action/uri into a test push.
+      title: '糯糯',
+      body: '这是一条测试通知。',
+      testMessage: input.testMessage ?? true,
+      ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}),
+    })
+    if (!result) throw new HttpError(404, 'push_not_registered', '该设备尚未注册推送 Token')
+    return c.json({ ok: true, delivery: result.delivery, deduplicated: !result.created })
+  })
+
   // Updates (packaged Linux build): GET is the cached status, POST /check asks GitHub now, POST runs install.sh.
   const updates = () => { if (!updater) throw new HttpError(404, 'not_found', '更新不可用'); return updater }
   api.get('/update', c => c.json(updates().status()))

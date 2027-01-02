@@ -199,7 +199,14 @@ export class AuthService {
 
   constructor(
     readonly store: Store,
-    private opts: { signingKey?: string; now?: () => number; accessTtlMs?: number; refreshTtlMs?: number } = {},
+    private opts: {
+      signingKey?: string
+      now?: () => number
+      accessTtlMs?: number
+      refreshTtlMs?: number
+      /** Called when a device is revoked or has no active sessions left (cascades push registration revocation). */
+      onDeviceInactive?: (deviceId: string) => void
+    } = {},
   ) {
     let key = opts.signingKey?.trim()
     if (!key) {
@@ -579,6 +586,16 @@ export class AuthService {
       ip: ip ?? null,
       detail: `family=${familyId},revoked=${members.length}`,
     })
+    for (const deviceId of new Set(members.map(m => m.deviceId))) this.maybeNotifyDeviceInactive(deviceId, t)
+  }
+
+  /** Fires `onDeviceInactive` when the device has no live (unrevoked, unexpired) session left. */
+  private maybeNotifyDeviceInactive(deviceId: string, t: number): void {
+    const active = this.store.sqlite.prepare(
+      'SELECT 1 AS present FROM auth_sessions WHERE device_id = ? AND revoked_at IS NULL AND expires_at > ? LIMIT 1',
+    ).get(deviceId, t)
+    if (active) return
+    try { this.opts.onDeviceInactive?.(deviceId) } catch (error) { console.error('[auth] onDeviceInactive', error) }
   }
 
   // ── Ephemeral single-path resource tickets ─────────────────────────────────
@@ -662,6 +679,7 @@ export class AuthService {
       this.store.db.update(schema.authSessions).set({ revokedAt: t, revokeReason: 'device_revoked' }).where(eq(schema.authSessions.deviceId, id)).run()
     })
     this.audit('device_revoked', { deviceId: id, ip: actor?.ip, detail: actor?.deviceId ? `by=${actor.deviceId}` : undefined })
+    this.maybeNotifyDeviceInactive(id, t)
     return true
   }
 
@@ -683,8 +701,10 @@ export class AuthService {
   revokeSession(id: string, reason = 'user_logout', actor?: { deviceId?: string; ip?: string }): boolean {
     const row = this.store.db.select().from(schema.authSessions).where(eq(schema.authSessions.id, id)).get()
     if (!row || row.revokedAt !== null) return false
-    this.store.db.update(schema.authSessions).set({ revokedAt: this.now(), revokeReason: reason }).where(eq(schema.authSessions.id, id)).run()
+    const t = this.now()
+    this.store.db.update(schema.authSessions).set({ revokedAt: t, revokeReason: reason }).where(eq(schema.authSessions.id, id)).run()
     this.audit('session_revoked', { deviceId: row.deviceId, sessionId: id, ip: actor?.ip, detail: reason })
+    this.maybeNotifyDeviceInactive(row.deviceId, t)
     return true
   }
 

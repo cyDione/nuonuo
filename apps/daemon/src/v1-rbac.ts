@@ -31,6 +31,10 @@ export function requiredScopeFor(v1SubPath: string, method: string): Scope | nul
 
   if (v1SubPath === '/hello' || v1SubPath === '/health' || v1SubPath === '/events') return null
 
+  // Device push registration and its sub-routes (/push, /push/deliveries, /push/test) are scoped per device in the
+  // route layer (owner device or admin); every other /devices* route stays admin-only via the default deny below.
+  if (/^\/devices\/[^/]+\/push(?:\/.*)?$/.test(v1SubPath)) return null
+
   // Credential vault management and credential input card submit/cancel are strictly owner-admin only.
   if (
     v1SubPath === '/credentials' ||

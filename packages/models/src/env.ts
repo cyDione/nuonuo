@@ -34,6 +34,12 @@ export class EnvAwareSecrets implements SecretStore {
 
 const SECRET_ENV_NAME = /(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY|SESSION_KEY|SSH_AUTH_SOCK|COOKIE|PASSPHRASE)/i
 
+/**
+ * The whole Huawei Push configuration namespace (service account fields, HMAC pepper, AES key, allowlist and
+ * endpoints) belongs to the daemon only: none of it may reach a worker shell or model context.
+ */
+const HUAWEI_PUSH_ENV_PREFIX = /^NUONUO_HUAWEI_PUSH_/i
+
 /** Whether a value is a URL that embeds credentials (`scheme://user:password@host`), which must never leak to workers. */
 export function hasCredentialUrl(value: string): boolean {
   return /[a-z][a-z0-9+.-]*:\/\/[^/\s@]*@/i.test(value)
@@ -41,7 +47,8 @@ export function hasCredentialUrl(value: string): boolean {
 
 /** Names (or values) of environment variables that hold credentials; stripped from worker shells. */
 export function isSecretEnvName(name: string, value?: string): boolean {
-  return SECRET_ENV_NAME.test(name)
+  return HUAWEI_PUSH_ENV_PREFIX.test(name)
+    || SECRET_ENV_NAME.test(name)
     || (value !== undefined && hasCredentialUrl(value))
     || ENV_PROVIDERS.some(spec => spec.env.includes(name))
 }

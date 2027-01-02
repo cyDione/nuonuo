@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/daemon/backend/index.md", "reason": "daemon 入口与开发前检查"}
+{"file": ".trellis/spec/daemon/backend/auth-and-rbac.md", "reason": "认证、设备归属和 RBAC 约束"}
+{"file": ".trellis/spec/daemon/backend/http-sse-and-errors.md", "reason": "HTTP 路由、错误信封和日志脱敏"}
+{"file": ".trellis/spec/daemon/backend/quality-guidelines.md", "reason": "daemon 测试与架构护栏"}
+{"file": ".trellis/spec/db/backend/index.md", "reason": "数据库层入口规范"}
+{"file": ".trellis/spec/db/backend/database-guidelines.md", "reason": "迁移、事务和 outbox 规范"}
+{"file": ".trellis/spec/db/backend/quality-guidelines.md", "reason": "数据库测试与禁止事项"}

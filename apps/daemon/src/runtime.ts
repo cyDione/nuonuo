@@ -19,6 +19,9 @@ import type { DaemonConfig } from './config'
 import { settingsExtension } from './settings-tools'
 import { Uploads } from './uploads'
 import { PauseService } from './pauses'
+import { loadHuaweiPushConfig } from './push-config'
+import { PushService, pushNoticeSink } from './push-service'
+import { HuaweiPushClient } from './push-huawei'
 
 export interface Runtime {
   config: DaemonConfig
@@ -65,6 +68,8 @@ export interface Runtime {
   auth: AuthService
   /** WebAuthn / Passkey service. */
   passkeys: PasskeyService
+  /** Huawei Push registrations, delivery receipts and send pipeline. */
+  push: PushService
   /** Starts agent turns: recovery of interrupted sessions and anything queued. */
   startAgents(): void
   startedAt: number
@@ -85,7 +90,10 @@ export function readLock(home: string): LockInfo | undefined {
   }
 }
 
-export async function createRuntime(config: DaemonConfig, options: { lock?: boolean } = {}): Promise<Runtime> {
+export async function createRuntime(
+  config: DaemonConfig,
+  options: { lock?: boolean; pushFetch?: typeof fetch; pushEnv?: NodeJS.ProcessEnv } = {},
+): Promise<Runtime> {
   mkdirSync(config.home, { recursive: true, mode: 0o700 })
   for (const dir of ['work', 'blobs', 'memory', 'plugins', 'logs']) mkdirSync(join(config.home, dir), { recursive: true })
   const lockFile = join(config.home, 'daemon.json')
@@ -102,6 +110,15 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     await bootstrapModels(hub)
     hub.refreshCatalogs()
     const effects = new Effects(store)
+    const pushConfig = loadHuaweiPushConfig(options.pushEnv ?? process.env)
+    const push = new PushService(store, effects, {
+      ...(pushConfig.config ? { config: pushConfig.config } : {}),
+      missing: pushConfig.missing,
+      ...(options.pushFetch && pushConfig.config
+        ? { client: new HuaweiPushClient({ config: pushConfig.config, fetch: options.pushFetch }) }
+        : {}),
+    })
+    push.wire()
     const bus = new Bus()
     const pauseRegistry = new PauseRegistry(store, () => Date.now())
     const agents = new AgentRuntime(store, hub, bus, { isTicketPaused: ticketId => pauseRegistry.isTicketPaused(ticketId) })
@@ -338,7 +355,7 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
         isFollowupPaused: id => { const f = followups.get(id); return f ? pauseRegistry.isFollowupPaused(f) : false },
         isTicketPaused: ticketId => pauseRegistry.isTicketPaused(ticketId),
       },
-      sinks: [appSink(bus), channelSink(sources)],
+      sinks: [appSink(bus), channelSink(sources), pushNoticeSink(push)],
     })
     notices.register()
     const pauses = new PauseService({ store, bus, registry: pauseRegistry, followups, routines, sources, agents, engine })
@@ -431,12 +448,12 @@ export async function createRuntime(config: DaemonConfig, options: { lock?: bool
     let memoryTimer: NodeJS.Timeout | undefined
     let ideasTimer: NodeJS.Timeout | undefined
     let digestTimer: NodeJS.Timeout | undefined
-    const auth = new AuthService(store)
+    const auth = new AuthService(store, { onDeviceInactive: deviceId => { push.revokeForDevice(deviceId) } })
     const passkeys = new PasskeyService(auth)
     const browserPath = await findBrowser()
     return {
       ...(browserPath ? { browserPath } : {}),
-      config, store, secrets, access, uploadsDir, skills, ...(note ? { secretsNote: note } : {}), vault, hub, effects, bus, agents, engine, sources, routines, reviewer, memory, distiller, instructions, goals, feed, ideas, notices, screener, watchdog, browser, plugins, computers, mcp, followups, pauses, pauseRegistry, auth, passkeys, startedAt: Date.now(),
+      config, store, secrets, access, uploadsDir, skills, ...(note ? { secretsNote: note } : {}), vault, hub, effects, bus, agents, engine, sources, routines, reviewer, memory, distiller, instructions, goals, feed, ideas, notices, screener, watchdog, browser, plugins, computers, mcp, followups, pauses, pauseRegistry, auth, passkeys, push, startedAt: Date.now(),
       startAgents() {
         engine.mainConversation()
         pluginsReady = plugins.loadEnabled().finally(() => {

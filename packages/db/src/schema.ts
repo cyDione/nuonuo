@@ -596,3 +596,49 @@ export const credentialRequests = sqliteTable('credential_requests', {
   index('credential_requests_ticket').on(t.ticketId, t.status),
   index('credential_requests_conv').on(t.conversationId, t.createdAt),
 ])
+
+/**
+ * A device's Huawei Push token registration. Only the HMAC-SHA256 digest (for the active unique index) and the
+ * AES-256-GCM ciphertext (random nonce + auth tag) are stored; the raw token never touches SQLite.
+ */
+export const pushRegistrations = sqliteTable('push_registrations', {
+  id: text('id').primaryKey(),
+  deviceId: text('device_id').notNull(),
+  provider: text('provider').notNull().default('huawei'),
+  platform: text('platform').notNull(),
+  bundleName: text('bundle_name').notNull(),
+  environment: text('environment').notNull(),
+  tokenDigest: text('token_digest').notNull(),
+  tokenCiphertext: text('token_ciphertext').notNull(),
+  tokenNonce: text('token_nonce').notNull(),
+  tokenTag: text('token_tag').notNull(),
+  version: integer('version').notNull().default(1),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  revokedAt: integer('revoked_at'),
+}, t => [
+  uniqueIndex('push_registrations_active_digest').on(t.tokenDigest).where(sql`revoked_at IS NULL`),
+  uniqueIndex('push_registrations_active_device').on(t.deviceId, t.provider).where(sql`revoked_at IS NULL`),
+  index('push_registrations_device').on(t.deviceId, t.provider),
+])
+
+/** Sanitized delivery receipt / idempotency record for a Huawei Push send (never stores raw tokens or Huawei msg text). */
+export const pushDeliveries = sqliteTable('push_deliveries', {
+  id: text('id').primaryKey(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  deviceId: text('device_id').notNull(),
+  provider: text('provider').notNull().default('huawei'),
+  /** pending | accepted | failed | invalidated */
+  status: text('status').notNull().default('pending'),
+  code: text('code'),
+  requestId: text('request_id'),
+  reasonKey: text('reason_key'),
+  attempt: integer('attempt').notNull().default(0),
+  testMessage: integer('test_message', { mode: 'boolean' }).notNull().default(false),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, t => [
+  uniqueIndex('push_deliveries_idempotency').on(t.idempotencyKey),
+  index('push_deliveries_request').on(t.requestId),
+  index('push_deliveries_device_created').on(t.deviceId, t.createdAt),
+])

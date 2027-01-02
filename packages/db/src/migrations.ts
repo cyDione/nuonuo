@@ -560,4 +560,42 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX credential_requests_ticket ON credential_requests(ticket_id, status);
   CREATE INDEX credential_requests_conv ON credential_requests(conversation_id, created_at);
   `,
+  /* 21: Huawei Push device registrations (HMAC digest + AES-256-GCM ciphertext only) and sanitized delivery receipts */ `
+  CREATE TABLE push_registrations (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'huawei',
+    platform TEXT NOT NULL,
+    bundle_name TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    token_digest TEXT NOT NULL,
+    token_ciphertext TEXT NOT NULL,
+    token_nonce TEXT NOT NULL,
+    token_tag TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  );
+  CREATE UNIQUE INDEX push_registrations_active_digest ON push_registrations(token_digest) WHERE revoked_at IS NULL;
+  CREATE UNIQUE INDEX push_registrations_active_device ON push_registrations(device_id, provider) WHERE revoked_at IS NULL;
+  CREATE INDEX push_registrations_device ON push_registrations(device_id, provider);
+  CREATE TABLE push_deliveries (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'huawei',
+    status TEXT NOT NULL DEFAULT 'pending',
+    code TEXT,
+    request_id TEXT,
+    reason_key TEXT,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    test_message INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX push_deliveries_idempotency ON push_deliveries(idempotency_key);
+  CREATE INDEX push_deliveries_request ON push_deliveries(request_id);
+  CREATE INDEX push_deliveries_device_created ON push_deliveries(device_id, created_at);
+  `,
 ]
